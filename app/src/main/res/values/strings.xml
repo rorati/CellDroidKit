@@ -1195,7 +1195,7 @@
     <string name="about_principle_oss_desc">Built for the community with a focus on transparency and speed.</string>
     <string name="about_footer">CellDroidKit · Jetpack Compose &amp; Material 3 Expressive</string>
     <string name="about_changelog_sheet_title">What is new in v%1$s</string>
-    <string name="about_changelog_default">• Guided onboarding experience and instant Console connect\n• Performance tab with Power ↔ Light profiles\n• Organized /CellDroidKit root folder with per-tool subfolders\n• In-app language switcher and Pure black AMOLED theme</string>
+    <string name="about_changelog_default">• Guided welcome flow, animated app launch, and automatic Wi-Fi Console discovery\n• Quick Console connection, saved multi-console profiles, and automatic wMANdroid detection\n• Performance tab with Power ↔ Light profiles\n• Organized /CellDroidKit root folder with per-tool subfolders\n• In-app language switcher and Pure black AMOLED theme</string>
     <string name="about_build_details_title">Build details</string>
     <string name="about_build_details_body">Version: %1$s (%2$d)\nABI: %3$s\nAndroid: %4$s (API %5$d)\nEngine: %6$s</string>
 

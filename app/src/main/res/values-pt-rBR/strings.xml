@@ -1195,7 +1195,7 @@
     <string name="about_principle_oss_desc">Desenvolvido para a comunidade com foco em transparência e desempenho.</string>
     <string name="about_footer">CellDroidKit · Jetpack Compose &amp; Material 3 Expressive</string>
     <string name="about_changelog_sheet_title">Novidades da v%1$s</string>
-    <string name="about_changelog_default">• Tela guiada de primeira abertura e conexão rápida com o Console\n• Aba Desempenho com seleção entre Potência e Leveza\n• Pasta padrão /CellDroidKit na raiz com subpastas por ferramenta\n• Troca de idioma dentro do app e modo Preto puro AMOLED</string>
+    <string name="about_changelog_default">• Tela guiada de primeira abertura, abertura animada e varredura automática do Console no Wi-Fi\n• Conexão rápida com o Console, múltiplos perfis salvos e integração automática com o wMANdroid\n• Aba Desempenho com seleção entre Potência e Leveza\n• Pasta padrão /CellDroidKit na raiz com subpastas por ferramenta\n• Troca de idioma dentro do app e modo Preto puro AMOLED</string>
     <string name="about_build_details_title">Detalhes da compilação</string>
     <string name="about_build_details_body">Versão: %1$s (%2$d)\nABI: %3$s\nAndroid: %4$s (API %5$d)\nMotor: %6$s</string>
 
