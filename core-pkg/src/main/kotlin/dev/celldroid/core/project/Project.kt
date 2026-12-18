@@ -22,6 +22,7 @@ data class RepackManifest(
     val pkgType: Int = 0x0001,
     val isFinalized: Boolean = false,
     val isCustomPath: Boolean = false,
+    val installDirectory: String? = null,
     /** Flags por caminho relativo (separador `/`, relativo à raiz da pasta extraída). */
     val itemFlags: Map<String, Int> = emptyMap(),
 ) {

@@ -33,6 +33,15 @@ data class PkgBatchVerifyTask(
     val label: String = file.name,
 )
 
+data class PkgBatchUnpackTask(
+    val sourceFile: File,
+    val outputDir: File? = null,
+    val preset: UnpackPreset = UnpackPreset.ALL,
+    val naming: UnpackFolderNaming = UnpackFolderNaming.PACKAGE_NAME,
+    val writeManifest: Boolean = true,
+    val label: String = sourceFile.name,
+)
+
 enum class PkgBatchItemStatus { SUCCEEDED, FAILED, CANCELLED, SKIPPED }
 
 data class PkgBatchItemResult<out T>(
@@ -116,6 +125,46 @@ class PkgBatchProcessor(
         cancellation: CancellationToken = CancellationToken.NONE,
     ): PkgBatchReport<PkgVerificationReport> = run(tasks, { it.label }, stopOnError, listener, cancellation) { task, progress ->
         PkgVerifier(engine, chunkSize, governor = governor).verify(task.file, task.verifyHanSignature, progress, cancellation)
+    }
+
+    /**
+     * Extrai vários pacotes em sequência:
+     * - com [cumulativeOutputDir] == null: cria uma pasta por pacote conforme [PkgBatchUnpackTask.naming];
+     * - com [cumulativeOutputDir] != null: extrai todos cumulativamente na mesma pasta (ideal para Base + Update + DLC).
+     */
+    fun batchUnpack(
+        tasks: List<PkgBatchUnpackTask>,
+        defaultOutputRoot: File,
+        cumulativeOutputDir: File? = null,
+        stopOnError: Boolean = false,
+        listener: PkgBatchListener? = null,
+        cancellation: CancellationToken = CancellationToken.NONE,
+    ): PkgBatchReport<UnpackResult> = run(tasks, { it.label }, stopOnError, listener, cancellation) { task, progress ->
+        val unpacker = PkgUnpacker(engine, chunkSize, governor = governor)
+        PkgArchive.open(task.sourceFile, engine).use { archive ->
+            val inspection = PkgInspector(engine).inspect(archive)
+            val selectedPaths = if (task.preset == UnpackPreset.ALL) {
+                null
+            } else {
+                val filtered = PkgUnpacker.filterPathsForPreset(archive.items, task.preset)
+                if (filtered.isNullOrEmpty()) {
+                    throw IllegalStateException("Nenhum arquivo encontrado para o filtro ${task.preset.name} em ${task.sourceFile.name}")
+                }
+                filtered
+            }
+            val targetDir = cumulativeOutputDir ?: task.outputDir ?: File(
+                defaultOutputRoot,
+                PkgUnpacker.suggestFolderName(task.sourceFile.nameWithoutExtension, inspection, task.naming),
+            )
+            unpacker.unpack(
+                archive = archive,
+                outDir = targetDir,
+                selectedPaths = selectedPaths,
+                writeManifest = if (cumulativeOutputDir != null) false else task.writeManifest,
+                listener = progress,
+                cancellation = cancellation,
+            )
+        }
     }
 
     private fun <Task, R> run(

@@ -2,6 +2,8 @@ package dev.celldroid.core.service
 
 import dev.celldroid.core.crypto.JvmPkgCryptoEngine
 import dev.celldroid.core.crypto.PkgCryptoEngine
+import dev.celldroid.core.format.PkgClassification
+import dev.celldroid.core.format.PkgContentClassifier
 import dev.celldroid.core.format.PkgExtHeader
 import dev.celldroid.core.format.PkgHeader
 import dev.celldroid.core.format.PkgMetadataEntry
@@ -31,6 +33,19 @@ data class PkgInspection(
     val contentType: Int? get() = metadata.firstOrNull { it.type == PkgMetadataEntry.TYPE_CONTENT_TYPE }?.intValue
     val drmType: Int? get() = metadata.firstOrNull { it.type == PkgMetadataEntry.TYPE_DRM_TYPE }?.intValue
     val packageType: Int? get() = metadata.firstOrNull { it.type == PkgMetadataEntry.TYPE_PACKAGE_TYPE }?.intValue
+    val installDirectory: String?
+        get() = metadata.firstOrNull { it.type == PkgMetadataEntry.TYPE_INSTALL_DIRECTORY }
+            ?.value?.let { String(it, Charsets.UTF_8).trimEnd('\u0000') }
+            ?.takeIf { it.isNotEmpty() }
+    val hasC00: Boolean
+        get() = items.any { it.path.equals("C00", ignoreCase = true) || it.path.startsWith("C00/", ignoreCase = true) }
+    val hasTropdir: Boolean
+        get() = items.any {
+            it.path.equals("TROPDIR", ignoreCase = true) ||
+                it.path.startsWith("TROPDIR/", ignoreCase = true) ||
+                it.path.startsWith("USRDIR/TROPDIR/", ignoreCase = true)
+        }
+    val classification: PkgClassification get() = PkgContentClassifier.classify(this)
 }
 
 /**

@@ -88,19 +88,39 @@ class PkgPerformanceGovernor(
     fun preview(stats: PkgWorkloadStats, engine: PkgCryptoEngine): PkgExecutionProfile =
         choose(stats, engine, preview = true)
 
-    private fun choose(stats: PkgWorkloadStats, engine: PkgCryptoEngine, preview: Boolean): PkgExecutionProfile {
+    /** Aplica o orçamento seguro de memória direta à política corrente, inclusive para `Fat32Splitter`. */
+    fun applyDirectMemoryBudget(engine: PkgCryptoEngine): Long {
         val hw = hardwareProvider.snapshot(engine)
-        val workload = stats.classify()
-        val effectivePolicy = if (policy == PkgPerformancePolicy.AUTO && hw.isPowerSaveMode) {
+        val effectivePolicy = effectivePolicyFor(hw)
+        return applyDirectMemoryBudgetForSnapshot(hw, effectivePolicy)
+    }
+
+    private fun effectivePolicyFor(hw: HardwareSnapshot): PkgPerformancePolicy =
+        if (policy == PkgPerformancePolicy.AUTO && hw.isPowerSaveMode) {
             PkgPerformancePolicy.BALANCED
         } else {
             policy
         }
+
+    private fun applyDirectMemoryBudgetForSnapshot(
+        hw: HardwareSnapshot,
+        effectivePolicy: PkgPerformancePolicy,
+    ): Long {
         val budget = hw.directMemoryBudgetBytes(effectivePolicy)
         val targetPoolBudget = budget.coerceIn(MIN_POOL_BUDGET_BYTES, DirectBufferPool.DEFAULT_MAX_POOLED_BYTES)
-        if (!preview) {
-            DirectBufferPool.maxPooledBytes = targetPoolBudget
-            DirectBufferPool.trimToBudget(targetPoolBudget)
+        DirectBufferPool.maxPooledBytes = targetPoolBudget
+        DirectBufferPool.trimToBudget(targetPoolBudget)
+        return budget
+    }
+
+    private fun choose(stats: PkgWorkloadStats, engine: PkgCryptoEngine, preview: Boolean): PkgExecutionProfile {
+        val hw = hardwareProvider.snapshot(engine)
+        val workload = stats.classify()
+        val effectivePolicy = effectivePolicyFor(hw)
+        val budget = if (!preview) {
+            applyDirectMemoryBudgetForSnapshot(hw, effectivePolicy)
+        } else {
+            hw.directMemoryBudgetBytes(effectivePolicy)
         }
 
         val primary = buildCandidate(stats, workload, effectivePolicy, hw, budget, candidateId = 0)
@@ -114,11 +134,7 @@ class PkgPerformanceGovernor(
     /** Reavalia apenas o paralelismo em execução longa sem realocar o pipeline já em uso. */
     fun adaptForRuntime(current: PkgExecutionProfile, engine: PkgCryptoEngine): PkgExecutionProfile {
         val hw = hardwareProvider.snapshot(engine)
-        val effectivePolicy = if (policy == PkgPerformancePolicy.AUTO && hw.isPowerSaveMode) {
-            PkgPerformancePolicy.BALANCED
-        } else {
-            policy
-        }
+        val effectivePolicy = effectivePolicyFor(hw)
         val (newCrypto, newSmallIo) = parallelism(
             current.operation, current.workloadClass, current.finalized, current.isSharedStorage,
             current.candidateId, effectivePolicy, hw,

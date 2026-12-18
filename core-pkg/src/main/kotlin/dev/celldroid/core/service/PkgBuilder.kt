@@ -7,6 +7,7 @@ import dev.celldroid.core.format.PkgItemEntry
 import dev.celldroid.core.format.PkgMetadataEntry
 import dev.celldroid.core.io.ChunkedOutputSink
 import dev.celldroid.core.io.Fat32SplitOutputSink
+import dev.celldroid.core.io.OutputFileIdentity
 import dev.celldroid.core.io.SingleFileOutputSink
 import java.io.File
 import java.io.FileInputStream
@@ -75,6 +76,7 @@ internal data class BuildWriteResult(
     val header: PkgHeader,
     val profile: PkgExecutionProfile,
     val labels: List<String> = files.map { it.name },
+    val fileIdentities: Map<File, OutputFileIdentity> = emptyMap(),
 )
 
 /**
@@ -153,6 +155,7 @@ internal object PkgBuilder {
         sharedSource: Boolean = false,
         checkOutputSize: ((Long) -> Unit)? = null,
         sinkFactory: (() -> ChunkedOutputSink)? = null,
+        failIfOutputExists: Boolean = false,
     ): BuildWriteResult {
         val startNanos = System.nanoTime()
         val items = spec.items
@@ -213,9 +216,9 @@ internal object PkgBuilder {
         cancellation.throwIfCancelled()
 
         val sink: ChunkedOutputSink = sinkFactory?.invoke() ?: if (splitFat32) {
-            Fat32SplitOutputSink(outputFile, maxPartBytes)
+            Fat32SplitOutputSink(outputFile, maxPartBytes, failIfExists = failIfOutputExists)
         } else {
-            SingleFileOutputSink(outputFile)
+            SingleFileOutputSink(outputFile, failIfExists = failIfOutputExists)
         }
         var activeEngine = engine.withThreads(currentProfile.cryptoThreads)
         var activeCipher = PkgDataCipher(header, activeEngine)
@@ -281,7 +284,13 @@ internal object PkgBuilder {
             sink.close()
             governor?.recordObservation(currentProfile, totalSize, System.nanoTime() - startNanos)
             listener?.onProgress(TaskProgress(TaskStage.FINALIZING, totalSize, totalSize, "", items.size, items.size))
-            return BuildWriteResult(sink.writtenFiles, header, currentProfile, sink.writtenLabels)
+            return BuildWriteResult(
+                files = sink.writtenFiles,
+                header = header,
+                profile = currentProfile,
+                labels = sink.writtenLabels,
+                fileIdentities = sink.writtenFileIdentities,
+            )
         } catch (t: Throwable) {
             sink.deleteAllOutputs()
             throw t
@@ -585,11 +594,11 @@ internal object PkgBuilder {
         }
     }
 
-    /** Detecta SELF/EDAT por nome + assinatura; demais arquivos usam o tipo comum. */
+    /** Detecta SELF/SPRX/EDAT/SDAT por nome + assinatura; demais arquivos usam o tipo comum. */
     fun detectFlags(fileName: String, magic: () -> ByteArray?): Int {
         val n = fileName.substringAfterLast('/').lowercase()
-        val selfCandidate = n == "eboot.bin" || n.endsWith(".self")
-        val edatCandidate = n.endsWith(".edat")
+        val selfCandidate = n == "eboot.bin" || n.endsWith(".self") || n.endsWith(".sprx")
+        val edatCandidate = n.endsWith(".edat") || n.endsWith(".sdat")
         if (!selfCandidate && !edatCandidate) return PkgItemEntry.DEFAULT_FILE_FLAGS
         val m = magic() ?: return PkgItemEntry.DEFAULT_FILE_FLAGS
         if (m.size < 4) return PkgItemEntry.DEFAULT_FILE_FLAGS

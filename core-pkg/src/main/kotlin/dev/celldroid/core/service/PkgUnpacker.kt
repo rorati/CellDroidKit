@@ -13,6 +13,20 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
 
+enum class UnpackPreset {
+    ALL,
+    TROPHIES_ONLY,
+    ROOT_INFO_MEDIA,
+    C00_ONLY,
+}
+
+enum class UnpackFolderNaming {
+    PACKAGE_NAME,
+    INSTALL_DIRECTORY,
+    TITLE_ID,
+    CONTENT_ID,
+}
+
 data class UnpackResult(
     val outputDir: File,
     val extractedFiles: List<File>,
@@ -381,6 +395,46 @@ class PkgUnpacker(
         private const val MAX_COALESCE_GAP = 4096L
         private const val GOVERNOR_RECHECK_BYTES = 32L * 1024 * 1024
         private val DUMMY_FILE = File("")
+
+        fun filterPathsForPreset(items: List<PkgItem>, preset: UnpackPreset): Set<String>? {
+            if (preset == UnpackPreset.ALL) return null
+            val out = LinkedHashSet<String>()
+            val rootInfoNames = setOf("PARAM.SFO", "ICON0.PNG", "ICON1.PAM", "PIC0.PNG", "PIC1.PNG", "PIC2.PNG", "SND0.AT3")
+            for (item in items) {
+                if (item.isDirectory) continue
+                val p = item.path
+                val upper = p.uppercase()
+                val match = when (preset) {
+                    UnpackPreset.ALL -> true
+                    UnpackPreset.TROPHIES_ONLY ->
+                        upper.startsWith("TROPDIR/") || upper.startsWith("USRDIR/TROPDIR/") || upper.endsWith(".TRP")
+                    UnpackPreset.ROOT_INFO_MEDIA -> upper in rootInfoNames
+                    UnpackPreset.C00_ONLY -> upper.startsWith("C00/")
+                }
+                if (match) out += p
+            }
+            return out
+        }
+
+        fun suggestFolderName(
+            packageBaseName: String,
+            inspection: PkgInspection,
+            naming: UnpackFolderNaming,
+        ): String {
+            val candidate = when (naming) {
+                UnpackFolderNaming.PACKAGE_NAME -> packageBaseName
+                UnpackFolderNaming.INSTALL_DIRECTORY ->
+                    inspection.installDirectory
+                        ?: inspection.sfo?.titleId?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: packageBaseName
+                UnpackFolderNaming.TITLE_ID ->
+                    inspection.sfo?.titleId?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: dev.celldroid.core.project.ContentIdGenerator.extractTitleId(inspection.header.contentId)
+                        ?: packageBaseName
+                UnpackFolderNaming.CONTENT_ID -> inspection.header.contentId.trim().takeIf { it.isNotEmpty() } ?: packageBaseName
+            }
+            return candidate.replace('/', '_').replace('\\', '_').replace(':', '_').ifBlank { packageBaseName }
+        }
 
         fun buildManifest(archive: PkgArchive): RepackManifest {
             val meta = { t: Int -> archive.metadataValue(t)?.intValue }

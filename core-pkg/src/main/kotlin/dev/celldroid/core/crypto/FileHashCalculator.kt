@@ -61,10 +61,11 @@ object FileHashCalculator {
         engine: PkgCryptoEngine? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
         listener: TaskProgressListener? = null,
+        maxThreads: Int = 2,
     ): FileDigestResult {
         if (!file.isFile) throw IOException("Arquivo não encontrado para hash: ${file.name}")
         return FileByteSource(file).use { source ->
-            compute(source, engine, cancellation, listener, file.name)
+            compute(source, engine, cancellation, listener, file.name, maxThreads)
         }
     }
 
@@ -74,6 +75,7 @@ object FileHashCalculator {
         cancellation: CancellationToken = CancellationToken.NONE,
         listener: TaskProgressListener? = null,
         itemName: String = "arquivo",
+        maxThreads: Int = 2,
     ): FileDigestResult {
         val started = System.nanoTime()
         val sha256 = engine?.newStreamingSha256() ?: JvmStreamingSha256()
@@ -84,7 +86,8 @@ object FileHashCalculator {
         var pos = 0L
         listener?.onProgress(TaskProgress(TaskStage.VERIFYING, 0L, total, itemName))
         if (total > 0L) {
-            val useParallel = !PkgRuntimeMemory.isConstrainedMemoryBudget() &&
+            val useParallel = maxThreads > 1 &&
+                !PkgRuntimeMemory.isConstrainedMemoryBudget() &&
                 Runtime.getRuntime().availableProcessors() >= 4 &&
                 total >= PARALLEL_THRESHOLD_BYTES
             val chunkSize = selectChunkBytes(total)

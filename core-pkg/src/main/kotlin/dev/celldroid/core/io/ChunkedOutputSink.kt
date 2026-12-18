@@ -9,8 +9,16 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
+
+/** Identidade verificável de um arquivo recém-criado pelo sink (`fileKey` capturado em `CREATE_NEW`). */
+data class OutputFileIdentity(
+    val fileKey: Any,
+    val size: Long,
+)
 
 /**
  * Destino de escrita sequencial com suporte a correção posterior de bytes já escritos
@@ -19,6 +27,7 @@ import java.nio.file.StandardOpenOption
 interface ChunkedOutputSink : Closeable {
     val bytesWritten: Long
     val writtenFiles: List<File>
+    val writtenFileIdentities: Map<File, OutputFileIdentity> get() = emptyMap()
     val writtenLabels: List<String> get() = writtenFiles.map { it.name }
     val outputDescription: String get() = writtenFiles.firstOrNull()?.absolutePath.orEmpty()
 
@@ -58,30 +67,79 @@ interface ChunkedOutputSink : Closeable {
     fun deleteAllOutputs()
 }
 
-/** Usa um temporário quando o destino já existe. Uma abertura falha nunca registra a parte. */
-private class OutputPart(val target: File) {
+/**
+ * Usa um temporário quando o destino já existe (salvo se [failIfExists] exigir criação exclusiva
+ * via `CREATE_NEW` sem temporário nem `REPLACE_EXISTING`). Uma abertura falha nunca registra a parte.
+ */
+private class OutputPart(
+    val target: File,
+    private val failIfExists: Boolean = false,
+) {
     private var backing: File
     private var channel: FileChannel? = null
+    private var createdByThisPart = false
+    private val createdFileKey: Any?
+    private var committedSize: Long? = null
 
     init {
         val dir = target.absoluteFile.parentFile ?: throw IOException("Pasta de saída inválida")
         if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Não foi possível criar a pasta de saída")
-        if (Files.isSymbolicLink(target.toPath()) || (target.exists() && !target.isFile)) {
-            throw IOException("Destino de escrita inválido")
-        }
-        backing = if (target.exists()) File.createTempFile(".pkgstudio-", ".part", dir) else target
-        try {
-            channel = if (backing == target) {
-                FileChannel.open(target.toPath(), StandardOpenOption.WRITE, StandardOpenOption.CREATE_NEW)
-            } else reopen()
-        } catch (e: Throwable) {
-            if (backing != target) backing.delete()
-            throw e
+        if (failIfExists) {
+            backing = target
+            channel = FileChannel.open(
+                target.toPath(),
+                StandardOpenOption.WRITE,
+                StandardOpenOption.CREATE_NEW,
+            )
+            createdByThisPart = true
+            createdFileKey = readRegularFileKey(backing.toPath())
+        } else {
+            if (Files.isSymbolicLink(target.toPath()) || (target.exists() && !target.isFile)) {
+                throw IOException("Destino de escrita inválido")
+            }
+            if (target.exists()) {
+                backing = File.createTempFile(".pkgstudio-", ".part", dir)
+                createdByThisPart = true
+            } else {
+                backing = target
+            }
+            var capturedKey: Any? = null
+            try {
+                if (backing == target) {
+                    channel = FileChannel.open(
+                        target.toPath(),
+                        StandardOpenOption.WRITE,
+                        StandardOpenOption.CREATE_NEW,
+                    )
+                    createdByThisPart = true
+                    capturedKey = readRegularFileKey(backing.toPath())
+                } else {
+                    capturedKey = readRegularFileKey(backing.toPath())
+                    channel = FileChannel.open(backing.toPath(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+                }
+            } catch (e: Throwable) {
+                if (createdByThisPart && backing != target && capturedKey != null) {
+                    runCatching {
+                        val path = backing.toPath()
+                        if (readRegularFileKey(path) == capturedKey) {
+                            Files.deleteIfExists(path)
+                        }
+                    }
+                }
+                throw e
+            }
+            createdFileKey = capturedKey
         }
     }
 
-    private fun reopen(): FileChannel =
-        FileChannel.open(backing.toPath(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+    private fun reopen(): FileChannel {
+        val expectedKey = createdFileKey ?: throw IOException("Identidade do arquivo de saída indisponível para reabertura segura")
+        val currentKey = readRegularFileKey(backing.toPath())
+        if (currentKey != expectedKey) {
+            throw IOException("O arquivo de saída foi substituído externamente durante a operação")
+        }
+        return FileChannel.open(backing.toPath(), StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+    }
 
     fun open(): FileChannel = channel ?: reopen().also { channel = it }
 
@@ -92,12 +150,29 @@ private class OutputPart(val target: File) {
     }
 
     fun commit() {
+        val openSize = runCatching { channel?.size() }.getOrNull()
+        runCatching { channel?.force(true) }
         close()
-        if (backing != target) {
+        if (!failIfExists && backing != target) {
+            val expectedKey = createdFileKey
+                ?: throw IOException("Identidade do arquivo temporário indisponível antes da gravação final")
+            if (readRegularFileKey(backing.toPath()) != expectedKey) {
+                throw IOException("O arquivo temporário de saída foi substituído externamente durante a operação")
+            }
             Files.move(backing.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             backing = target
+            committedSize = openSize ?: readMatchingRegularFileSize(backing.toPath(), expectedKey)
+        } else if (backing == target && createdFileKey != null) {
+            committedSize = openSize ?: readMatchingRegularFileSize(backing.toPath(), createdFileKey)
         }
     }
+
+    fun ownedIdentity(): OutputFileIdentity? =
+        if (backing == target) {
+            createdFileKey?.let { key -> committedSize?.let { sz -> OutputFileIdentity(key, sz) } }
+        } else {
+            null
+        }
 
     private var discarded = false
 
@@ -105,9 +180,27 @@ private class OutputPart(val target: File) {
         if (discarded) return
         discarded = true
         runCatching { close() }
-        backing.delete()
+        if (!createdByThisPart) return
+        val expectedKey = createdFileKey ?: return
+        runCatching {
+            val path = backing.toPath()
+            val current = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (!current.isSymbolicLink && current.isRegularFile && current.fileKey() == expectedKey) {
+                Files.deleteIfExists(path)
+            }
+        }
     }
 }
+
+private fun readRegularFileKey(path: Path): Any? = runCatching {
+    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    if (!attrs.isSymbolicLink && attrs.isRegularFile) attrs.fileKey() else null
+}.getOrNull()
+
+private fun readMatchingRegularFileSize(path: Path, expectedKey: Any): Long? = runCatching {
+    val attrs = Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    if (!attrs.isSymbolicLink && attrs.isRegularFile && attrs.fileKey() == expectedKey) attrs.size() else null
+}.getOrNull()
 
 private fun FileChannel.reserve(length: Long) {
     runCatching {
@@ -120,14 +213,20 @@ private fun FileChannel.reserve(length: Long) {
  * equivalente a `pwrite`): a escrita sequencial nunca precisa de `seek`, e [seekAndPatch] não
  * altera a posição de escrita.
  */
-class SingleFileOutputSink(val file: File) : ChunkedOutputSink {
-    private val part = OutputPart(file)
+class SingleFileOutputSink(
+    val file: File,
+    val failIfExists: Boolean = false,
+) : ChunkedOutputSink {
+    private val part = OutputPart(file, failIfExists)
     private var closed = false
 
     override var bytesWritten: Long = 0
         private set
 
     override val writtenFiles: List<File> get() = listOf(file)
+
+    override val writtenFileIdentities: Map<File, OutputFileIdentity>
+        get() = part.ownedIdentity()?.let { mapOf(part.target to it) } ?: emptyMap()
 
     private fun openChannel(): FileChannel {
         if (closed) throw IOException("Saída já fechada")
@@ -235,6 +334,7 @@ internal fun writeFully(channel: FileChannel, buffer: ByteBuffer, position: Long
 class Fat32SplitOutputSink(
     val baseFile: File,
     val maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+    val failIfExists: Boolean = false,
 ) : ChunkedOutputSink {
     private val parts = ArrayList<OutputPart>()
     private var currentIndex = -1
@@ -252,12 +352,19 @@ class Fat32SplitOutputSink(
 
     override val writtenFiles: List<File> get() = parts.map { it.target }
 
+    override val writtenFileIdentities: Map<File, OutputFileIdentity>
+        get() = buildMap {
+            for (p in parts) {
+                p.ownedIdentity()?.let { put(p.target, it) }
+            }
+        }
+
     private fun openPart(index: Int): FileChannel {
         try {
             if (index != currentIndex) {
                 parts.getOrNull(currentIndex)?.close()
                 if (index == parts.size) {
-                    val part = OutputPart(MultiPartPkgSource.partFile(baseFile, index))
+                    val part = OutputPart(MultiPartPkgSource.partFile(baseFile, index), failIfExists)
                     parts += part
                     preallocatePart(part, index)
                 }
@@ -344,11 +451,16 @@ class Fat32SplitOutputSink(
                 parts.last().open().truncate(bytesWritten - parts.lastIndex.toLong() * maxPartBytes)
             }
             parts.forEach { it.commit() }
-            // As partes obsoletas só podem ser removidas após a conclusão da escrita.
-            for (i in parts.size..99) {
-                val stale = MultiPartPkgSource.partFile(baseFile, i)
-                if (!stale.isFile) break
-                Files.delete(stale.toPath())
+            if (!failIfExists) {
+                // As partes obsoletas só podem ser removidas após a conclusão da escrita.
+                for (i in parts.size..99) {
+                    val stalePath = MultiPartPkgSource.partFile(baseFile, i).toPath()
+                    val staleAttrs = runCatching {
+                        Files.readAttributes(stalePath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    }.getOrNull()
+                    if (staleAttrs == null || staleAttrs.isSymbolicLink || !staleAttrs.isRegularFile) break
+                    Files.deleteIfExists(stalePath)
+                }
             }
         } catch (e: Throwable) {
             deleteAllOutputs()

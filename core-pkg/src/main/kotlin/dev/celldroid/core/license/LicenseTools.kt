@@ -340,15 +340,24 @@ object LicenseMatcher {
     }
 }
 
+enum class LicensePkgMode {
+    /** Instala em `dev_hdd0/home/<userId>/exdata/` via Caminho Customizado (`contentType = 0x09`). */
+    USER_EXDATA_CUSTOM_PATH,
+
+    /** Instala na pasta `exdata/` do usuário ativo do Console (`contentType = 0x0B`). */
+    NATIVE_ACTIVE_USER,
+}
+
 data class ExdataPkgPlan(
     val entries: List<PkgVirtualEntry>,
     val contentId: String,
     val userId: String,
     val suggestedOptions: PackOptions,
     val includedFilesCount: Int,
+    val mode: LicensePkgMode = LicensePkgMode.USER_EXDATA_CUSTOM_PATH,
 )
 
-/** Monta entradas virtuais de Caminho Customizado para instalar licenças em `dev_hdd0/home/<userId>/exdata/`. */
+/** Monta entradas virtuais para instalar licenças `.rap`/`.rif`/`.edat`/`act.dat` no Console. */
 object ExdataPkgPlanner {
     private val USER_ID_HEX = Regex("^[0-9A-Fa-f]{1,8}$")
     private val ALLOWED_EXTENSIONS = setOf("rap", "rif", "edat", "dat")
@@ -368,17 +377,21 @@ object ExdataPkgPlanner {
         extraExdataFiles: List<File> = emptyList(),
         userId: String = "00000001",
         contentId: String? = null,
+        mode: LicensePkgMode = LicensePkgMode.USER_EXDATA_CUSTOM_PATH,
     ): ExdataPkgPlan {
         val normalizedUser = normalizeUserId(userId)
         val basePath = "dev_hdd0/home/$normalizedUser/exdata"
         val selected = LinkedHashMap<String, File>()
+        var firstDetectedCid: String? = null
 
         for (file in rapFiles) {
             val rap = RapTools.parseRapFile(file)
+            if (firstDetectedCid == null) firstDetectedCid = rap.contentId
             selected["${rap.contentId}.rap"] = file
         }
         for (file in rifFiles) {
-            RifInspector.inspectFile(file)
+            val rif = RifInspector.inspectFile(file)
+            if (firstDetectedCid == null && ContentIdGenerator.isValid(rif.contentId)) firstDetectedCid = rif.contentId
             selected[file.name] = file
         }
         if (actDatFile != null) {
@@ -389,39 +402,149 @@ object ExdataPkgPlanner {
             if (!file.isFile) throw IOException("Arquivo de licença não encontrado: ${file.name}")
             val ext = file.extension.lowercase()
             require(ext in ALLOWED_EXTENSIONS) { "Extensão não suportada para exdata: ${file.name}" }
+            if (ext == "edat") {
+                val npd = NpdHeaderInspector.inspectFile(file)
+                if (firstDetectedCid == null && ContentIdGenerator.isValid(npd.contentId)) {
+                    firstDetectedCid = npd.contentId
+                }
+            }
             selected[file.name] = file
         }
 
         require(selected.isNotEmpty()) { "Informe ao menos um arquivo .rap, .rif, .edat ou act.dat" }
 
         val entries = ArrayList<PkgVirtualEntry>(selected.size + 4)
-        entries += PkgVirtualEntry.Directory("dev_hdd0")
-        entries += PkgVirtualEntry.Directory("dev_hdd0/home")
-        entries += PkgVirtualEntry.Directory("dev_hdd0/home/$normalizedUser")
-        entries += PkgVirtualEntry.Directory(basePath)
-        for (name in selected.keys.sorted()) {
-            val file = selected.getValue(name)
-            val entryPath = "$basePath/${PkgPaths.mapItemPath(name)}"
-            entries += PkgVirtualEntry.FromFile(entryPath, file)
-        }
-
         val resolvedCid = contentId?.takeIf { ContentIdGenerator.isValid(it) }
+            ?: firstDetectedCid
             ?: ContentIdGenerator.generate("EXDATA001", label = "USER$normalizedUser")
-        val options = PackOptions(
-            contentId = resolvedCid,
-            finalized = false,
-            profile = FolderProfile.CUSTOM_PATH,
-            contentType = 0x09,
-            drmType = 0x03,
-            packageType = 0x0E,
-            useManifest = false,
-        )
+
+        val options = when (mode) {
+            LicensePkgMode.USER_EXDATA_CUSTOM_PATH -> {
+                entries += PkgVirtualEntry.Directory("dev_hdd0")
+                entries += PkgVirtualEntry.Directory("dev_hdd0/home")
+                entries += PkgVirtualEntry.Directory("dev_hdd0/home/$normalizedUser")
+                entries += PkgVirtualEntry.Directory(basePath)
+                for (name in selected.keys.sorted()) {
+                    val file = selected.getValue(name)
+                    val entryPath = "$basePath/${PkgPaths.mapItemPath(name)}"
+                    entries += PkgVirtualEntry.FromFile(entryPath, file)
+                }
+                PackOptions(
+                    contentId = resolvedCid,
+                    finalized = false,
+                    profile = FolderProfile.CUSTOM_PATH,
+                    contentType = 0x09,
+                    drmType = 0x03,
+                    packageType = 0x0E,
+                    useManifest = false,
+                )
+            }
+            LicensePkgMode.NATIVE_ACTIVE_USER -> {
+                for (name in selected.keys.sorted()) {
+                    val file = selected.getValue(name)
+                    val entryPath = PkgPaths.mapItemPath(name)
+                    val flags = if (file.extension.equals("edat", ignoreCase = true)) {
+                        dev.celldroid.core.format.PkgItemEntry.DEFAULT_EDAT_FLAGS
+                    } else {
+                        dev.celldroid.core.format.PkgItemEntry.DEFAULT_FILE_FLAGS
+                    }
+                    entries += PkgVirtualEntry.FromFile(entryPath, file, flags)
+                }
+                PackOptions(
+                    contentId = resolvedCid,
+                    finalized = false,
+                    profile = FolderProfile.STANDARD,
+                    contentType = 0x0B,
+                    drmType = 0x03,
+                    packageType = 0x0E,
+                    useManifest = false,
+                )
+            }
+        }
         return ExdataPkgPlan(
             entries = entries,
             contentId = resolvedCid,
             userId = normalizedUser,
             suggestedOptions = options,
             includedFilesCount = selected.size,
+            mode = mode,
+        )
+    }
+}
+
+data class SingleEdatPkgPlan(
+    val sourceFile: File,
+    val contentId: String,
+    val entries: List<PkgVirtualEntry>,
+    val options: PackOptions,
+    val suggestedOutputName: String,
+)
+
+/** Monta pacotes atômicos para arquivos `.edat` de Avatar (`0x10`) ou Tema assinado (`0x0D`). */
+object EdatContentPkgPlanner {
+    const val CONTENT_TYPE_THEME_EDAT: Int = 0x0D
+    const val CONTENT_TYPE_AVATAR: Int = 0x10
+
+    fun planAvatarPkg(
+        avatarEdatFile: File,
+        finalized: Boolean = false,
+        contentIdOverride: String? = null,
+    ): SingleEdatPkgPlan = planSingleEdat(
+        edatFile = avatarEdatFile,
+        contentType = CONTENT_TYPE_AVATAR,
+        suffix = "-AE",
+        fallbackTitleId = "AVAT00001",
+        finalized = finalized,
+        contentIdOverride = contentIdOverride,
+    )
+
+    fun planEncryptedThemePkg(
+        themeEdatFile: File,
+        finalized: Boolean = true,
+        contentIdOverride: String? = null,
+    ): SingleEdatPkgPlan = planSingleEdat(
+        edatFile = themeEdatFile,
+        contentType = CONTENT_TYPE_THEME_EDAT,
+        suffix = "-TE",
+        fallbackTitleId = "THEM00001",
+        finalized = finalized,
+        contentIdOverride = contentIdOverride,
+    )
+
+    private fun planSingleEdat(
+        edatFile: File,
+        contentType: Int,
+        suffix: String,
+        fallbackTitleId: String,
+        finalized: Boolean,
+        contentIdOverride: String?,
+    ): SingleEdatPkgPlan {
+        val npd = NpdHeaderInspector.inspectFile(edatFile)
+        val resolvedCid = contentIdOverride?.trim()?.uppercase()?.takeIf(ContentIdGenerator::isValid)
+            ?: npd.contentId.takeIf(ContentIdGenerator::isValid)
+            ?: ContentIdGenerator.generate(fallbackTitleId, label = edatFile.nameWithoutExtension)
+
+        val safeEntryName = PkgPaths.mapItemPath(edatFile.name)
+        val entry = PkgVirtualEntry.FromFile(
+            path = safeEntryName,
+            file = edatFile,
+            flags = dev.celldroid.core.format.PkgItemEntry.DEFAULT_EDAT_FLAGS,
+        )
+        val options = PackOptions(
+            contentId = resolvedCid,
+            finalized = finalized,
+            profile = FolderProfile.STANDARD,
+            contentType = contentType,
+            drmType = 0x03,
+            packageType = 0x0E,
+            useManifest = false,
+        )
+        return SingleEdatPkgPlan(
+            sourceFile = edatFile,
+            contentId = resolvedCid,
+            entries = listOf(entry),
+            options = options,
+            suggestedOutputName = "$resolvedCid$suffix.pkg",
         )
     }
 }

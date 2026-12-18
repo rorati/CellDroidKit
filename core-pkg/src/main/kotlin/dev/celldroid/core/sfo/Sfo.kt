@@ -263,6 +263,7 @@ object SfoCatalog {
         "AV" to "Aplicativo de vídeo",
         "AT" to "Aplicativo de TV",
         "CB" to "Rede / navegador",
+        "AS" to "Armazenamento / utilitário",
         "HM" to "Aplicativo do menu inicial",
         "SF" to "Ferramenta de sistema",
         "SD" to "Dados salvos",

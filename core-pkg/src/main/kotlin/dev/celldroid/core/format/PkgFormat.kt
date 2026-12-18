@@ -218,6 +218,7 @@ class PkgMetadataEntry(val type: Int, value: ByteArray) {
         TYPE_CONTENT_TYPE -> contentTypeLabel(intValue ?: -1)
         TYPE_PACKAGE_SIZE -> "${longValue ?: 0} bytes"
         TYPE_TITLE_ID -> String(raw, Charsets.US_ASCII).trimEnd('\u0000')
+        TYPE_INSTALL_DIRECTORY -> String(raw, Charsets.UTF_8).trimEnd('\u0000')
         TYPE_PACKAGE_TYPE, TYPE_MAKE_PACKAGE_VERSION -> "0x" + (intValue ?: 0).toUInt().toString(16)
         else -> raw.toHex()
     }

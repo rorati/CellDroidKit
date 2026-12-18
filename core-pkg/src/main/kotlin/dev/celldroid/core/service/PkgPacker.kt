@@ -7,13 +7,17 @@ import dev.celldroid.core.format.PkgConstants
 import dev.celldroid.core.format.PkgHeader
 import dev.celldroid.core.format.PkgItemEntry
 import dev.celldroid.core.io.ChunkedOutputSink
+import dev.celldroid.core.io.OutputFileIdentity
 import dev.celldroid.core.project.FolderProfile
 import dev.celldroid.core.project.FolderValidationResult
 import dev.celldroid.core.project.FolderValidator
+import dev.celldroid.core.project.PkgFolderMetadataInferrer
 import dev.celldroid.core.project.RepackManifest
 import dev.celldroid.core.project.ValidationIssue
 import dev.celldroid.core.project.ValidationSeverity
 import dev.celldroid.core.sfo.SfoParser
+import dev.celldroid.core.sfo.SfoPatchTransforms
+import dev.celldroid.core.sfo.SfoWriter
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -39,6 +43,15 @@ data class PackOptions(
      * extra do diretório. Ignorada se o perfil não coincidir com o perfil resolvido.
      */
     val validation: FolderValidationResult? = null,
+    val installDirectory: String? = null,
+    val clampMinSystemVersion: String? = null,
+    /** Caminho destino em `dev_hdd0/...` quando perfil CUSTOM_PATH é usado sem subpasta `dev_hdd0/` física. */
+    val customHddTargetPath: String? = null,
+    val autoSignExecutables: Boolean = false,
+    /** Substituições sem cópia (`relPath` normalizado relativo a `sourceDir` -> arquivo temporário assinado). */
+    val fileOverrides: Map<String, File> = emptyMap(),
+    /** Quando `true`, exige criação exclusiva (`CREATE_NEW`) do arquivo de saída sem sobrescrever destinos existentes. */
+    val failIfOutputExists: Boolean = false,
 )
 
 data class PackResult(
@@ -49,6 +62,7 @@ data class PackResult(
     val profile: FolderProfile,
     val executionProfile: PkgExecutionProfile? = null,
     val outputLabels: List<String> = outputFiles.map { it.name },
+    val outputFileIdentities: Map<File, OutputFileIdentity> = emptyMap(),
 )
 
 /**
@@ -173,6 +187,7 @@ class PkgPacker(
             governor = governor,
             sharedSource = sharedSource,
             sinkFactory = sinkFactory,
+            failIfOutputExists = options.failIfOutputExists,
         )
         return PackResult(
             outputFiles = writeResult.files,
@@ -182,6 +197,7 @@ class PkgPacker(
             profile = resolved.profile,
             executionProfile = writeResult.profile,
             outputLabels = writeResult.labels,
+            outputFileIdentities = writeResult.fileIdentities,
         )
     }
 
@@ -204,24 +220,56 @@ internal class ResolvedPack(
     val packageType: Int,
     val pkgType: Int,
     val issues: List<ValidationIssue>,
+    val installDirectory: String? = null,
 ) {
-    fun toSpec(): BuildSpec = BuildSpec(
-        items = items,
-        contentId = contentId ?: "",
-        finalized = finalized,
-        pkgType = pkgType,
-        metadataTemplate = PkgBuilder.standardMetadata(drmType, contentType, packageType),
-    )
+    fun toSpec(): BuildSpec {
+        val baseMeta = PkgBuilder.standardMetadata(drmType, contentType, packageType).toMutableList()
+        installDirectory?.trim()?.takeIf { it.isNotEmpty() }?.let { dirName ->
+            baseMeta += PkgFolderMetadataInferrer.encodeInstallDirectoryMetadata(dirName)
+        }
+        return BuildSpec(
+            items = items,
+            contentId = contentId ?: "",
+            finalized = finalized,
+            pkgType = pkgType,
+            metadataTemplate = baseMeta,
+        )
+    }
 }
 
 internal object PackResolver {
     private const val SFO = "PARAM.SFO"
     private const val ICON = "ICON0.PNG"
 
+    private val ATOMIC_NO_SFO_CONTENT_TYPES = setOf(0x0B, 0x0D, 0x10)
+
     fun resolveFolder(sourceDir: File, options: PackOptions, detectFlags: Boolean): ResolvedPack {
         val manifest = if (options.useManifest) RepackManifest.readFrom(sourceDir) else null
+        val customTarget = normalizeCustomHddTarget(options.customHddTargetPath)
+        val hasPhysicalCustomRoot = File(sourceDir, FolderValidator.CUSTOM_ROOT).isDirectory
         val profile = options.profile
             ?: if (manifest?.isCustomPath == true) FolderProfile.CUSTOM_PATH else FolderValidator.detectProfile(sourceDir)
+
+        if (profile == FolderProfile.CUSTOM_PATH && !hasPhysicalCustomRoot && customTarget != null) {
+            val contentId = options.contentId ?: manifest?.contentId
+            val mappedEntries = mapFolderToVirtualCustomEntries(sourceDir, customTarget, options.fileOverrides)
+            return resolveEntries(
+                entries = mappedEntries,
+                options = options.copy(
+                    profile = FolderProfile.CUSTOM_PATH,
+                    contentId = contentId,
+                    finalized = options.finalized ?: manifest?.isFinalized,
+                    contentType = options.contentType ?: manifest?.contentType ?: 0x09,
+                    drmType = options.drmType ?: manifest?.drmType,
+                    packageType = options.packageType ?: manifest?.packageType,
+                    pkgType = options.pkgType ?: manifest?.pkgType,
+                    itemFlags = (manifest?.itemFlags ?: emptyMap()) + options.itemFlags,
+                    fileOverrides = emptyMap(),
+                ),
+                detectFlags = detectFlags,
+            )
+        }
+
         val cachedValidation = options.validation?.takeIf { it.profile == profile }
         val scan = if (cachedValidation == null) FolderValidator.scan(sourceDir, profile, collectEntries = true) else null
         val validation = cachedValidation ?: scan!!.validation
@@ -230,7 +278,7 @@ internal object PackResolver {
         val contentId = options.contentId ?: manifest?.contentId
         checkContentId(contentId, issues)
         val flagOverrides = (manifest?.itemFlags ?: emptyMap()) + options.itemFlags
-        val items = when {
+        val rawItems = when {
             !validation.isValid -> emptyList()
             scan != null -> scan.entries.map { entry ->
                 val name = if (isCustom) PkgPaths.toCustomPackageName(entry.relPath) else entry.relPath
@@ -238,15 +286,30 @@ internal object PackResolver {
                     val flags = flagOverrides[entry.relPath] ?: flagOverrides[name] ?: PkgItemEntry.DEFAULT_DIRECTORY_FLAGS
                     BuildItem(name, entry.relPath, BuildSource.Directory, flags)
                 } else {
+                    val effectiveFile = options.fileOverrides[entry.relPath] ?: entry.file
+                    val effectiveSize = if (effectiveFile !== entry.file) effectiveFile.length() else entry.size
                     val flags = flagOverrides[entry.relPath] ?: flagOverrides[name] ?: if (detectFlags) {
-                        PkgBuilder.detectFileFlags(entry.file)
+                        PkgBuilder.detectFileFlags(effectiveFile)
                     } else {
                         PkgItemEntry.DEFAULT_FILE_FLAGS
                     }
-                    BuildItem(name, entry.relPath, BuildSource.FromFile(entry.file, entry.size), flags)
+                    BuildItem(name, entry.relPath, BuildSource.FromFile(effectiveFile, effectiveSize), flags)
                 }
             }
-            else -> collectFolder(sourceDir, isCustom, flagOverrides, detectFlags)
+            else -> collectFolder(sourceDir, isCustom, flagOverrides, detectFlags, options.fileOverrides)
+        }
+        val clampVer = options.clampMinSystemVersion?.trim()?.takeIf { it.isNotEmpty() }
+        val items = if (clampVer != null && !isCustom) {
+            rawItems.map { item ->
+                if (!item.isDir && item.label.equals(SFO, ignoreCase = true) && validation.sfo != null) {
+                    val clamped = SfoPatchTransforms.clampMinSystemVersion(validation.sfo, clampVer)
+                    BuildItem(item.name, item.label, BuildSource.FromBytes(SfoWriter.write(clamped)), item.flags)
+                } else {
+                    item
+                }
+            }
+        } else {
+            rawItems
         }
         if (validation.isValid && items.isEmpty()) issues += ValidationIssue(ValidationSeverity.ERROR, "Nenhum item para empacotar")
         return ResolvedPack(
@@ -259,6 +322,7 @@ internal object PackResolver {
             packageType = options.packageType ?: manifest?.packageType ?: 0x0E,
             pkgType = options.pkgType ?: manifest?.pkgType ?: PkgConstants.PKG_TYPE_CONSOLE,
             issues = issues,
+            installDirectory = options.installDirectory ?: manifest?.installDirectory,
         )
     }
 
@@ -330,7 +394,8 @@ internal object PackResolver {
             }
         }
         if (files == 0) issues += ValidationIssue(ValidationSeverity.ERROR, "Nenhum arquivo para empacotar")
-        if (!isCustom) {
+        val atomicNoSfo = options.contentType in ATOMIC_NO_SFO_CONTENT_TYPES
+        if (!isCustom && !atomicNoSfo) {
             val sfo = all[SFO]
             if (sfo == null || sfo is PkgVirtualEntry.Directory) {
                 issues += ValidationIssue(ValidationSeverity.ERROR, "PARAM.SFO obrigatório na raiz do pacote", SFO)
@@ -349,7 +414,7 @@ internal object PackResolver {
             if (all[ICON] == null) {
                 issues += ValidationIssue(ValidationSeverity.INFO, "ICON0.PNG ausente (ícone não será exibido)", ICON)
             }
-        } else if (all.keys.none { underCustomRoot(it) && all[it] !is PkgVirtualEntry.Directory }) {
+        } else if (isCustom && all.keys.none { underCustomRoot(it) && all[it] !is PkgVirtualEntry.Directory }) {
             issues += ValidationIssue(ValidationSeverity.ERROR, "dev_hdd0/ não contém arquivos", root)
         }
         checkContentId(options.contentId, issues)
@@ -380,7 +445,47 @@ internal object PackResolver {
             packageType = options.packageType ?: 0x0E,
             pkgType = options.pkgType ?: PkgConstants.PKG_TYPE_CONSOLE,
             issues = issues,
+            installDirectory = options.installDirectory,
         )
+    }
+
+    private fun normalizeCustomHddTarget(raw: String?): String? {
+        val cleaned = raw?.trim()?.replace('\\', '/')?.trim('/')?.takeIf { it.isNotEmpty() } ?: return null
+        val root = FolderValidator.CUSTOM_ROOT
+        val full = if (cleaned == root || cleaned.startsWith("$root/")) cleaned else "$root/$cleaned"
+        require(full.split('/').none { it.isEmpty() || it == "." || it == ".." }) {
+            "Caminho do HD interno inválido: $raw"
+        }
+        return full
+    }
+
+    private fun mapFolderToVirtualCustomEntries(
+        sourceDir: File,
+        targetPrefix: String,
+        fileOverrides: Map<String, File> = emptyMap(),
+    ): List<PkgVirtualEntry> {
+        if (!sourceDir.isDirectory) throw IOException("Pasta de origem não encontrada")
+        val out = ArrayList<PkgVirtualEntry>()
+        out += PkgVirtualEntry.Directory(targetPrefix)
+        fun walk(dir: File, relPrefix: String, sourceRelPrefix: String) {
+            val children = dir.listFiles()?.sortedBy { it.name } ?: throw IOException("Não foi possível listar ${dir.name}")
+            for (child in children) {
+                if (dir == sourceDir && (child.name == RepackManifest.FILE_NAME || child.name == RepackManifest.LEGACY_FILE_NAME)) {
+                    continue
+                }
+                val rel = "$relPrefix/${child.name}"
+                val sourceRel = if (sourceRelPrefix.isEmpty()) child.name else "$sourceRelPrefix/${child.name}"
+                if (child.isDirectory) {
+                    out += PkgVirtualEntry.Directory(rel)
+                    walk(child, rel, sourceRel)
+                } else if (child.isFile) {
+                    val effectiveFile = fileOverrides[sourceRel] ?: fileOverrides[rel] ?: child
+                    out += PkgVirtualEntry.FromFile(rel, effectiveFile)
+                }
+            }
+        }
+        walk(sourceDir, targetPrefix, "")
+        return out
     }
 
     private fun checkContentId(contentId: String?, issues: MutableList<ValidationIssue>) {
@@ -402,7 +507,13 @@ internal object PackResolver {
         return x.size - y.size
     }
 
-    private fun collectFolder(sourceDir: File, isCustom: Boolean, overrides: Map<String, Int>, detectFlags: Boolean): List<BuildItem> {
+    private fun collectFolder(
+        sourceDir: File,
+        isCustom: Boolean,
+        overrides: Map<String, Int>,
+        detectFlags: Boolean,
+        fileOverrides: Map<String, File> = emptyMap(),
+    ): List<BuildItem> {
         val out = ArrayList<BuildItem>()
         fun flagsFor(rel: String, name: String, file: File?): Int = overrides[rel] ?: overrides[name] ?: when {
             file == null -> PkgItemEntry.DEFAULT_DIRECTORY_FLAGS
@@ -414,7 +525,7 @@ internal object PackResolver {
             val children = dir.listFiles()?.sortedBy { it.name } ?: throw IOException("Não foi possível listar ${dir.name}")
             for (c in children) {
                 val rel = if (relPrefix.isEmpty()) c.name else "$relPrefix/${c.name}"
-                if (relPrefix.isEmpty() && c.name == RepackManifest.FILE_NAME) continue
+                if (relPrefix.isEmpty() && (c.name == RepackManifest.FILE_NAME || c.name == RepackManifest.LEGACY_FILE_NAME)) continue
                 val name = if (isCustom) PkgPaths.toCustomPackageName(rel) else rel
                 val attrs = runCatching { Files.readAttributes(c.toPath(), BasicFileAttributes::class.java) }.getOrNull()
                 if (attrs != null) {
@@ -422,13 +533,16 @@ internal object PackResolver {
                         out += BuildItem(name, rel, BuildSource.Directory, flagsFor(rel, name, null))
                         walk(c, rel)
                     } else if (attrs.isRegularFile) {
-                        out += BuildItem(name, rel, BuildSource.FromFile(c, attrs.size()), flagsFor(rel, name, c))
+                        val effectiveFile = fileOverrides[rel] ?: c
+                        val effectiveSize = if (effectiveFile !== c) effectiveFile.length() else attrs.size()
+                        out += BuildItem(name, rel, BuildSource.FromFile(effectiveFile, effectiveSize), flagsFor(rel, name, effectiveFile))
                     }
                 } else if (c.isDirectory) {
                     out += BuildItem(name, rel, BuildSource.Directory, flagsFor(rel, name, null))
                     walk(c, rel)
                 } else if (c.isFile) {
-                    out += BuildItem(name, rel, BuildSource.FromFile(c), flagsFor(rel, name, c))
+                    val effectiveFile = fileOverrides[rel] ?: c
+                    out += BuildItem(name, rel, BuildSource.FromFile(effectiveFile), flagsFor(rel, name, effectiveFile))
                 }
             }
         }
