@@ -117,10 +117,9 @@ Os ativos vetoriais oficiais do **Media Kit do CellDroidKit** ficam em [`docs/br
 
 ## Créditos
 
-- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — animação de entrada e saída de telas (*Shared Axis Z*) adaptada do Morphe e inspiração de interface.
-- [**Apache Commons Compress**](https://commons.apache.org/proper/commons-compress/) (`Apache-2.0`) e [**XZ for Java (Tukaani)**](https://tukaani.org/xz/java.html) — suporte a compressão e extração de arquivos.
-- **AndroidX / Jetpack Compose & Material 3** (`Apache-2.0`) e **Kotlin** (`Apache-2.0`) — base de interface Android e bibliotecas principais.
-- Os avisos legais completos de terceiros e referências de formatos de código aberto estão listados em [`NOTICE`](NOTICE).
+- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — animação de transição entre telas (*Shared Axis Z*) adaptada do Morphe.
+
+Atribuições adicionais de referências usadas no núcleo de empacotamento estão documentadas em [`NOTICE`](NOTICE).
 
 ---
 

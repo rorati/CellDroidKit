@@ -117,10 +117,9 @@ Official monochrome brand assets from the **CellDroidKit Media Kit** are availab
 
 ## Credits
 
-- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — screen entry/exit transition animation (*Shared Axis Z*) adapted from Morphe, along with interface inspiration.
-- [**Apache Commons Compress**](https://commons.apache.org/proper/commons-compress/) (`Apache-2.0`) and [**XZ for Java (Tukaani)**](https://tukaani.org/xz/java.html) — archive compression and extraction support.
-- **AndroidX / Jetpack Compose & Material 3** (`Apache-2.0`) and **Kotlin** (`Apache-2.0`) — Android UI and core platform libraries.
-- Full third-party license notices and open-source format references are listed in [`NOTICE`](NOTICE).
+- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — screen transition animation (*Shared Axis Z*) adapted from Morphe.
+
+Additional upstream attributions for the package core are documented in [`NOTICE`](NOTICE).
 
 ---
 
