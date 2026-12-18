@@ -5,6 +5,10 @@
 -keep class dev.celldroid.kit.crypto.NativeCryptoBridge {
     *;
 }
+-keep class dev.celldroid.kit.crypto.AndroidUserKeyVault { *; }
+-keep class dev.celldroid.core.crypto.** { *; }
+-keep class dev.celldroid.core.self.** { *; }
+-keep class dev.celldroid.core.license.** { *; }
 
 # kotlinx.serialization (RepackManifest, PkgTaskRecord, telemetria, BenchmarkReport/Status)
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod
@@ -44,11 +48,5 @@
 -keep class kotlinx.serialization.** { *; }
 -keep interface kotlinx.serialization.** { *; }
 -dontwarn kotlinx.coroutines.debug.**
--keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault
-
-# Registros persistidos (current.json, pending_gc.json, InstalledModuleRecord) e catálogo.
--keep,includedescriptorclasses class dev.celldroid.kit.module.**$$serializer { *; }
--keepclassmembers class dev.celldroid.kit.module.** {
-    *** Companion;
-    kotlinx.serialization.KSerializer serializer(...);
-}
+-keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault, SourceFile, LineNumberTable
+-renamesourcefileattribute SourceFile

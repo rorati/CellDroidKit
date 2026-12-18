@@ -37,6 +37,17 @@ secrets/
 tokens/
 token.json
 token.txt
+keys
+keys/
+*.keys
+data/keys
+*curves*
+idps.hex
+psid.hex
+act.dat
+*.rap
+*.rif
+eid*
 *.log
 *.swp
 *.tmp

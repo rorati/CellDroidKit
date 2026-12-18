@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="file" path="user_keys_vault" />
+    <exclude domain="file" path="user_keys_vault.bin" />
+    <exclude domain="sharedpref" path="user_keys_vault.xml" />
+    <exclude domain="sharedpref" path="celldroid_cdk_catalog.xml" />
+    <exclude domain="database" path="." />
+    <exclude domain="external" path="." />
+</full-backup-content>
