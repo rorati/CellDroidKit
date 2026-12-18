@@ -117,9 +117,10 @@ Os ativos vetoriais oficiais do **Media Kit do CellDroidKit** ficam em [`docs/br
 
 ## Créditos
 
-- [**webMAN MOD**](https://github.com/aldostools/webMAN-MOD) — mantido por [**aldostools**](https://github.com/aldostools) e colaboradores da comunidade. A integração local com o Console no CellDroidKit conversa diretamente com esse plugin.
-- **webMAN** — plugin original criado por **DeanK**.
-- [**wMANdroid**](https://github.com/rorati/wMANdroid) — aplicativo complementar para controlar o webMAN MOD na rede local.
+- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — animação de entrada e saída de telas (*Shared Axis Z*) adaptada do Morphe e inspiração de interface.
+- [**Apache Commons Compress**](https://commons.apache.org/proper/commons-compress/) (`Apache-2.0`) e [**XZ for Java (Tukaani)**](https://tukaani.org/xz/java.html) — suporte a compressão e extração de arquivos.
+- **AndroidX / Jetpack Compose & Material 3** (`Apache-2.0`) e **Kotlin** (`Apache-2.0`) — base de interface Android e bibliotecas principais.
+- Os avisos legais completos de terceiros e referências de formatos de código aberto estão listados em [`NOTICE`](NOTICE).
 
 ---
 
