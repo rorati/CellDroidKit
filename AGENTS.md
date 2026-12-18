@@ -23,7 +23,8 @@ Aplicativo Android modular **CellDroidKit** (`dev.celldroid.kit`) construído em
    - Escape `{`, `}` e `]` literais fora de quantificadores, evite `\x{...}`, e valide todas as regexes em `RegexIcuCompatibilityTest`.
 5. **Builds Release, assinatura e proibições:**
    - Builds **Release** são assinadas com `$HOME/.local/share/celldroidkit/signing/release.p12` (não incluir chaves nem `SHA256SUMS.txt` / checksums no repositório ou releases).
-   - Oculte detalhes técnicos de depuração e hardware atrás de `BuildConfig.DEBUG`.
+   - **Repositório de módulos no Release:** manter `rorati/celldroidkit-modules` **privado** durante debug/desenvolvimento; ao compilar/publicar o **Release**, aguardar o aviso do usuário sobre o momento de transformar o repositório em público (ou usar o repositório público indicado), conectando sempre sem token em Release (`AppContainer.readCatalogToken()` retorna `null` fora de `BuildConfig.DEBUG`).
+   - **Zero informações de depuração ("nerds") no Release:** retirar/ocultar completamente todas as informações técnicas/"nerds" de depuração quando `BuildConfig.DEBUG == false` — subtítulos `Debug · ...` (Hub e PKG Studio), tag de modo debug em Sobre, métricas/perfis técnicos de depuração em Desempenho, banner/diálogo de token privado em Módulos e qualquer diagnóstico de dev — confirmando no APK Release instalado antes de publicar.
 
 ## 3. Roadmap Registrado
 
