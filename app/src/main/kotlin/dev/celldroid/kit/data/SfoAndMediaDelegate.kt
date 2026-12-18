@@ -5,6 +5,9 @@ import dev.celldroid.kit.media.MediaGenerateResult
 import dev.celldroid.kit.media.MediaScaleMode
 import dev.celldroid.kit.media.PackageMediaGenerator
 import dev.celldroid.kit.media.PackageMediaPreset
+import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
+import dev.celldroid.kit.storage.PkgStudioSubdir
+import dev.celldroid.kit.storage.SafSourceOpener
 import dev.celldroid.kit.storage.resolveOrCreateSafSubdir
 import dev.celldroid.kit.storage.writeSafBytesFile
 import dev.celldroid.core.sfo.SfoDocument
@@ -12,6 +15,7 @@ import dev.celldroid.core.sfo.SfoFiles
 import dev.celldroid.core.sfo.SfoParser
 import dev.celldroid.core.sfo.SfoPresetKind
 import dev.celldroid.core.sfo.SfoTemplateFactory
+import dev.celldroid.core.sfo.SfoWriter
 import dev.celldroid.core.sfo.SfoXml
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -28,12 +32,21 @@ internal class SfoAndMediaDelegate(
     val sfoEditor: StateFlow<SfoEditorState?> = _sfoEditor.asStateFlow()
 
     fun editInspectedSfo(state: RealPkgInspectionState) {
-        val source = File(state.sourcePath)
-        require(source.isAbsolute) { "Escolha um pacote local." }
         val doc = requireNotNull(state.sfo) { "PARAM.SFO indisponível." }
-        val entry = state.summary.entries.firstOrNull { !it.isDirectory && it.path.equals("PARAM.SFO", true) }
-            ?: throw IOException("PARAM.SFO não encontrado no pacote.")
-        _sfoEditor.value = SfoEditorState(File(source, entry.path), doc, toSfoFieldsImpl(doc), source)
+        if (!state.sourcePath.startsWith("content://") && File(state.sourcePath).isAbsolute) {
+            val source = File(state.sourcePath)
+            val entry = state.summary.entries.firstOrNull { !it.isDirectory && it.path.equals("PARAM.SFO", true) }
+                ?: throw IOException("PARAM.SFO não encontrado no pacote.")
+            _sfoEditor.value = SfoEditorState(File(source, entry.path), doc, toSfoFieldsImpl(doc), source)
+        } else {
+            val sfoDir = CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+                File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+                PkgStudioSubdir.SFO,
+            )
+            val stem = state.summary.titleId.ifBlank { "PARAM" }.replace('/', '_').replace('\\', '_')
+            val outFile = File(sfoDir, "${stem}_PARAM.SFO")
+            _sfoEditor.value = SfoEditorState(outFile, doc, toSfoFieldsImpl(doc), packageSource = null)
+        }
     }
 
     fun clearPackageEditor() {
@@ -41,9 +54,66 @@ internal class SfoAndMediaDelegate(
     }
 
     suspend fun loadSfo(sfoFile: File): SfoEditorState = withContext(runtime.ioDispatcher) {
-        if (!sfoFile.isFile) throw IOException("Arquivo de parâmetros não encontrado: ${sfoFile.name}")
-        val doc = SfoParser.parse(sfoFile.readBytes())
+        val doc = SfoFiles.read(sfoFile)
         val state = SfoEditorState(sfoFile, doc, toSfoFieldsImpl(doc))
+        _sfoEditor.value = state
+        state
+    }
+
+    suspend fun loadSfoFromUri(uri: Uri, displayName: String): SfoEditorState = withContext(runtime.ioDispatcher) {
+        val ctx = runtime.requireContext()
+        val bytes = SafSourceOpener.readBytesLimited(ctx, uri, SfoFiles.MAX_SFO_BYTES.toInt())
+        val doc = SfoParser.parse(bytes)
+        val sfoDir = CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+            File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+            PkgStudioSubdir.SFO,
+        )
+        val safeName = displayName.replace('/', '_').replace('\\', '_').ifBlank { "PARAM.SFO" }
+        val fallbackFile = File(sfoDir, safeName)
+        val state = SfoEditorState(fallbackFile, doc, toSfoFieldsImpl(doc), packageSource = null, safUri = uri)
+        _sfoEditor.value = state
+        state
+    }
+
+    suspend fun saveSfoToUri(
+        uri: Uri,
+        fallbackFile: File,
+        document: SfoDocument,
+    ): Pair<SfoSaveResult, Boolean> = withContext(runtime.ioDispatcher) {
+        val ctx = runtime.requireContext()
+        val bytes = SfoWriter.write(document)
+        val wroteSaf = runCatching {
+            ctx.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(bytes)
+                out.flush()
+            } ?: return@runCatching false
+            true
+        }.getOrDefault(false)
+        if (wroteSaf) {
+            val state = SfoEditorState(fallbackFile, document, toSfoFieldsImpl(document), packageSource = null, safUri = uri)
+            _sfoEditor.value = state
+            return@withContext SfoSaveResult(fallbackFile, null, bytes.size) to true
+        }
+        val res = SfoFiles.writeAtomic(
+            file = fallbackFile,
+            document = document,
+            backup = runtime.preferencesStore.preferences.value.backupSfoOnSave,
+        )
+        _sfoEditor.value = SfoEditorState(res.file, document, toSfoFieldsImpl(document), packageSource = null, safUri = null)
+        SfoSaveResult(res.file, res.backupFile, res.bytesWritten) to false
+    }
+
+    suspend fun importSfoXmlFromUri(uri: Uri, displayName: String): SfoEditorState = withContext(runtime.ioDispatcher) {
+        val ctx = runtime.requireContext()
+        val bytes = SafSourceOpener.readBytesLimited(ctx, uri, 2 * 1024 * 1024)
+        val doc = SfoXml.parse(bytes)
+        val sfoDir = CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+            File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+            PkgStudioSubdir.SFO,
+        )
+        val stem = displayName.substringBeforeLast('.').replace('/', '_').replace('\\', '_').ifBlank { "PARAM" }
+        val defaultSfo = File(sfoDir, "$stem.SFO")
+        val state = SfoEditorState(defaultSfo, doc, toSfoFieldsImpl(doc), packageSource = null, safUri = null)
         _sfoEditor.value = state
         state
     }
@@ -63,11 +133,15 @@ internal class SfoAndMediaDelegate(
         if (!xmlFile.isFile) throw IOException("Arquivo XML não encontrado: ${xmlFile.name}")
         val doc = SfoXml.parse(xmlFile.readBytes())
         val current = _sfoEditor.value
-        val next = if (current != null) {
+        val next = if (current != null && current.packageSource == null && current.safUri == null) {
             current.copy(document = doc, fields = toSfoFieldsImpl(doc))
         } else {
-            val defaultSfo = File(runtime.preferencesStore.preferences.value.defaultOutputDir, "PARAM.SFO")
-            SfoEditorState(defaultSfo, doc, toSfoFieldsImpl(doc))
+            val sfoDir = CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+                File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+                PkgStudioSubdir.SFO,
+            )
+            val defaultSfo = File(sfoDir, "PARAM.SFO")
+            SfoEditorState(defaultSfo, doc, toSfoFieldsImpl(doc), packageSource = null, safUri = null)
         }
         _sfoEditor.value = next
         next
@@ -106,7 +180,13 @@ internal class SfoAndMediaDelegate(
             version = version,
             systemVersion = systemVersion,
         )
-        val outFile = destinationFile ?: File(runtime.preferencesStore.preferences.value.defaultOutputDir, "PARAM.SFO")
+        val outFile = destinationFile ?: File(
+            CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+                File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+                PkgStudioSubdir.SFO,
+            ),
+            "PARAM.SFO",
+        )
         val state = SfoEditorState(outFile, doc, toSfoFieldsImpl(doc))
         _sfoEditor.value = state
         state
@@ -124,7 +204,10 @@ internal class SfoAndMediaDelegate(
         if (safTreeUri != null) {
             PackageMediaGenerator.generateToSafTree(ctx, sourceFile, sourceUri, preset, scaleMode, safTreeUri)
         } else {
-            val dir = localOutputDir ?: File(runtime.preferencesStore.preferences.value.defaultOutputDir)
+            val dir = localOutputDir ?: CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+                File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+                PkgStudioSubdir.MEDIA,
+            )
             PackageMediaGenerator.generateToFile(ctx, sourceFile, sourceUri, preset, scaleMode, dir)
         }
     }
@@ -141,11 +224,38 @@ internal class SfoAndMediaDelegate(
             val tree = resolveOrCreateSafSubdir(ctx, safTreeUri, "")
             writeSafBytesFile(ctx, tree, fileName, "image/png", bytes)
         } else {
-            val dir = localOutputDir ?: File(runtime.preferencesStore.preferences.value.defaultOutputDir)
+            val dir = localOutputDir ?: CellDroidWorkspaceDirs.ensurePkgStudioSubdir(
+                File(runtime.preferencesStore.preferences.value.defaultOutputDir),
+                PkgStudioSubdir.MEDIA,
+            )
             if (!dir.exists() && !dir.mkdirs()) throw IOException("Não foi possível criar ${dir.name}")
-            val out = File(dir, fileName)
-            out.writeBytes(bytes)
+            val out = uniqueMediaFile(dir, fileName)
+            val tmp = File(dir, ".${out.name}.tmp")
+            try {
+                tmp.writeBytes(bytes)
+                if (!tmp.renameTo(out)) {
+                    out.writeBytes(bytes)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
+            }
             out.absolutePath
+        }
+    }
+
+    private fun uniqueMediaFile(dir: File, requestedName: String): File {
+        val clean = requestedName.replace('/', '_').replace('\\', '_').ifBlank { "media.png" }
+        val first = File(dir, clean)
+        if (!first.exists()) return first
+        val dot = clean.lastIndexOf('.')
+        val stem = if (dot > 0) clean.substring(0, dot) else clean
+        val ext = if (dot > 0) clean.substring(dot) else ""
+        var idx = 2
+        while (true) {
+            val next = File(dir, "${stem}_$idx$ext")
+            if (!next.exists()) return next
+            idx++
         }
     }
 }

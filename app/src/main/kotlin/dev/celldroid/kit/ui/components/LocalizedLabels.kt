@@ -4,7 +4,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.res.stringResource
 import dev.celldroid.core.bench.BenchmarkSuiteMode
 import dev.celldroid.core.catalog.CatalogTabTarget
+import dev.celldroid.core.format.PkgClassification
+import dev.celldroid.core.format.PkgContentPlatform
+import dev.celldroid.core.format.PkgInstallDestination
+import dev.celldroid.core.format.PkgLicenseRequirement
+import dev.celldroid.core.format.PkgRegion
+import dev.celldroid.core.format.PkgSemanticType
 import dev.celldroid.core.self.BinaryKind
+import dev.celldroid.core.service.PkgAuditCheck
+import dev.celldroid.core.service.PkgCompatibilityAuditor
 import dev.celldroid.core.service.PkgPerformancePolicy
 import dev.celldroid.core.sfo.SfoPresetKind
 import dev.celldroid.kit.R
@@ -73,6 +81,8 @@ internal val SfoPresetKind.labelRes: Int
         SfoPresetKind.CLASSIC_CON2 -> R.string.category_classic_two
         SfoPresetKind.CLASSIC_CON1 -> R.string.category_classic_one
         SfoPresetKind.PORTABLE_MINIS -> R.string.preset_minis
+        SfoPresetKind.PORTABLE_REMASTER -> R.string.preset_portable_remaster
+        SfoPresetKind.MENU_WEB_LINK -> R.string.preset_web_link
         SfoPresetKind.VIDEO_MEDIA -> R.string.preset_video
     }
 
@@ -148,3 +158,110 @@ internal fun safeSfoKey(key: String): String = when {
     key.substringBefore('_').endsWith('P') -> stringResource(R.string.sfo_portable_firmware)
     else -> stringResource(R.string.sfo_firmware)
 }
+
+/** Exceção autorizada de marcas somente para exibição no PKG Studio (plataformas reais). */
+internal fun pkgTypeLabelRes(classification: PkgClassification): Int = when (classification.type) {
+    PkgSemanticType.GAME -> when (classification.platform) {
+        PkgContentPlatform.CLASSIC_2 -> R.string.pkg_type_platform_c2
+        PkgContentPlatform.CLASSIC_1 -> R.string.pkg_type_platform_c1
+        PkgContentPlatform.PORTABLE_MINIS -> R.string.pkg_type_platform_p_minis
+        PkgContentPlatform.PORTABLE_REMASTER -> R.string.pkg_type_platform_p_remaster
+        PkgContentPlatform.PORTABLE -> R.string.pkg_type_platform_p_game
+        else -> R.string.pkg_type_platform_c3_game
+    }
+    PkgSemanticType.HOMEBREW_APP -> when (classification.platform) {
+        PkgContentPlatform.PORTABLE_MINIS -> R.string.pkg_type_platform_p_minis
+        PkgContentPlatform.PORTABLE_REMASTER -> R.string.pkg_type_platform_p_remaster
+        else -> R.string.pkg_type_homebrew_app
+    }
+    PkgSemanticType.UPDATE -> R.string.pkg_type_platform_c3_update
+    PkgSemanticType.DLC_EXTRA -> R.string.pkg_type_platform_c3_dlc
+    PkgSemanticType.THEME -> R.string.pkg_type_theme
+    PkgSemanticType.AVATAR -> R.string.pkg_type_avatar
+    PkgSemanticType.SAVE_DATA -> R.string.pkg_type_save_data
+    PkgSemanticType.LICENSE -> R.string.pkg_type_license
+    PkgSemanticType.UNKNOWN -> R.string.pkg_type_unknown
+}
+
+internal fun pkgPlatformChipLabelRes(platform: PkgContentPlatform): Int? = when (platform) {
+    PkgContentPlatform.CONSOLE_3 -> R.string.pkg_platform_chip_c3
+    PkgContentPlatform.CLASSIC_2 -> R.string.pkg_platform_chip_c2
+    PkgContentPlatform.CLASSIC_1 -> R.string.pkg_platform_chip_c1
+    PkgContentPlatform.PORTABLE,
+    PkgContentPlatform.PORTABLE_MINIS,
+    PkgContentPlatform.PORTABLE_REMASTER -> R.string.pkg_platform_chip_p
+    PkgContentPlatform.UNKNOWN -> null
+}
+
+internal fun pkgRegionLabelRes(region: PkgRegion): Int = when (region) {
+    PkgRegion.US -> R.string.pkg_region_us
+    PkgRegion.EU -> R.string.pkg_region_eu
+    PkgRegion.JP -> R.string.pkg_region_jp
+    PkgRegion.ASIA -> R.string.pkg_region_asia
+    PkgRegion.KOREA -> R.string.pkg_region_korea
+    PkgRegion.FREE_HOMEBREW -> R.string.pkg_region_free
+    PkgRegion.UNKNOWN -> R.string.pkg_region_unknown
+}
+
+internal fun pkgRegionFlag(region: PkgRegion): String = when (region) {
+    PkgRegion.US -> "🇺🇸"
+    PkgRegion.EU -> "🇪🇺"
+    PkgRegion.JP -> "🇯🇵"
+    PkgRegion.ASIA -> "🌏"
+    PkgRegion.KOREA -> "🇰🇷"
+    PkgRegion.FREE_HOMEBREW -> "🌐"
+    PkgRegion.UNKNOWN -> "❓"
+}
+
+internal fun pkgInstallDestinationDescRes(dest: PkgInstallDestination): Int = when (dest) {
+    PkgInstallDestination.GAME_HDD -> R.string.pkg_dest_game_hdd
+    PkgInstallDestination.UPDATE_PATCH_HDD -> R.string.pkg_dest_update_hdd
+    PkgInstallDestination.DLC_GAMEDATA_HDD -> R.string.pkg_dest_gamedata_hdd
+    PkgInstallDestination.THEME_HDD -> R.string.pkg_dest_theme_hdd
+    PkgInstallDestination.AVATAR_HDD -> R.string.pkg_dest_avatar_hdd
+    PkgInstallDestination.SAVE_HDD -> R.string.pkg_dest_save_hdd
+    PkgInstallDestination.EXDATA_LICENSE -> R.string.pkg_dest_exdata_hdd
+    PkgInstallDestination.CUSTOM_HDD_PATH -> R.string.pkg_dest_custom_hdd
+    PkgInstallDestination.UNKNOWN -> R.string.pkg_dest_unknown
+}
+
+internal fun pkgLicenseReqDescRes(req: PkgLicenseRequirement): Int = when (req) {
+    PkgLicenseRequirement.FREE -> R.string.pkg_license_free
+    PkgLicenseRequirement.REQUIRES_RAP_RIF -> R.string.pkg_license_required
+    PkgLicenseRequirement.IS_LICENSE_PKG -> R.string.pkg_license_is_pkg
+    PkgLicenseRequirement.UNKNOWN -> R.string.pkg_license_unknown
+}
+
+@Composable
+internal fun localizedAuditTitle(check: PkgAuditCheck): String = when (check.code) {
+    PkgCompatibilityAuditor.CODE_MODE_FINALIZED -> stringResource(R.string.audit_mode_finalized_title)
+    PkgCompatibilityAuditor.CODE_MODE_STANDARD -> stringResource(R.string.audit_mode_standard_title)
+    PkgCompatibilityAuditor.CODE_MODE_UNKNOWN -> stringResource(R.string.audit_mode_unknown_title)
+    PkgCompatibilityAuditor.CODE_SFO_OK -> stringResource(R.string.audit_sfo_ok_title)
+    PkgCompatibilityAuditor.CODE_CUSTOM_PATH -> stringResource(R.string.audit_custom_path_title)
+    PkgCompatibilityAuditor.CODE_ATOMIC_NO_SFO -> stringResource(R.string.audit_atomic_no_sfo_title)
+    PkgCompatibilityAuditor.CODE_SFO_MISSING -> stringResource(R.string.audit_sfo_missing_title)
+    PkgCompatibilityAuditor.CODE_MIN_SYS_VER -> stringResource(R.string.audit_min_fw_title)
+    PkgCompatibilityAuditor.CODE_GD_HAS_EBOOT -> stringResource(R.string.audit_gd_eboot_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_BAD_DIGEST -> stringResource(R.string.audit_eboot_bad_digest_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_FSELF_NPDRM,
+    PkgCompatibilityAuditor.CODE_EBOOT_FSELF -> stringResource(R.string.audit_eboot_fself_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_DISC_SELF -> stringResource(R.string.audit_eboot_disc_self_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_SELF -> stringResource(R.string.audit_eboot_self_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_ELF64 -> stringResource(R.string.audit_eboot_elf64_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_UNKNOWN -> stringResource(R.string.audit_eboot_unknown_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_PRESENT -> stringResource(R.string.audit_eboot_present_title)
+    PkgCompatibilityAuditor.CODE_EBOOT_MISSING -> stringResource(R.string.audit_eboot_missing_title)
+    PkgCompatibilityAuditor.CODE_NO_EXEC_EXPECTED -> stringResource(R.string.audit_no_exec_expected_title)
+    PkgCompatibilityAuditor.CODE_ICON_AND_PIC1,
+    PkgCompatibilityAuditor.CODE_ICON_ONLY -> stringResource(R.string.audit_icon_ok_title)
+    PkgCompatibilityAuditor.CODE_ICON_MISSING -> stringResource(R.string.audit_icon_missing_title)
+    PkgCompatibilityAuditor.CODE_C00_PRESENT -> stringResource(R.string.audit_c00_title)
+    PkgCompatibilityAuditor.CODE_TROPDIR_PRESENT -> stringResource(R.string.audit_tropdir_title)
+    PkgCompatibilityAuditor.CODE_FAT32_SPLIT -> stringResource(R.string.audit_fat32_split_title)
+    PkgCompatibilityAuditor.CODE_FAT32_EXCEEDS -> stringResource(R.string.audit_fat32_exceeds_title)
+    PkgCompatibilityAuditor.CODE_FAT32_OK -> stringResource(R.string.audit_fat32_ok_title)
+    else -> check.title
+}
+
+internal val PkgSemanticType.isKnown: Boolean get() = this != PkgSemanticType.UNKNOWN

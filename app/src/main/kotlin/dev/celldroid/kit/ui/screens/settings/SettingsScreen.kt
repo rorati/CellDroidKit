@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
@@ -35,7 +36,6 @@ import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.Widgets
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,10 +62,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.AppLanguage
@@ -72,6 +75,7 @@ import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ColorPalettePreset
 import dev.celldroid.kit.model.ThemeMode
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
+import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
@@ -97,6 +101,8 @@ fun SettingsScreen(
     onOpenAppearance: () -> Unit,
     onOpenNotifications: () -> Unit,
     onOpenPerformance: () -> Unit,
+    onOpenKeys: () -> Unit = {},
+    keyVaultStatus: UserKeyVaultStatus = UserKeyVaultStatus(),
     onOpenAppUpdate: () -> Unit,
     onPickDefaultOutputDir: () -> Unit,
     onDefaultOutputDirChange: (String) -> Unit,
@@ -191,6 +197,17 @@ fun SettingsScreen(
             title = stringResource(R.string.settings_storage_title),
             subtitle = readableOutputDir,
             onClick = { showStorageDialog = true },
+        ),
+        CellDroidSettingsRowItem(
+            key = "user_keys",
+            icon = Icons.Rounded.Key,
+            title = stringResource(R.string.keys_screen_title),
+            subtitle = if (keyVaultStatus.hasKeys) {
+                stringResource(R.string.keys_settings_subtitle_loaded, keyVaultStatus.scetoolEntryCount, keyVaultStatus.curveCount)
+            } else {
+                stringResource(R.string.keys_settings_subtitle_empty)
+            },
+            onClick = onOpenKeys,
         ),
         CellDroidSettingsRowItem(
             key = "backup_sfo",
@@ -313,12 +330,12 @@ fun SettingsScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = scheme.background,
+        containerColor = Color.Transparent,
         contentColor = scheme.onBackground,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = scheme.background,
+                    containerColor = Color.Transparent,
                     scrolledContainerColor = scheme.surfaceContainer,
                 ),
                 title = {
@@ -494,133 +511,136 @@ fun SettingsScreen(
         }
     }
 
-    if (showStorageDialog) {
-        var dirDraft by rememberSaveable(preferences.defaultOutputDir) { mutableStateOf(preferences.defaultOutputDir) }
-        AlertDialog(
-            onDismissRequest = { showStorageDialog = false },
-            title = { Text(stringResource(R.string.settings_storage_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
-                    OutlinedTextField(
-                        value = dirDraft,
-                        onValueChange = { dirDraft = it },
-                        label = { Text(stringResource(R.string.settings_output)) },
-                        maxLines = 2,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+    var dirDraft by rememberSaveable(preferences.defaultOutputDir) { mutableStateOf(preferences.defaultOutputDir) }
+    LaunchedEffect(showStorageDialog, preferences.defaultOutputDir) {
+        if (showStorageDialog) {
+            dirDraft = preferences.defaultOutputDir
+        }
+    }
+    CellDroidAnimatedDialog(
+        visible = showStorageDialog,
+        onDismissRequest = { showStorageDialog = false },
+        title = { Text(stringResource(R.string.settings_storage_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                OutlinedTextField(
+                    value = dirDraft,
+                    onValueChange = { dirDraft = it },
+                    label = { Text(stringResource(R.string.settings_output)) },
+                    maxLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    text = stringResource(
+                        R.string.settings_storage_root_note,
+                        "${File(dirDraft).name}/${CellDroidWorkspaceDirs.PKG_STUDIO_DIR_NAME}",
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = {
+                        showStorageDialog = false
+                        onPickDefaultOutputDir()
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                     Text(
-                        text = stringResource(
-                            R.string.settings_storage_root_note,
-                            "${File(dirDraft).name}/${CellDroidWorkspaceDirs.PKG_STUDIO_DIR_NAME}",
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant,
+                        text = stringResource(R.string.settings_pick),
+                        modifier = Modifier.padding(start = 6.dp),
                     )
+                }
+                TextButton(
+                    onClick = {
+                        val rootDefault = CellDroidWorkspaceDirs.defaultRootDir().absolutePath
+                        dirDraft = rootDefault
+                        onRestoreDefaultOutputDir()
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(stringResource(R.string.settings_storage_restore_default))
+                }
+                if (!hasAllFilesAccess) {
                     OutlinedButton(
                         onClick = {
                             showStorageDialog = false
-                            onPickDefaultOutputDir()
+                            onRequestAllFilesAccess()
                         },
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Text(stringResource(R.string.settings_storage_grant_root))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onDefaultOutputDirChange(dirDraft.trim().ifBlank { preferences.defaultOutputDir })
+                    showStorageDialog = false
+                },
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { showStorageDialog = false },
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+
+    CellDroidAnimatedDialog(
+        visible = showLanguageDialog,
+        onDismissRequest = { showLanguageDialog = false },
+        icon = { Icon(Icons.Rounded.Translate, contentDescription = null, tint = scheme.primary) },
+        title = { Text(stringResource(R.string.settings_language_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                AppLanguage.entries.forEach { lang ->
+                    val selected = preferences.appLanguage == lang
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = MdSpacing.minTouchTarget)
+                            .clip(RoundedCornerShape(12.dp))
+                            .selectable(
+                                selected = selected,
+                                role = Role.RadioButton,
+                                onClick = {
+                                    showLanguageDialog = false
+                                    onLanguageChange(lang)
+                                },
+                            )
+                            .padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = selected, onClick = null)
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            text = stringResource(R.string.settings_pick),
-                            modifier = Modifier.padding(start = 6.dp),
+                            text = stringResource(lang.labelRes()),
+                            style = MaterialTheme.typography.bodyLarge,
                         )
                     }
-                    TextButton(
-                        onClick = {
-                            val rootDefault = CellDroidWorkspaceDirs.defaultRootDir().absolutePath
-                            dirDraft = rootDefault
-                            onRestoreDefaultOutputDir()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(stringResource(R.string.settings_storage_restore_default))
-                    }
-                    if (!hasAllFilesAccess) {
-                        OutlinedButton(
-                            onClick = {
-                                showStorageDialog = false
-                                onRequestAllFilesAccess()
-                            },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(stringResource(R.string.settings_storage_grant_root))
-                        }
-                    }
                 }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onDefaultOutputDirChange(dirDraft.trim().ifBlank { preferences.defaultOutputDir })
-                        showStorageDialog = false
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                ) {
-                    Text(stringResource(R.string.action_save))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showStorageDialog = false },
-                    shapes = ButtonDefaults.shapes(),
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
-    }
-
-    if (showLanguageDialog) {
-        AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
-            icon = { Icon(Icons.Rounded.Translate, contentDescription = null, tint = scheme.primary) },
-            title = { Text(stringResource(R.string.settings_language_title)) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    AppLanguage.entries.forEach { lang ->
-                        val selected = preferences.appLanguage == lang
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = MdSpacing.minTouchTarget)
-                                .clip(RoundedCornerShape(12.dp))
-                                .selectable(
-                                    selected = selected,
-                                    role = Role.RadioButton,
-                                    onClick = {
-                                        showLanguageDialog = false
-                                        onLanguageChange(lang)
-                                    },
-                                )
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            RadioButton(selected = selected, onClick = null)
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = stringResource(lang.labelRes()),
-                                style = MaterialTheme.typography.bodyLarge,
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { showLanguageDialog = false },
-                    shapes = ButtonDefaults.shapes(),
-                ) {
-                    Text(stringResource(R.string.action_close))
-                }
-            },
-        )
-    }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { showLanguageDialog = false },
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_close))
+            }
+        },
+    )
 }
 
 internal fun AppLanguage.labelRes(): Int = when (this) {

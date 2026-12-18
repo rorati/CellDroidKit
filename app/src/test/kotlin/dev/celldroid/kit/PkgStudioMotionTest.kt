@@ -130,4 +130,23 @@ class PkgStudioMotionTest {
         assertNotEquals(predictiveExitFull, predictiveExitReduced)
         assertEquals(Spring.DampingRatioNoBouncy, pagerSnap.dampingRatio)
     }
+
+    @Test
+    fun dialogTransitionsRespectReducedMotion() {
+        val enterFull = PkgStudioMotion.dialogEnter(reducedMotion = false)
+        val enterReduced = PkgStudioMotion.dialogEnter(reducedMotion = true)
+        val exitFull = PkgStudioMotion.dialogExit(reducedMotion = false)
+        val exitReduced = PkgStudioMotion.dialogExit(reducedMotion = true)
+        val scrimEnterFull = PkgStudioMotion.dialogScrimEnter(reducedMotion = false)
+        val scrimEnterReduced = PkgStudioMotion.dialogScrimEnter(reducedMotion = true)
+        val scrimExitFull = PkgStudioMotion.dialogScrimExit(reducedMotion = false)
+        val scrimExitReduced = PkgStudioMotion.dialogScrimExit(reducedMotion = true)
+
+        assertNotNull(enterFull)
+        assertNotNull(exitFull)
+        assertNotEquals(enterFull, enterReduced)
+        assertNotEquals(exitFull, exitReduced)
+        assertNotEquals(scrimEnterFull, scrimEnterReduced)
+        assertNotEquals(scrimExitFull, scrimExitReduced)
+    }
 }

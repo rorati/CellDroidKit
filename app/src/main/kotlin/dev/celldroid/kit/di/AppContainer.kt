@@ -2,8 +2,10 @@ package dev.celldroid.kit.di
 
 import android.content.Context
 import dev.celldroid.core.service.PkgRuntimeMemory
+import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.bench.AndroidBenchmarkCoordinator
 import dev.celldroid.kit.console.ConsoleConnectionManager
+import dev.celldroid.kit.crypto.AndroidUserKeyVault
 import dev.celldroid.kit.data.AndroidHardwareStateProvider
 import dev.celldroid.kit.data.DataStorePkgPreferencesStore
 import dev.celldroid.kit.data.PkgCryptoProvider
@@ -22,6 +24,7 @@ import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
+import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioController
 import dev.celldroid.kit.update.AppUpdateClient
 import dev.celldroid.isokit.IsoKit
 import dev.celldroid.isokit.IsoKitConfig
@@ -42,6 +45,9 @@ class AppContainer(
     private val context: Context,
 ) {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val lifecycleLock = Any()
+    @Volatile
+    private var appInForeground: Boolean = false
     private var foregroundStartJob: Job? = null
 
     @Volatile
@@ -58,6 +64,10 @@ class AppContainer(
     }
 
     val cryptoProvider: PkgCryptoProvider by lazy { PkgCryptoProvider() }
+
+    val userKeyVault: AndroidUserKeyVault by lazy {
+        AndroidUserKeyVault(context.applicationContext)
+    }
 
     val hardwareStateProvider: AndroidHardwareStateProvider by lazy {
         AndroidHardwareStateProvider(context.applicationContext)
@@ -103,32 +113,41 @@ class AppContainer(
             realRepository.lanCatalogState.value.isRunning
 
     fun onAppForegrounded() {
-        foregroundStartJob?.cancel()
-        foregroundStartJob = appScope.launch {
-            val prefs = preferencesStore.awaitLoadedPreferences()
-            val wmanInstalled = webmanBridge.isWmanInstalled()
-            if (storageAccessManager.hasAllFilesAccess()) {
-                withContext(Dispatchers.IO) {
-                    CellDroidWorkspaceDirs.ensureWorkspaceStructure(File(prefs.defaultOutputDir))
+        synchronized(lifecycleLock) {
+            appInForeground = true
+            foregroundStartJob?.cancel()
+            foregroundStartJob = appScope.launch {
+                val prefs = preferencesStore.awaitLoadedPreferences()
+                val wmanInstalled = webmanBridge.isWmanInstalled()
+                if (storageAccessManager.hasAllFilesAccess()) {
+                    withContext(Dispatchers.IO) {
+                        CellDroidWorkspaceDirs.ensureWorkspaceStructure(File(prefs.defaultOutputDir))
+                    }
+                }
+                synchronized(lifecycleLock) {
+                    if (!appInForeground) return@launch
+                    consoleConnectionManager.onForeground(
+                        activeProfile = prefs.activeConsole,
+                        wmanInstalled = wmanInstalled,
+                        onAutoDiscoveredConsole = { discoveredProfile ->
+                            appScope.launch {
+                                preferencesStore.upsertConsole(discoveredProfile)
+                                preferencesStore.setActiveConsole(discoveredProfile.id)
+                            }
+                        },
+                    )
                 }
             }
-            consoleConnectionManager.onForeground(
-                activeProfile = prefs.activeConsole,
-                wmanInstalled = wmanInstalled,
-                onAutoDiscoveredConsole = { discoveredProfile ->
-                    appScope.launch {
-                        preferencesStore.upsertConsole(discoveredProfile)
-                        preferencesStore.setActiveConsole(discoveredProfile.id)
-                    }
-                },
-            )
         }
     }
 
     fun onAppBackgrounded() {
-        foregroundStartJob?.cancel()
-        foregroundStartJob = null
-        consoleConnectionManager.suspendForBackground()
+        synchronized(lifecycleLock) {
+            appInForeground = false
+            foregroundStartJob?.cancel()
+            foregroundStartJob = null
+            consoleConnectionManager.suspendForBackground()
+        }
         if (!hasActiveBackgroundWork()) {
             realRepository.stopLanLogReceiver()
             PkgRuntimeMemory.releaseIdleBuffers()
@@ -142,6 +161,9 @@ class AppContainer(
                 val previous = activeId.getAndSet(task?.id)
                 if (task != null && (previous != task.id || !PkgTaskService.isRunning.get())) {
                     PkgTaskService.ensureStarted(context.applicationContext)
+                } else if (task == null && !appInForeground && !hasActiveBackgroundWork()) {
+                    realRepository.stopLanLogReceiver()
+                    PkgRuntimeMemory.releaseIdleBuffers()
                 }
             }
         }
@@ -163,6 +185,17 @@ class AppContainer(
             webmanBridge = webmanBridge,
             hardwareStateProvider = hardwareStateProvider,
             appContext = context.applicationContext,
+        )
+    }
+
+    val pkgStudioController: PkgStudioController by lazy {
+        PkgStudioController(
+            context = context.applicationContext,
+            scope = appScope,
+            repository = realRepository,
+            preferencesStore = preferencesStore,
+            storageAccessManager = storageAccessManager,
+            userKeyVault = userKeyVault,
         )
     }
 
@@ -197,8 +230,10 @@ class AppContainer(
         _localeTag.value = overrideTag?.takeIf { it.isNotBlank() } ?: resolveCurrentLocaleTag()
     }
 
-    fun readCatalogToken(): String? =
-        catalogPrefs.getString(KEY_CATALOG_TOKEN, null)?.takeIf { it.isNotBlank() }
+    fun readCatalogToken(): String? {
+        if (!BuildConfig.DEBUG) return null
+        return catalogPrefs.getString(KEY_CATALOG_TOKEN, null)?.takeIf { it.isNotBlank() }
+    }
 
     fun saveCatalogToken(token: String) {
         val clean = token.trim()

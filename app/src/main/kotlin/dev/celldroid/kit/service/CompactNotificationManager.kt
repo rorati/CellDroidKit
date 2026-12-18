@@ -73,14 +73,14 @@ class CompactNotificationManager(
         description: String,
         importance: Int,
     ) {
-        if (nm.getNotificationChannel(id) == null) {
-            nm.createNotificationChannel(
-                NotificationChannel(id, name, importance).apply {
-                    this.description = description
-                    setShowBadge(importance >= NotificationManager.IMPORTANCE_DEFAULT)
-                },
-            )
-        }
+        val existing = nm.getNotificationChannel(id)
+        val effectiveImportance = existing?.importance ?: importance
+        nm.createNotificationChannel(
+            NotificationChannel(id, name, effectiveImportance).apply {
+                this.description = description
+                setShowBadge(effectiveImportance >= NotificationManager.IMPORTANCE_DEFAULT)
+            },
+        )
     }
 
     fun notifySystem(
@@ -127,11 +127,17 @@ class CompactNotificationManager(
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                 .setAutoCancel(true)
+                .setOngoing(false)
                 .setSilent(silent)
                 .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
                 .setContentIntent(pendingIntent)
                 .build()
-            nm.notify(nextNotificationId.getAndIncrement(), notification)
+            val notificationId = if (category == SystemNotificationCategory.CONSOLE) {
+                CONSOLE_NOTIFICATION_ID
+            } else {
+                nextNotificationId.getAndIncrement()
+            }
+            nm.notify(notificationId, notification)
         }
     }
 
@@ -156,6 +162,7 @@ class CompactNotificationManager(
         const val CHANNEL_UPDATES = "celldroid_updates"
         const val CHANNEL_CONSOLE = "celldroid_console"
         private const val REQUEST_LAUNCH = 42
+        private const val CONSOLE_NOTIFICATION_ID = 0x51FF
         private const val BASE_NOTIFICATION_ID = 0x5200
     }
 }

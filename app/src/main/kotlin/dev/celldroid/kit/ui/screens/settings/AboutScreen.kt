@@ -13,16 +13,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Article
@@ -35,7 +35,6 @@ import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.VerifiedUser
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -73,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
+import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
@@ -136,7 +136,7 @@ fun AboutScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = scheme.background,
+                    containerColor = Color.Transparent,
                     scrolledContainerColor = scheme.surfaceContainer,
                 ),
                 title = { Text(stringResource(R.string.about_screen_title)) },
@@ -151,270 +151,264 @@ fun AboutScreen(
             )
         },
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(
-                start = MdSpacing.md,
-                top = MdSpacing.sm,
-                end = MdSpacing.md,
-                bottom = 32.dp,
-            ),
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(
+                    start = MdSpacing.md,
+                    top = MdSpacing.sm,
+                    end = MdSpacing.md,
+                    bottom = 32.dp,
+                ),
             verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
         ) {
-            item(key = "about_hero", contentType = "hero") {
-                val heroGradient = Brush.linearGradient(
+            val heroGradient = remember(scheme.primaryContainer, scheme.surfaceContainerLow, isDark) {
+                Brush.linearGradient(
                     colors = listOf(
                         scheme.primaryContainer.copy(alpha = if (isDark) 0.34f else 0.48f),
                         scheme.surfaceContainerLow.copy(alpha = if (isDark) 0.94f else 0.98f),
                     ),
                 )
-                Surface(
-                    shape = RoundedCornerShape(24.dp),
-                    color = Color.Transparent,
-                    contentColor = scheme.onSurface,
-                    border = CellDroidCardTokens.cardBorder(accent = true),
+            }
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color.Transparent,
+                contentColor = scheme.onSurface,
+                border = CellDroidCardTokens.cardBorder(accent = true),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) {
+                        versionTapCount++
+                        if (versionTapCount >= 7) {
+                            versionTapCount = 0
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            showBuildDetailsDialog = true
+                        }
+                    },
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) {
-                            versionTapCount++
-                            if (versionTapCount >= 7) {
-                                versionTapCount = 0
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                showBuildDetailsDialog = true
-                            }
-                        },
+                        .background(heroGradient)
+                        .padding(horizontal = 20.dp, vertical = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(heroGradient)
-                            .padding(horizontal = 20.dp, vertical = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Surface(
-                            shape = PkgStudioExpressiveShapes.cookie6Sided(),
-                            color = scheme.primaryContainer,
-                            border = BorderStroke(1.5.dp, scheme.primary.copy(alpha = 0.38f)),
-                            modifier = Modifier.size(78.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_celldroidkit_logo),
-                                    contentDescription = stringResource(R.string.app_name),
-                                    tint = scheme.onPrimaryContainer,
-                                    modifier = Modifier.size(46.dp),
-                                )
-                            }
-                        }
-
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Text(
-                                text = stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.headlineSmall,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = stringResource(R.string.about_tagline),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = scheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center,
-                            )
-                        }
-
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            AboutBadgeChip(
-                                label = "v${BuildConfig.VERSION_NAME}",
-                                containerColor = scheme.primaryContainer,
-                                contentColor = scheme.onPrimaryContainer,
-                                monospace = true,
-                            )
-                            AboutBadgeChip(
-                                label = stringResource(channelLabel),
-                                containerColor = scheme.secondaryContainer,
-                                contentColor = scheme.onSecondaryContainer,
-                            )
-                            AboutBadgeChip(
-                                label = stringResource(R.string.about_chip_design),
-                                containerColor = scheme.surfaceContainerHigh,
-                                contentColor = scheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            }
-
-            item(key = "about_community", contentType = "community") {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CellDroidSectionHeader(
-                        icon = Icons.Rounded.Public,
-                        title = stringResource(R.string.about_section_community),
-                    )
-
-                    val repoInteraction = remember { MutableInteractionSource() }
                     Surface(
-                        onClick = { onOpenUrl(URL_GITHUB_REPO) },
-                        interactionSource = repoInteraction,
-                        shape = RoundedCornerShape(18.dp),
-                        color = scheme.primary.copy(alpha = if (isDark) 0.14f else 0.10f),
-                        contentColor = scheme.onSurface,
-                        border = BorderStroke(1.dp, scheme.primary.copy(alpha = if (isDark) 0.34f else 0.25f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .expressivePressScale(repoInteraction, pressedScale = 0.985f),
+                        shape = PkgStudioExpressiveShapes.cookie6Sided(),
+                        color = scheme.primaryContainer,
+                        border = BorderStroke(1.5.dp, scheme.primary.copy(alpha = 0.38f)),
+                        modifier = Modifier.size(78.dp),
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Code,
-                                contentDescription = null,
-                                tint = scheme.primary,
-                                modifier = Modifier.size(24.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = stringResource(R.string.about_repo_title),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.Medium,
-                                )
-                                Text(
-                                    text = stringResource(R.string.about_repo_subtitle),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                )
-                            }
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                                contentDescription = null,
-                                tint = scheme.primary,
-                                modifier = Modifier.size(18.dp),
+                                painter = painterResource(R.drawable.ic_celldroidkit_logo),
+                                contentDescription = stringResource(R.string.app_name),
+                                tint = scheme.onPrimaryContainer,
+                                modifier = Modifier.size(46.dp),
                             )
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        AboutLinkTile(
-                            icon = Icons.AutoMirrored.Rounded.Article,
-                            label = stringResource(R.string.about_tile_changelog),
-                            onClick = { showChangelogSheet = true },
-                            modifier = Modifier.weight(1f),
+                        Text(
+                            text = stringResource(R.string.app_name),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.Bold,
                         )
-                        AboutLinkTile(
-                            icon = Icons.Rounded.BugReport,
-                            label = stringResource(R.string.about_tile_issues),
-                            onClick = { onOpenUrl(URL_GITHUB_ISSUES) },
-                            modifier = Modifier.weight(1f),
+                        Text(
+                            text = stringResource(R.string.about_tagline),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
                         )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        AboutLinkTile(
-                            icon = Icons.Rounded.Explore,
-                            label = stringResource(R.string.about_tile_onboarding),
-                            onClick = onReplayOnboarding,
-                            modifier = Modifier.weight(1f),
+                        AboutBadgeChip(
+                            label = "v${BuildConfig.VERSION_NAME}",
+                            containerColor = scheme.primaryContainer,
+                            contentColor = scheme.onPrimaryContainer,
+                            monospace = true,
                         )
-                        AboutLinkTile(
-                            icon = Icons.Rounded.ContentCopy,
-                            label = stringResource(R.string.about_tile_copy_diag),
-                            onClick = {
-                                copyDiagnosticsToClipboard(context, buildDetailsText)
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                onDiagnosticsCopied()
-                            },
-                            modifier = Modifier.weight(1f),
+                        AboutBadgeChip(
+                            label = stringResource(channelLabel),
+                            containerColor = scheme.secondaryContainer,
+                            contentColor = scheme.onSecondaryContainer,
+                        )
+                        AboutBadgeChip(
+                            label = stringResource(R.string.about_chip_design),
+                            containerColor = scheme.surfaceContainerHigh,
+                            contentColor = scheme.onSurfaceVariant,
                         )
                     }
                 }
             }
 
-            item(key = "about_principles", contentType = "principles") {
-                Column {
-                    CellDroidSectionHeader(
-                        icon = Icons.Rounded.VerifiedUser,
-                        title = stringResource(R.string.about_section_principles),
-                    )
-                    CellDroidSegmentedGroup(
-                        items = listOf(
-                            CellDroidSettingsRowItem(
-                                key = "verified_core",
-                                icon = Icons.Rounded.Lock,
-                                title = stringResource(R.string.about_principle_verified_title),
-                                subtitle = stringResource(R.string.about_principle_verified_desc),
-                            ),
-                            CellDroidSettingsRowItem(
-                                key = "local_first",
-                                icon = Icons.Rounded.Devices,
-                                title = stringResource(R.string.about_principle_local_title),
-                                subtitle = stringResource(R.string.about_principle_local_desc),
-                            ),
-                            CellDroidSettingsRowItem(
-                                key = "open_source",
-                                icon = Icons.Rounded.Code,
-                                title = stringResource(R.string.about_principle_oss_title),
-                                subtitle = stringResource(R.string.about_principle_oss_desc),
-                            ),
-                        ),
-                    )
-                }
-            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                CellDroidSectionHeader(
+                    icon = Icons.Rounded.Public,
+                    title = stringResource(R.string.about_section_community),
+                )
 
-            item(key = "about_footer", contentType = "footer") {
-                Text(
-                    text = stringResource(R.string.about_footer),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
-                    textAlign = TextAlign.Center,
+                val repoInteraction = remember { MutableInteractionSource() }
+                Surface(
+                    onClick = { onOpenUrl(URL_GITHUB_REPO) },
+                    interactionSource = repoInteraction,
+                    shape = RoundedCornerShape(18.dp),
+                    color = scheme.primary.copy(alpha = if (isDark) 0.14f else 0.10f),
+                    contentColor = scheme.onSurface,
+                    border = BorderStroke(1.dp, scheme.primary.copy(alpha = if (isDark) 0.34f else 0.25f)),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 8.dp),
+                        .expressivePressScale(repoInteraction, pressedScale = 0.985f),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Code,
+                            contentDescription = null,
+                            tint = scheme.primary,
+                            modifier = Modifier.size(24.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.about_repo_title),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = stringResource(R.string.about_repo_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = null,
+                            tint = scheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AboutLinkTile(
+                        icon = Icons.AutoMirrored.Rounded.Article,
+                        label = stringResource(R.string.about_tile_changelog),
+                        onClick = { showChangelogSheet = true },
+                        modifier = Modifier.weight(1f),
+                    )
+                    AboutLinkTile(
+                        icon = Icons.Rounded.BugReport,
+                        label = stringResource(R.string.about_tile_issues),
+                        onClick = { onOpenUrl(URL_GITHUB_ISSUES) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    AboutLinkTile(
+                        icon = Icons.Rounded.Explore,
+                        label = stringResource(R.string.about_tile_onboarding),
+                        onClick = onReplayOnboarding,
+                        modifier = Modifier.weight(1f),
+                    )
+                    AboutLinkTile(
+                        icon = Icons.Rounded.ContentCopy,
+                        label = stringResource(R.string.about_tile_copy_diag),
+                        onClick = {
+                            copyDiagnosticsToClipboard(context, buildDetailsText)
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDiagnosticsCopied()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            Column {
+                CellDroidSectionHeader(
+                    icon = Icons.Rounded.VerifiedUser,
+                    title = stringResource(R.string.about_section_principles),
+                )
+                CellDroidSegmentedGroup(
+                    items = listOf(
+                        CellDroidSettingsRowItem(
+                            key = "verified_core",
+                            icon = Icons.Rounded.Lock,
+                            title = stringResource(R.string.about_principle_verified_title),
+                            subtitle = stringResource(R.string.about_principle_verified_desc),
+                        ),
+                        CellDroidSettingsRowItem(
+                            key = "local_first",
+                            icon = Icons.Rounded.Devices,
+                            title = stringResource(R.string.about_principle_local_title),
+                            subtitle = stringResource(R.string.about_principle_local_desc),
+                        ),
+                        CellDroidSettingsRowItem(
+                            key = "open_source",
+                            icon = Icons.Rounded.Code,
+                            title = stringResource(R.string.about_principle_oss_title),
+                            subtitle = stringResource(R.string.about_principle_oss_desc),
+                        ),
+                    ),
                 )
             }
+
+            Text(
+                text = stringResource(R.string.about_footer),
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant.copy(alpha = 0.72f),
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+            )
         }
     }
 
-    if (showBuildDetailsDialog) {
-        AlertDialog(
-            onDismissRequest = { showBuildDetailsDialog = false },
-            title = { Text(stringResource(R.string.about_build_details_title)) },
-            text = {
-                Text(
-                    text = buildDetailsText,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showBuildDetailsDialog = false },
-                    shapes = ButtonDefaults.shapes(),
-                ) {
-                    Text(stringResource(R.string.action_close))
-                }
-            },
-        )
-    }
+    CellDroidAnimatedDialog(
+        visible = showBuildDetailsDialog,
+        onDismissRequest = { showBuildDetailsDialog = false },
+        title = { Text(stringResource(R.string.about_build_details_title)) },
+        text = {
+            Text(
+                text = buildDetailsText,
+                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = { showBuildDetailsDialog = false },
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_close))
+            }
+        },
+    )
 
     if (showChangelogSheet) {
         ModalBottomSheet(

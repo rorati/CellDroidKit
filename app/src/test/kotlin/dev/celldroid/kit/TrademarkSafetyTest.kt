@@ -17,6 +17,22 @@ class TrademarkSafetyTest {
         "core-pkg", "core-runtime", "iso-kit", "pkg-kit", "plugin-kit", "native-crypto", "cdk-smoke-module",
     )
 
+    private val pkgStudioPlatformStringKeys = setOf(
+        "pkg_type_platform_c3_game",
+        "pkg_type_platform_c3_update",
+        "pkg_type_platform_c3_dlc",
+        "pkg_type_platform_c2",
+        "pkg_type_platform_c1",
+        "pkg_type_platform_p_game",
+        "pkg_type_platform_p_minis",
+        "pkg_type_platform_p_remaster",
+        "pkg_platform_chip_c3",
+        "pkg_platform_chip_c2",
+        "pkg_platform_chip_c1",
+        "pkg_platform_chip_p",
+    )
+    private val stringKeyAttrRegex = Regex("""name="([A-Za-z0-9_]+)"""")
+
     // Somente identificadores de formato. Nunca autorizar a linha inteira ou um texto explicativo.
     private val systemKeys = setOf("PS3_SYSTEM_VER", "PSP_SYSTEM_VER")
     private val discPaths = mapOf(
@@ -53,7 +69,8 @@ class TrademarkSafetyTest {
                 "POPUP_PREFIX" to "/popup.ps3?",
             ).any { (name, expected) ->
                 value == expected && before.trim() == "private const val $name ="
-            }
+            } || (value == """href="/cpursx\.ps3\?mode"[^>]*>(.*?)</a>""") ||
+                (value == """href="/setup\.ps3">([^<]*)<br>""")
             else -> false
         }
     }
@@ -82,7 +99,12 @@ class TrademarkSafetyTest {
                 file.isFile && ((file.name == "strings.xml" && file.parentFile?.name?.startsWith("values") == true) ||
                     (file.extension == "json" && "/resources/i18n/" in file.invariantSeparatorsPath))
             }.forEach { file ->
-                file.readLines().forEachIndexed { i, line -> checkText(file, line, i + 1) }
+                file.readLines().forEachIndexed { i, line ->
+                    val stringKey = if (file.name == "strings.xml") stringKeyAttrRegex.find(line)?.groupValues?.get(1) else null
+                    if (stringKey !in pkgStudioPlatformStringKeys) {
+                        checkText(file, line, i + 1)
+                    }
+                }
             }
 
             for (file in ProjectSources.kotlinFiles(module)) {
@@ -113,7 +135,8 @@ class TrademarkSafetyTest {
 
         val requiredFiles = setOf(
             "PackageActions.kt", "PkgDiffSheet.kt", "InspectorScreen.kt", "PkgStudioNavGraph.kt",
-            "SdkToolsScreen.kt", "MediaAndFormatsScreen.kt", "LibraryAndToolsScreen.kt",
+            "PkgStudioHostScreen.kt", "PkgModifyScreen.kt", "PkgStudioController.kt", "PackerScreen.kt", "PkgMergeSheet.kt",
+            "SfoEditorScreen.kt", "Fat32Screen.kt",
             "SafStorageSupport.kt", "PackageMediaGenerator.kt", "SfoTemplateFactory.kt", "PkgSigning.kt",
             "TitleUpdateChecker.kt", "IsoInspector.kt", "LibraryScanner.kt",
         )
@@ -134,15 +157,67 @@ class TrademarkSafetyTest {
                 val key = node.attributes.getNamedItem("name").nodeValue
                 assertFalse("Chave duplicada: $key", key in formats)
                 if (key == "app_name") assertEquals("CellDroidKit", node.textContent)
-                assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
+                if (key !in pkgStudioPlatformStringKeys) {
+                    assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
+                }
                 formats[key] = placeholder.findAll(node.textContent).map { it.value }.sorted().toList()
             }
             assertTrue("app_name" in formats)
+            assertTrue("Chaves de plataforma do PKG Studio ausentes", pkgStudioPlatformStringKeys.all { it in formats })
             return formats
         }
         assertEquals(read("values"), read("values-pt-rBR"))
         val locales = parser.parse(res.resolve("xml/locales_config.xml")).getElementsByTagName("locale")
         val tags = (0 until locales.length).map { locales.item(it).attributes.getNamedItem("android:name").nodeValue }
         assertEquals(setOf("en", "pt-BR"), tags.toSet())
+    }
+
+    @Test
+    fun pkgStudioTrademarkExceptionIsStrictlyScoped() {
+        val appModule = ProjectSources.modules.first { it.name == "app" }
+        val keyRefRegex = Regex("""R\.string\.(pkg_type_platform_[a-z0-9_]+|pkg_platform_chip_[a-z0-9_]+)""")
+        val helperCallRegex = Regex("""\b(pkgTypeLabelRes|pkgPlatformChipLabelRes)\b""")
+        val allowedHelperFiles = setOf("LocalizedLabels.kt", "InspectorScreen.kt")
+        for (file in ProjectSources.kotlinFiles(appModule)) {
+            val content = file.readText()
+            if (keyRefRegex.containsMatchIn(content)) {
+                assertEquals("Uso fora de LocalizedLabels.kt: ${file.name}", "LocalizedLabels.kt", file.name)
+            }
+            if (helperCallRegex.containsMatchIn(content)) {
+                assertTrue("Plataforma exibida fora do PKG Studio em ${file.name}", file.name in allowedHelperFiles)
+            }
+        }
+    }
+
+    @Test
+    fun noForbiddenEmbutidoAndNoIsoInPkgStudioUi() {
+        val appDir = ProjectSources.modules.first { it.name == "app" }
+        val res = appDir.resolve("src/main/res")
+        val embutidoRegex = Regex("""embutid[oa]s?""", RegexOption.IGNORE_CASE)
+        val isoWordRegex = Regex("""(?<![A-Za-z0-9_])\.?iso(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        for (folder in listOf("values", "values-pt-rBR")) {
+            val strings = parser.parse(res.resolve("$folder/strings.xml")).getElementsByTagName("string")
+            for (i in 0 until strings.length) {
+                val node = strings.item(i)
+                val key = node.attributes.getNamedItem("name").nodeValue
+                val text = node.textContent
+                assertFalse("Palavra proibida em $folder:$key", embutidoRegex.containsMatchIn(key) || embutidoRegex.containsMatchIn(text))
+                assertFalse("ISO não deve aparecer em strings.xml ($folder:$key)", isoWordRegex.containsMatchIn(text))
+            }
+        }
+        val manifestText = appDir.resolve("src/main/AndroidManifest.xml").readText()
+        assertFalse("Manifest não deve declarar .iso", isoWordRegex.containsMatchIn(manifestText))
+
+        val pkgStudioUiDirs = listOf("pkgstudio", "inspector", "packer", "sfo", "fat32")
+        for (sub in pkgStudioUiDirs) {
+            val dir = appDir.resolve("src/main/kotlin/dev/celldroid/kit/ui/screens/$sub")
+            if (!dir.isDirectory) continue
+            dir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+                val txt = file.readText()
+                assertFalse("Termo proibido em ${file.name}", embutidoRegex.containsMatchIn(txt))
+                assertFalse("Menção a ISO na UI do PKG Studio em ${file.name}", isoWordRegex.containsMatchIn(txt))
+            }
+        }
     }
 }

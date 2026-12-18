@@ -24,7 +24,6 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CreateNewFolder
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Folder
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -60,7 +59,6 @@ import dev.celldroid.kit.R
 import dev.celldroid.kit.model.formatByteSize
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.storage.StorageEntry
-import dev.celldroid.kit.storage.isIsoPartSuffix
 import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.io.File
@@ -78,16 +76,10 @@ enum class StoragePickerMode(
     PICK_PKG(R.string.pick_pkg, false),
     PICK_SFO(R.string.pick_sfo, false),
     PICK_SFO_XML(R.string.pick_sfo_xml, false),
-    PICK_ELF(R.string.pick_elf, false),
-    PICK_BINARY(R.string.pick_binary, false),
+    PICK_EDAT_OR_LICENSE(R.string.pick_edat_or_license, false),
     PICK_PNG(R.string.pick_png, false),
     PICK_IMAGE(R.string.pick_image, false),
-    PICK_ISO(R.string.pick_iso, false),
-    PICK_DKEY(R.string.pick_key, false),
-    PICK_ZIP(R.string.pick_zip, false),
     PICK_CDK(R.string.pick_cdk, false),
-    PICK_USB_PREP_ITEM(R.string.pick_usb, false),
-    PICK_ARCHIVE_SOURCE_FILE(R.string.pick_archive, false),
     PICK_FOLDER(R.string.pick_source_folder, true),
     PICK_OUTPUT_FOLDER(R.string.pick_output_folder, true),
 }
@@ -343,65 +335,65 @@ fun StorageBrowserSheet(
         }
     }
 
-    if (showNewFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showNewFolderDialog = false },
-            title = { Text(stringResource(R.string.browser_create)) },
-            text = {
-                OutlinedTextField(
-                    value = newFolderName,
-                    onValueChange = { newFolderName = it },
-                    label = { Text(stringResource(R.string.browser_folder_name)) },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val clean = newFolderName.trim()
-                        newFolderName = ""
-                        showNewFolderDialog = false
-                        val validName = clean.isNotEmpty() &&
-                            '/' !in clean &&
-                            '\\' !in clean &&
-                            clean != "." &&
-                            clean != ".." &&
-                            '\u0000' !in clean
-                        if (!validName) {
-                            listError = context.getString(R.string.browser_invalid)
-                            return@TextButton
+    CellDroidAnimatedDialog(
+        visible = showNewFolderDialog,
+        onDismissRequest = { showNewFolderDialog = false },
+        useWindowDialog = true,
+        title = { Text(stringResource(R.string.browser_create)) },
+        text = {
+            OutlinedTextField(
+                value = newFolderName,
+                onValueChange = { newFolderName = it },
+                label = { Text(stringResource(R.string.browser_folder_name)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val clean = newFolderName.trim()
+                    newFolderName = ""
+                    showNewFolderDialog = false
+                    val validName = clean.isNotEmpty() &&
+                        '/' !in clean &&
+                        '\\' !in clean &&
+                        clean != "." &&
+                        clean != ".." &&
+                        '\u0000' !in clean
+                    if (!validName) {
+                        listError = context.getString(R.string.browser_invalid)
+                        return@TextButton
+                    }
+                    val baseDir = currentDir
+                    uiScope.launch {
+                        val created = withContext(Dispatchers.IO) {
+                            val target = File(baseDir, clean)
+                            if (target.mkdirs() || target.isDirectory) target else null
                         }
-                        val baseDir = currentDir
-                        uiScope.launch {
-                            val created = withContext(Dispatchers.IO) {
-                                val target = File(baseDir, clean)
-                                if (target.mkdirs() || target.isDirectory) target else null
-                            }
-                            if (created != null) {
-                                currentDir = created
-                                refreshTick++
-                            } else {
-                                listError = context.getString(R.string.browser_create_failed, clean)
-                            }
+                        if (created != null) {
+                            currentDir = created
+                            refreshTick++
+                        } else {
+                            listError = context.getString(R.string.browser_create_failed, clean)
                         }
-                    },
-                ) {
-                    Text(stringResource(R.string.action_create))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        newFolderName = ""
-                        showNewFolderDialog = false
-                    },
-                ) {
-                    Text(stringResource(R.string.action_cancel))
-                }
-            },
-        )
-    }
+                    }
+                },
+            ) {
+                Text(stringResource(R.string.action_create))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    newFolderName = ""
+                    showNewFolderDialog = false
+                },
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
 }
 
 private fun filterStorageEntries(
@@ -414,20 +406,12 @@ private fun filterStorageEntries(
         list.filter { it.isDirectory || it.name.equals("PARAM.SFO", true) || it.name.endsWith(".sfo", true) }
     StoragePickerMode.PICK_SFO_XML ->
         list.filter { it.isDirectory || it.name.endsWith(".xml", true) }
-    StoragePickerMode.PICK_ELF -> list.filter {
+    StoragePickerMode.PICK_EDAT_OR_LICENSE -> list.filter {
         it.isDirectory ||
-            it.name.endsWith(".elf", true) ||
-            it.name.endsWith(".bin", true) ||
-            !it.name.contains('.')
-    }
-    StoragePickerMode.PICK_BINARY -> list.filter {
-        it.isDirectory ||
-            it.name.endsWith(".self", true) ||
-            it.name.endsWith(".elf", true) ||
-            it.name.endsWith(".bin", true) ||
-            it.name.endsWith(".sprx", true) ||
-            it.name.endsWith(".prx", true) ||
-            !it.name.contains('.')
+            it.name.endsWith(".edat", true) ||
+            it.name.endsWith(".rap", true) ||
+            it.name.endsWith(".rif", true) ||
+            it.name.equals("act.dat", true)
     }
     StoragePickerMode.PICK_PNG ->
         list.filter { it.isDirectory || it.name.endsWith(".png", true) }
@@ -438,30 +422,9 @@ private fun filterStorageEntries(
             it.name.endsWith(".jpeg", true) ||
             it.name.endsWith(".webp", true)
     }
-    StoragePickerMode.PICK_ISO -> list.filter {
-        it.isDirectory ||
-            it.name.endsWith(".iso", true) ||
-            isIsoPartSuffix(it.name)
-    }
-    StoragePickerMode.PICK_DKEY -> list.filter {
-        it.isDirectory ||
-            it.name.endsWith(".dkey", true) ||
-            it.name.endsWith(".key", true) ||
-            it.name.endsWith(".txt", true) ||
-            it.name.endsWith(".bin", true)
-    }
-    StoragePickerMode.PICK_ZIP ->
-        list.filter { it.isDirectory || it.name.endsWith(".zip", true) }
     StoragePickerMode.PICK_CDK ->
         list.filter { it.isDirectory || it.name.endsWith(".cdk", true) }
-    StoragePickerMode.PICK_USB_PREP_ITEM -> list.filter {
-        it.isDirectory ||
-            it.isPkg ||
-            it.name.endsWith(".iso", true) ||
-            it.name.endsWith(".zip", true)
-    }
     StoragePickerMode.PICK_FILE,
-    StoragePickerMode.PICK_ARCHIVE_SOURCE_FILE,
     StoragePickerMode.PICK_FOLDER,
     StoragePickerMode.PICK_OUTPUT_FOLDER -> list
 }

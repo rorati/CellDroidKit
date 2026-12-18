@@ -140,17 +140,20 @@ fun HubHomeScreen(
 
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var snoozedAppUpdate by rememberSaveable { mutableStateOf(false) }
-    var snoozedModuleUpdate by rememberSaveable { mutableStateOf(false) }
-    var snoozedActiveTask by rememberSaveable { mutableStateOf(false) }
+    var snoozedAppVersion by rememberSaveable { mutableStateOf<String?>(null) }
+    var snoozedModuleKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var snoozedTaskId by rememberSaveable { mutableStateOf<String?>(null) }
 
     val q = searchQuery.trim()
     val moduleUpdateItem = installedModules.firstOrNull { it.status == ModuleCardStatus.UPDATE_AVAILABLE }
+    val currentModuleKey = moduleUpdateItem?.let {
+        "${it.id}:${it.catalogVersion ?: it.installedVersion.orEmpty()}"
+    }
 
     val snoozedCount = listOf(
-        activeTask != null && snoozedActiveTask,
-        !availableAppUpdateVersion.isNullOrBlank() && snoozedAppUpdate,
-        moduleUpdateItem != null && snoozedModuleUpdate,
+        activeTask != null && snoozedTaskId == activeTask?.id,
+        !availableAppUpdateVersion.isNullOrBlank() && snoozedAppVersion == availableAppUpdateVersion,
+        currentModuleKey != null && snoozedModuleKey == currentModuleKey,
     ).count { it }
 
     val filteredEmbedded = remember(embeddedApps, q) {
@@ -177,12 +180,12 @@ fun HubHomeScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = scheme.background,
+        containerColor = Color.Transparent,
         contentColor = scheme.onBackground,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = scheme.background,
+                    containerColor = Color.Transparent,
                     scrolledContainerColor = scheme.surfaceContainer,
                 ),
                 title = {
@@ -213,9 +216,9 @@ fun HubHomeScreen(
                         if (snoozedCount > 0) {
                             IconButton(
                                 onClick = {
-                                    snoozedAppUpdate = false
-                                    snoozedModuleUpdate = false
-                                    snoozedActiveTask = false
+                                    snoozedAppVersion = null
+                                    snoozedModuleKey = null
+                                    snoozedTaskId = null
                                 },
                             ) {
                                 BadgedBox(badge = { Badge { Text(snoozedCount.toString()) } }) {
@@ -310,11 +313,9 @@ fun HubHomeScreen(
 
             // No máximo 1 banner de alerta na tela inicial para manter os cards legíveis acima do dock.
             val currentTask = activeTask
-            val showTaskBanner = currentTask != null && !snoozedActiveTask
-            val showAppUpdateBanner = !showTaskBanner && !availableAppUpdateVersion.isNullOrBlank() && !snoozedAppUpdate
-            val showModuleUpdateBanner = !showTaskBanner && !showAppUpdateBanner && moduleUpdateItem != null && !snoozedModuleUpdate
+            val appUpdateVer = availableAppUpdateVersion?.takeIf { it.isNotBlank() }
 
-            if (currentTask != null && !snoozedActiveTask) {
+            if (currentTask != null && snoozedTaskId != currentTask.id) {
                 item(key = "hub_alert_task", contentType = "alert") {
                     Card(
                         onClick = onOpenTaskProgress,
@@ -350,8 +351,7 @@ fun HubHomeScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { snoozedActiveTask = true },
-                                    modifier = Modifier.size(28.dp),
+                                    onClick = { snoozedTaskId = currentTask.id },
                                 ) {
                                     Icon(
                                         Icons.Rounded.Close,
@@ -367,17 +367,17 @@ fun HubHomeScreen(
                         }
                     }
                 }
-            } else if (showAppUpdateBanner && !availableAppUpdateVersion.isNullOrBlank()) {
+            } else if (appUpdateVer != null && snoozedAppVersion != appUpdateVer) {
                 item(key = "hub_alert_app_update", contentType = "alert") {
                     HubAlertBannerCard(
                         icon = Icons.Rounded.SystemUpdate,
                         title = stringResource(R.string.hub_app_update_banner_title),
-                        body = stringResource(R.string.hub_app_update_banner_body, availableAppUpdateVersion),
+                        body = stringResource(R.string.hub_app_update_banner_body, appUpdateVer),
                         onClick = onOpenAppUpdate,
-                        onDismiss = { snoozedAppUpdate = true },
+                        onDismiss = { snoozedAppVersion = appUpdateVer },
                     )
                 }
-            } else if (moduleUpdateItem != null && !snoozedModuleUpdate) {
+            } else if (moduleUpdateItem != null && currentModuleKey != null && snoozedModuleKey != currentModuleKey) {
                 item(key = "hub_alert_module_update", contentType = "alert") {
                     HubAlertBannerCard(
                         icon = Icons.Rounded.CloudDownload,
@@ -387,7 +387,7 @@ fun HubHomeScreen(
                             moduleUpdateItem.catalogVersion ?: moduleUpdateItem.installedVersion.orEmpty(),
                         ),
                         onClick = onOpenMoreModules,
-                        onDismiss = { snoozedModuleUpdate = true },
+                        onDismiss = { snoozedModuleKey = currentModuleKey },
                     )
                 }
             }
@@ -855,7 +855,6 @@ private fun HubAlertBannerCard(
             }
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(28.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,

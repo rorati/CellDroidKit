@@ -1,9 +1,11 @@
 package dev.celldroid.kit.ui.screens.onboarding
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -76,12 +78,32 @@ fun OnboardingScreen(
     onOpenConnectDialog: () -> Unit,
     onRequestAllFilesAccess: () -> Unit,
     onFinish: () -> Unit,
+    isReplay: Boolean = false,
+    onDismissReplay: () -> Unit = onFinish,
     modifier: Modifier = Modifier,
 ) {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 4 })
     val scope = rememberCoroutineScope()
     val reducedMotion = rememberReducedMotion()
     val scheme = MaterialTheme.colorScheme
+
+    BackHandler(enabled = pagerState.currentPage > 0 || isReplay) {
+        if (pagerState.currentPage > 0) {
+            scope.launch {
+                val prev = (pagerState.currentPage - 1).coerceAtLeast(0)
+                if (reducedMotion) {
+                    pagerState.scrollToPage(prev)
+                } else {
+                    pagerState.animateScrollToPage(
+                        page = prev,
+                        animationSpec = PkgStudioMotion.pagerSnapSpec(),
+                    )
+                }
+            }
+        } else if (isReplay) {
+            onDismissReplay()
+        }
+    }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -151,15 +173,19 @@ fun OnboardingScreen(
                         val active = pagerState.currentPage == index
                         val width by animateDpAsState(
                             targetValue = if (active) 28.dp else 8.dp,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = Spring.StiffnessMediumLow,
-                            ),
+                            animationSpec = if (reducedMotion) {
+                                snap()
+                            } else {
+                                spring(
+                                    dampingRatio = Spring.DampingRatioNoBouncy,
+                                    stiffness = Spring.StiffnessMediumLow,
+                                )
+                            },
                             label = "onboardingDotWidth",
                         )
                         val dotColor by animateColorAsState(
                             targetValue = if (active) scheme.primary else scheme.surfaceContainerHighest,
-                            animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+                            animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.fastEffectsSpec(),
                             label = "onboardingDotColor",
                         )
                         Box(
@@ -198,7 +224,11 @@ fun OnboardingScreen(
                     AnimatedContent(
                         targetState = isLastPage,
                         transitionSpec = {
-                            fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                            if (reducedMotion) {
+                                fadeIn(tween(80)) togetherWith fadeOut(tween(80))
+                            } else {
+                                fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                            }
                         },
                         label = "onboardingBtnLabel",
                     ) { last ->

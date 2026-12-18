@@ -23,6 +23,7 @@ class CellDroidWorkspaceDirsTest {
         for (sub in PkgStudioSubdir.entries) {
             assertTrue("Expected subdir ${sub.dirName}", File(pkgStudio, sub.dirName).isDirectory)
         }
+        assertFalse(PkgStudioSubdir.entries.any { it.dirName.equals("ISO", ignoreCase = true) })
 
         val modulesRoot = File(root, CellDroidWorkspaceDirs.MODULES_DIR_NAME)
         assertTrue(modulesRoot.isDirectory)

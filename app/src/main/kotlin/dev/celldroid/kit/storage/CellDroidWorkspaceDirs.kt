@@ -7,15 +7,17 @@ import java.io.File
 enum class PkgStudioSubdir(val dirName: String) {
     PACKAGES("Packages"),
     EXTRACTED("Extracted"),
-    ISO("ISO"),
+    FAT32("FAT32"),
+    SFO("SFO"),
     PROJECTS("Projects"),
     MEDIA("Media"),
     LOGS("Logs"),
+    LICENSES("Licenses"),
 }
 
 /**
  * Estrutura padrão de pastas do CellDroidKit na raiz do armazenamento interno (`/CellDroidKit`),
- * separando subpastas próprias para cada ferramenta embutida ou módulo externo.
+ * separando subpastas próprias para cada ferramenta incluída no app ou módulo externo.
  */
 object CellDroidWorkspaceDirs {
     const val ROOT_DIR_NAME = "CellDroidKit"
@@ -52,6 +54,9 @@ object CellDroidWorkspaceDirs {
 
     fun pkgStudioSubdir(rootDir: File, subdir: PkgStudioSubdir): File =
         File(pkgStudioDir(rootDir), subdir.dirName)
+
+    fun ensurePkgStudioSubdir(rootDir: File, subdir: PkgStudioSubdir): File =
+        pkgStudioSubdir(rootDir, subdir).apply { mkdirs() }
 
     fun moduleOutputDir(rootDir: File, moduleId: String): File =
         File(File(rootDir, MODULES_DIR_NAME), sanitizeDirName(moduleId))

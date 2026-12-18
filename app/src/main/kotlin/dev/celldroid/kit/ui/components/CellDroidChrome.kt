@@ -2,6 +2,8 @@ package dev.celldroid.kit.ui.components
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,10 +25,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
@@ -47,8 +51,26 @@ object CellDroidCardTokens {
     val SegmentGap = 2.dp
     val BorderWidth = 1.dp
 
+    private val SingleSegmentShape = RoundedCornerShape(OuterCorner)
+    private val TopSegmentShape = RoundedCornerShape(
+        topStart = OuterCorner,
+        topEnd = OuterCorner,
+        bottomStart = InnerCorner,
+        bottomEnd = InnerCorner,
+    )
+    private val BottomSegmentShape = RoundedCornerShape(
+        topStart = InnerCorner,
+        topEnd = InnerCorner,
+        bottomStart = OuterCorner,
+        bottomEnd = OuterCorner,
+    )
+    private val MiddleSegmentShape = RoundedCornerShape(InnerCorner)
+
     @Composable
-    fun isDarkSurface(): Boolean = MaterialTheme.colorScheme.background.luminance() < 0.5f
+    fun isDarkSurface(): Boolean {
+        val bg = MaterialTheme.colorScheme.background
+        return remember(bg) { bg.luminance() < 0.5f }
+    }
 
     @Composable
     fun cardFill(alphaDark: Float = 0.92f, alphaLight: Float = 0.96f): Color {
@@ -69,20 +91,10 @@ object CellDroidCardTokens {
     }
 
     fun segmentShape(index: Int, count: Int): RoundedCornerShape = when {
-        count <= 1 -> RoundedCornerShape(OuterCorner)
-        index == 0 -> RoundedCornerShape(
-            topStart = OuterCorner,
-            topEnd = OuterCorner,
-            bottomStart = InnerCorner,
-            bottomEnd = InnerCorner,
-        )
-        index == count - 1 -> RoundedCornerShape(
-            topStart = InnerCorner,
-            topEnd = InnerCorner,
-            bottomStart = OuterCorner,
-            bottomEnd = OuterCorner,
-        )
-        else -> RoundedCornerShape(InnerCorner)
+        count <= 1 -> SingleSegmentShape
+        index == 0 -> TopSegmentShape
+        index == count - 1 -> BottomSegmentShape
+        else -> MiddleSegmentShape
     }
 }
 
@@ -111,25 +123,36 @@ fun CellDroidHeaderIconButton(
         BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = if (dark) 0.30f else 0.24f))
     }
 
-    Surface(
-        onClick = onClick,
-        enabled = enabled,
-        interactionSource = interaction,
-        shape = CircleShape,
-        color = containerColor,
-        contentColor = resolvedTint,
-        border = border,
+    Box(
         modifier = modifier
-            .size(40.dp)
-            .expressivePressScale(interactionSource = interaction, enabled = enabled, pressedScale = 0.92f),
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            ),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                tint = resolvedTint,
-                modifier = Modifier.size(20.dp),
-            )
+        Surface(
+            shape = CircleShape,
+            color = containerColor,
+            contentColor = resolvedTint,
+            border = border,
+            modifier = Modifier
+                .size(40.dp)
+                .expressivePressScale(interactionSource = interaction, enabled = enabled, pressedScale = 0.92f),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = resolvedTint,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
         }
     }
 }

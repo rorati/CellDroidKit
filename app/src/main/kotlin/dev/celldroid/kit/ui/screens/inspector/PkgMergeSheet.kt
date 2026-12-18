@@ -12,15 +12,16 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MergeType
 import androidx.compose.material.icons.rounded.Add
@@ -31,21 +32,18 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
@@ -57,7 +55,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TonalToggleButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,19 +66,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.celldroid.core.project.FolderProfile
 import dev.celldroid.core.service.MergeConflictPolicy
 import dev.celldroid.core.service.MergeOptions
 import dev.celldroid.core.service.PkgMergePlan
 import dev.celldroid.core.service.PkgMergeResult
+import dev.celldroid.core.service.TaskCancelledException
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.ContentIdValidator
 import dev.celldroid.kit.model.PkgOutputMode
 import dev.celldroid.kit.model.formatByteSize
+import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.contentIdError
 import dev.celldroid.kit.ui.components.descriptionRes
 import dev.celldroid.kit.ui.components.labelRes
@@ -103,9 +105,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
-internal fun PkgMergeSheet(
+internal fun PkgMergeContent(
     packages: List<File>,
     outputDir: String,
     onAddPackageClick: () -> Unit,
@@ -115,10 +117,23 @@ internal fun PkgMergeSheet(
     onPickOutputDir: () -> Unit,
     planMergePackages: suspend (List<File>, MergeOptions) -> PkgMergePlan,
     mergePackages: suspend (List<File>, File, MergeOptions) -> PkgMergeResult,
-    onDismiss: () -> Unit,
+    safOutputTreeLabel: String? = null,
+    onPickSafOutputTree: () -> Unit = {},
+    onClearSafOutputTree: () -> Unit = {},
+    showDismissButton: Boolean = false,
+    onDismiss: () -> Unit = {},
+    onMergeRunningChange: (Boolean) -> Unit = {},
     onMergeSuccess: (PkgMergeResult) -> Unit = {},
     onMergeError: (Throwable) -> Unit = {},
+    onInspectResult: (File) -> Unit = {},
+    onShareResult: (File) -> Unit = {},
+    persistedResult: PkgMergeResult? = null,
     activeProgressFraction: Float? = null,
+    isMergingExternal: Boolean? = null,
+    mergeErrorExternal: String? = null,
+    onStartMerge: ((List<File>, File, MergeOptions) -> Unit)? = null,
+    contentBottomPadding: Dp = 104.dp,
+    modifier: Modifier = Modifier,
 ) {
     val reducedMotion = rememberReducedMotion()
     val motionScheme = MaterialTheme.motionScheme
@@ -218,9 +233,44 @@ internal fun PkgMergeSheet(
         }
     }
 
-    var isMerging by remember { mutableStateOf(false) }
-    var executionError by remember { mutableStateOf<String?>(null) }
-    var lastResult by remember { mutableStateOf<PkgMergeResult?>(null) }
+    var localIsMerging by remember { mutableStateOf(false) }
+    var localExecutionError by remember { mutableStateOf<String?>(null) }
+    var localLastResult by remember { mutableStateOf<PkgMergeResult?>(null) }
+    val isMerging = isMergingExternal ?: localIsMerging
+    val executionError = if (onStartMerge != null) mergeErrorExternal else localExecutionError
+    val shownResult = localLastResult ?: persistedResult
+
+    LaunchedEffect(isMerging) {
+        onMergeRunningChange(isMerging)
+    }
+
+    val launchMerge: () -> Unit = {
+        val destination = File(outputDir, trimmedFileName)
+        if (onStartMerge != null) {
+            localLastResult = null
+            onStartMerge(packages, destination, mergeOptions)
+        } else {
+            localIsMerging = true
+            localExecutionError = null
+            localLastResult = null
+            scope.launch {
+                try {
+                    val result = mergePackages(packages, destination, mergeOptions)
+                    localLastResult = result
+                    onMergeSuccess(result)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: TaskCancelledException) {
+                    // Cancelamento intencional não deve exibir cartão de erro.
+                } catch (t: Throwable) {
+                    localExecutionError = t.message ?: mergeErrorFallback
+                    onMergeError(t)
+                } finally {
+                    localIsMerging = false
+                }
+            }
+        }
+    }
 
     val canExecute = !isMerging &&
         !isPlanning &&
@@ -228,39 +278,36 @@ internal fun PkgMergeSheet(
         mergePlan != null &&
         planError == null &&
         validOutputName &&
-        outputDir.isNotBlank() &&
+        (outputDir.isNotBlank() || safOutputTreeLabel != null) &&
         customContentIdValid
 
-    ModalBottomSheet(
-        onDismissRequest = { if (!isMerging) onDismiss() },
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-    ) {
-        LaunchedEffect(lastResult, executionError) {
-            if (lastResult != null || executionError != null) {
-                val total = listState.layoutInfo.totalItemsCount
-                if (total > 0) {
-                    listState.animateScrollToItem(total - 1)
-                }
+    LaunchedEffect(shownResult, executionError) {
+        if (shownResult != null || executionError != null) {
+            val total = listState.layoutInfo.totalItemsCount
+            if (total > 0) {
+                listState.animateScrollToItem(total - 1)
             }
         }
-        Column(
+    }
+
+    Column(
+        modifier = modifier.let {
+            if (showDismissButton) it.fillMaxWidth() else it.fillMaxSize()
+        },
+    ) {
+        LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding(),
+                .weight(1f, fill = !showDismissButton),
+            contentPadding = PaddingValues(
+                start = MdSpacing.md,
+                top = MdSpacing.xs,
+                end = MdSpacing.md,
+                bottom = if (showDismissButton) MdSpacing.md else contentBottomPadding,
+            ),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false),
-                contentPadding = PaddingValues(
-                    start = MdSpacing.md,
-                    top = MdSpacing.md,
-                    end = MdSpacing.md,
-                    bottom = MdSpacing.lg,
-                ),
-                verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
-            ) {
             item(key = "merge_header", contentType = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -277,6 +324,7 @@ internal fun PkgMergeSheet(
                         Text(
                             text = stringResource(R.string.merge_sheet_title),
                             style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
                         )
                         Text(
                             text = stringResource(R.string.merge_sheet_subtitle),
@@ -321,11 +369,11 @@ internal fun PkgMergeSheet(
 
             if (packages.isEmpty()) {
                 item(key = "sources_empty", contentType = "empty") {
-                    Card(
-                        shape = PkgStudioShapes.large,
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                        ),
+                    Surface(
+                        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                        color = CellDroidCardTokens.cardFill(),
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        border = CellDroidCardTokens.cardBorder(),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
@@ -382,11 +430,11 @@ internal fun PkgMergeSheet(
             }
 
             item(key = "merge_options_card", contentType = "options") {
-                Card(
-                    shape = PkgStudioShapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
+                Surface(
+                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                    color = CellDroidCardTokens.cardFill(),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = CellDroidCardTokens.cardBorder(),
                     modifier = Modifier
                         .fillMaxWidth()
                         .expressiveContentSize(),
@@ -520,11 +568,11 @@ internal fun PkgMergeSheet(
             }
 
             item(key = "output_destination_card", contentType = "destination") {
-                Card(
-                    shape = PkgStudioShapes.large,
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                    ),
+                Surface(
+                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                    color = CellDroidCardTokens.cardFill(),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = CellDroidCardTokens.cardBorder(),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Column(
@@ -557,35 +605,61 @@ internal fun PkgMergeSheet(
                             },
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(R.string.merge_dest_folder_label),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                                Text(
-                                    text = outputDir.ifBlank { stringResource(R.string.merge_dest_folder_none) },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onPickOutputDir,
-                                enabled = !isMerging,
-                                shapes = ButtonDefaults.shapes(),
+                        if (safOutputTreeLabel != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
                             ) {
-                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(MdSpacing.xs))
-                                Text(stringResource(R.string.merge_dest_change))
+                                Text(
+                                    text = stringResource(R.string.fat_output_saf, safOutputTreeLabel),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onClearSafOutputTree, enabled = !isMerging) {
+                                    Text(stringResource(R.string.action_local))
+                                }
                             }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.merge_dest_folder_label),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        text = outputDir.ifBlank { stringResource(R.string.merge_dest_folder_none) },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onPickOutputDir,
+                                    enabled = !isMerging,
+                                    shapes = ButtonDefaults.shapes(),
+                                ) {
+                                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(MdSpacing.xs))
+                                    Text(stringResource(R.string.merge_dest_change))
+                                }
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onPickSafOutputTree,
+                            enabled = !isMerging,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(stringResource(R.string.fat_pick_usb))
                         }
                     }
                 }
@@ -604,10 +678,10 @@ internal fun PkgMergeSheet(
                 }
             }
 
-            if (isMerging || executionError != null || lastResult != null) {
+            if (isMerging || executionError != null || shownResult != null) {
                 item(key = "merge_execution_state", contentType = "execution_state") {
                     AnimatedVisibility(
-                        visible = isMerging || executionError != null || lastResult != null,
+                        visible = isMerging || executionError != null || shownResult != null,
                         enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
                         exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                     ) {
@@ -663,35 +737,62 @@ internal fun PkgMergeSheet(
                                 }
                             }
 
-                            lastResult?.let { res ->
+                            shownResult?.let { res ->
+                                val outPkg = res.outputFiles.firstOrNull()
                                 Surface(
-                                    shape = PkgStudioShapes.large,
+                                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
                                     color = MaterialTheme.colorScheme.primaryContainer,
                                     contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    border = CellDroidCardTokens.cardBorder(accent = true),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Row(
+                                    Column(
                                         modifier = Modifier.padding(MdSpacing.md),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                        verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
                                     ) {
-                                        Icon(Icons.Rounded.CheckCircle, contentDescription = null)
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = stringResource(
-                                                    R.string.merge_done_title,
-                                                    formatByteSize(res.totalSize),
-                                                ),
-                                                style = MaterialTheme.typography.titleSmall,
-                                            )
-                                            Text(
-                                                text = stringResource(
-                                                    R.string.merge_done_detail,
-                                                    res.itemCount,
-                                                    res.outputLabels.joinToString(", "),
-                                                ),
-                                                style = MaterialTheme.typography.bodySmall,
-                                            )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                        ) {
+                                            Icon(Icons.Rounded.CheckCircle, contentDescription = null)
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = stringResource(R.string.merge_done_title, formatByteSize(res.totalSize)),
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                                Text(
+                                                    text = stringResource(
+                                                        R.string.merge_done_detail,
+                                                        res.itemCount,
+                                                        res.outputLabels.joinToString(", "),
+                                                    ),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                )
+                                            }
+                                        }
+                                        if (!showDismissButton && outPkg != null) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                            ) {
+                                                FilledTonalButton(
+                                                    onClick = { onInspectResult(outPkg) },
+                                                    shapes = ButtonDefaults.shapes(),
+                                                    modifier = Modifier.weight(1f),
+                                                ) {
+                                                    Text(stringResource(R.string.merge_result_inspect), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { onShareResult(outPkg) },
+                                                    shapes = ButtonDefaults.shapes(),
+                                                    modifier = Modifier.weight(1f),
+                                                ) {
+                                                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text(stringResource(R.string.merge_result_send), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -700,95 +801,75 @@ internal fun PkgMergeSheet(
                     }
                 }
             }
-            }
 
+            if (!showDismissButton) {
+                item(key = "merge_inline_action") {
+                    val runInteraction = remember { MutableInteractionSource() }
+                    Button(
+                        onClick = launchMerge,
+                        enabled = canExecute,
+                        shapes = ButtonDefaults.shapes(),
+                        interactionSource = runInteraction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .expressivePressScale(runInteraction, enabled = canExecute),
+                    ) {
+                        if (isMerging) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                        }
+                        Text(stringResource(R.string.merge_action_run))
+                    }
+                }
+            }
+        }
+
+        if (showDismissButton) {
             HorizontalDivider()
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 val runInteraction = remember { MutableInteractionSource() }
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    lastResult?.let { res ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = MdSpacing.md, vertical = MdSpacing.xs),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                            ) {
-                                Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Text(
-                                    text = stringResource(R.string.merge_done_title, formatByteSize(res.totalSize)),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
-                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
+                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        enabled = !isMerging,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.weight(1f),
                     ) {
-                        OutlinedButton(
-                            onClick = onDismiss,
-                            enabled = !isMerging,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                text = stringResource(
-                                    if (lastResult != null) R.string.merge_action_done else R.string.merge_action_close,
-                                ),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                        Text(
+                            text = stringResource(
+                                if (shownResult != null) R.string.merge_action_done else R.string.merge_action_close,
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Button(
+                        onClick = launchMerge,
+                        enabled = canExecute,
+                        shapes = ButtonDefaults.shapes(),
+                        interactionSource = runInteraction,
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .expressivePressScale(runInteraction, enabled = canExecute),
+                    ) {
+                        if (isMerging) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
                         }
-                        Button(
-                            onClick = {
-                                val destination = File(outputDir, trimmedFileName)
-                                isMerging = true
-                                executionError = null
-                                lastResult = null
-                                scope.launch {
-                                    try {
-                                        val result = mergePackages(packages, destination, mergeOptions)
-                                        lastResult = result
-                                        onMergeSuccess(result)
-                                    } catch (ce: CancellationException) {
-                                        throw ce
-                                    } catch (t: Throwable) {
-                                        executionError = t.message ?: mergeErrorFallback
-                                        onMergeError(t)
-                                    } finally {
-                                        isMerging = false
-                                    }
-                                }
-                            },
-                            enabled = canExecute,
-                            shapes = ButtonDefaults.shapes(),
-                            interactionSource = runInteraction,
-                            modifier = Modifier
-                                .weight(1.4f)
-                                .expressivePressScale(runInteraction, enabled = canExecute),
-                        ) {
-                            if (isMerging) {
-                                ContainedLoadingIndicator(modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(MdSpacing.xs))
-                            }
-                            Text(
-                                text = stringResource(R.string.merge_action_run),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        Text(
+                            text = stringResource(R.string.merge_action_run),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -827,12 +908,12 @@ private fun MergePackageItemCard(
         1 -> stringResource(R.string.merge_role_patch)
         else -> stringResource(R.string.merge_role_addon, index + 1)
     }
-    Card(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = PkgStudioShapes.medium,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainer,
-        ),
+        shape = RoundedCornerShape(16.dp),
+        color = CellDroidCardTokens.cardFill(),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = CellDroidCardTokens.cardBorder(),
     ) {
         Row(
             modifier = Modifier
@@ -859,6 +940,7 @@ private fun MergePackageItemCard(
                         } else {
                             MaterialTheme.colorScheme.secondaryContainer
                         },
+                        modifier = Modifier.weight(1f, fill = false),
                     ) {
                         Text(
                             text = roleLabel,
@@ -868,6 +950,8 @@ private fun MergePackageItemCard(
                             } else {
                                 MaterialTheme.colorScheme.onSecondaryContainer
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                         )
                     }
@@ -876,6 +960,8 @@ private fun MergePackageItemCard(
                             text = formatByteSize(bytes),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
@@ -923,6 +1009,7 @@ private fun MergeSwitchOptionRow(
     Surface(
         shape = PkgStudioShapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainer,
+        border = CellDroidCardTokens.cardBorder(),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(enabled = enabled) { onCheckedChange(!checked) },
@@ -959,11 +1046,11 @@ private fun MergePlanPreviewCard(
     showAllOverridden: Boolean,
     onToggleShowAllOverridden: () -> Unit,
 ) {
-    Card(
-        shape = PkgStudioShapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
+    Surface(
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        color = CellDroidCardTokens.cardFill(),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = CellDroidCardTokens.cardBorder(),
         modifier = Modifier
             .fillMaxWidth()
             .expressiveContentSize(),
@@ -1138,9 +1225,9 @@ private fun MergePlanPreviewCard(
 @Composable
 private fun MergePlanPill(
     text: String,
-    containerColor: androidx.compose.ui.graphics.Color,
-    contentColor: androidx.compose.ui.graphics.Color,
-    borderColor: androidx.compose.ui.graphics.Color,
+    containerColor: Color,
+    contentColor: Color,
+    borderColor: Color,
 ) {
     Surface(
         shape = PkgStudioShapes.small,

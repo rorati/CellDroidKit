@@ -38,6 +38,7 @@ import dev.celldroid.core.service.PkgExecutionProfile
 import dev.celldroid.core.service.PkgInspection
 import dev.celldroid.core.service.PkgMergePlan
 import dev.celldroid.core.service.PkgMergeResult
+import dev.celldroid.core.service.PkgMultiPartPackResult
 import dev.celldroid.core.service.PkgPackPlan
 import dev.celldroid.core.service.PkgVerificationReport
 import dev.celldroid.core.service.PkgVirtualEntry
@@ -46,6 +47,8 @@ import dev.celldroid.core.service.ResignResult
 import dev.celldroid.core.service.ScannedLibraryItem
 import dev.celldroid.core.service.TargetUnpackResult
 import dev.celldroid.core.service.TaskProgress
+import dev.celldroid.core.service.UnpackFolderNaming
+import dev.celldroid.core.service.UnpackPreset
 import dev.celldroid.core.service.UnpackResult
 import dev.celldroid.core.sfo.SfoDocument
 import dev.celldroid.core.sfo.SfoPresetKind
@@ -112,6 +115,7 @@ class RealPkgWorkspaceRepository(
 
     val activeTask get() = runtime.taskCoordinator.activeTask
     val activeTaskMetrics get() = runtime.taskCoordinator.activeMetrics
+    val lastFinishedTask get() = runtime.taskCoordinator.lastFinishedTask
     val taskHistory get() = runtime.preferencesStore.taskHistory
     val recentPackagePaths get() = runtime.preferencesStore.recentPackagePaths
     val preferences get() = runtime.preferencesStore.preferences
@@ -147,7 +151,23 @@ class RealPkgWorkspaceRepository(
         pkgFile: File,
         outDir: File,
         selectedPaths: Set<String>? = null,
-    ): UnpackResult = pkgOps.unpackPackage(pkgFile, outDir, selectedPaths)
+        preset: UnpackPreset = UnpackPreset.ALL,
+    ): UnpackResult = pkgOps.unpackPackage(pkgFile, outDir, selectedPaths, preset)
+
+    suspend fun packMultiPartFolder(
+        sourceDir: File,
+        outputBaseFile: File,
+        request: PkgPackRequest = PkgPackRequest(),
+        maxPkgBytes: Long = dev.celldroid.core.service.PkgFolderChunkPlanner.DEFAULT_MAX_PKG_BYTES,
+    ): PkgMultiPartPackResult = pkgOps.packMultiPartFolder(sourceDir, outputBaseFile, request, maxPkgBytes)
+
+    suspend fun packAtomicEdatOrLicense(
+        files: List<File>,
+        outputFile: File,
+        kind: AtomicPackageKind,
+        finalized: Boolean,
+        userId: String = "00000001",
+    ): PackResult = pkgOps.packAtomicEdatOrLicense(files, outputFile, kind, finalized, userId)
 
     suspend fun loadFolderDraft(sourceDir: File): PkgFolderDraft = pkgOps.loadFolderDraft(sourceDir)
 
@@ -183,6 +203,13 @@ class RealPkgWorkspaceRepository(
 
     suspend fun comparePackages(pkgA: File, pkgB: File): PkgDiffReport = pkgOps.comparePackages(pkgA, pkgB)
 
+    suspend fun comparePackageRefs(
+        firstPathOrUri: String,
+        secondPathOrUri: String,
+        firstTreeUri: Uri? = null,
+        secondTreeUri: Uri? = null,
+    ): PkgDiffReport = pkgOps.comparePackageRefs(firstPathOrUri, secondPathOrUri, firstTreeUri, secondTreeUri)
+
     suspend fun planMergePackages(
         sourcePackages: List<File>,
         options: MergeOptions = MergeOptions(),
@@ -194,6 +221,13 @@ class RealPkgWorkspaceRepository(
         options: MergeOptions = MergeOptions(),
     ): PkgMergeResult = pkgOps.mergePackages(sourcePackages, outputFile, options)
 
+    suspend fun mergePackagesToSafTree(
+        sourcePackages: List<File>,
+        outputTreeUri: Uri,
+        outputName: String,
+        options: MergeOptions = MergeOptions(),
+    ): PkgMergeResult = pkgOps.mergePackagesToSafTree(sourcePackages, outputTreeUri, outputName, options)
+
     suspend fun batchVerifyFolder(dir: File): PkgBatchReport<PkgVerificationReport> =
         pkgOps.batchVerifyFolder(dir)
 
@@ -202,6 +236,14 @@ class RealPkgWorkspaceRepository(
         outputDir: File,
         targetMode: PkgOutputMode,
     ): PkgBatchReport<ResignResult> = pkgOps.batchResignFolder(dir, outputDir, targetMode)
+
+    suspend fun batchUnpackFolder(
+        dir: File,
+        outputDir: File,
+        preset: UnpackPreset = UnpackPreset.ALL,
+        naming: UnpackFolderNaming = UnpackFolderNaming.PACKAGE_NAME,
+        cumulativeIntoSingleFolder: Boolean = false,
+    ): PkgBatchReport<UnpackResult> = pkgOps.batchUnpackFolder(dir, outputDir, preset, naming, cumulativeIntoSingleFolder)
 
     suspend fun auditCurrentPackage(): PkgCompatibilityAudit? = pkgOps.auditCurrentPackage()
 
@@ -243,7 +285,8 @@ class RealPkgWorkspaceRepository(
         targetTreeUri: Uri,
         folderName: String,
         selectedPaths: Set<String>? = null,
-    ): TargetUnpackResult = pkgOps.unpackPackageFileToSafTree(pkgFile, targetTreeUri, folderName, selectedPaths)
+        preset: UnpackPreset = UnpackPreset.ALL,
+    ): TargetUnpackResult = pkgOps.unpackPackageFileToSafTree(pkgFile, targetTreeUri, folderName, selectedPaths, preset)
 
     suspend fun unpackPackageUriToSafTree(
         docUri: Uri,
@@ -252,8 +295,9 @@ class RealPkgWorkspaceRepository(
         folderName: String,
         selectedPaths: Set<String>? = null,
         sourceTreeUri: Uri? = null,
+        preset: UnpackPreset = UnpackPreset.ALL,
     ): TargetUnpackResult = pkgOps.unpackPackageUriToSafTree(
-        docUri, displayName, targetTreeUri, folderName, selectedPaths, sourceTreeUri,
+        docUri, displayName, targetTreeUri, folderName, selectedPaths, sourceTreeUri, preset,
     )
 
     suspend fun resignPackageFileToSafTree(
@@ -300,7 +344,8 @@ class RealPkgWorkspaceRepository(
         firstPartName: String,
         outputTreeUri: Uri,
         outputFileName: String,
-    ): String = pkgOps.joinSafPkgPartsToTree(partTreeUri, firstPartName, outputTreeUri, outputFileName)
+        sourceDocUri: Uri? = null,
+    ): String = pkgOps.joinSafPkgPartsToTree(partTreeUri, firstPartName, outputTreeUri, outputFileName, sourceDocUri)
 
     // ------------------------------------------------------------------ PARAM.SFO e Mídia
 
@@ -310,9 +355,17 @@ class RealPkgWorkspaceRepository(
 
     suspend fun loadSfo(sfoFile: File): SfoEditorState = sfoMedia.loadSfo(sfoFile)
 
+    suspend fun loadSfoFromUri(uri: Uri, displayName: String): SfoEditorState = sfoMedia.loadSfoFromUri(uri, displayName)
+
     suspend fun saveSfo(sfoFile: File, document: SfoDocument): SfoSaveResult = sfoMedia.saveSfo(sfoFile, document)
 
+    suspend fun saveSfoToUri(uri: Uri, fallbackFile: File, document: SfoDocument): Pair<SfoSaveResult, Boolean> =
+        sfoMedia.saveSfoToUri(uri, fallbackFile, document)
+
     suspend fun importSfoXml(xmlFile: File): SfoEditorState = sfoMedia.importSfoXml(xmlFile)
+
+    suspend fun importSfoXmlFromUri(uri: Uri, displayName: String): SfoEditorState =
+        sfoMedia.importSfoXmlFromUri(uri, displayName)
 
     suspend fun exportSfoXml(document: SfoDocument, outputFile: File): File = sfoMedia.exportSfoXml(document, outputFile)
 
@@ -561,6 +614,21 @@ class RealPkgWorkspaceRepository(
         safTreeUri: Uri?,
         fat32LimitBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
     ): UsbPrepResult = libraryDrive.prepareFat32Drive(items, localTargetDir, safTreeUri, fat32LimitBytes)
+
+    suspend fun <T> runUserCryptoTask(
+        title: String,
+        detail: String,
+        outputPath: String,
+        block: suspend (dev.celldroid.core.service.TaskProgressListener, dev.celldroid.core.service.CancellationToken) -> T,
+    ): T = runtime.runGovernedTask(
+        title = title,
+        detail = detail,
+        stage = dev.celldroid.core.service.TaskStage.SIGNING,
+        outputPath = outputPath,
+        block = block,
+    )
+
+    fun configuredGovernor() = runtime.configuredGovernor()
 
     companion object {
         const val PACK_OVERHEAD_BYTES: Long = dev.celldroid.kit.data.PACK_OVERHEAD_BYTES

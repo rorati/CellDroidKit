@@ -12,6 +12,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.SpringSpec
@@ -76,28 +77,46 @@ object PkgStudioMotion {
     val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
     val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
-    // Especificação Material Motion Shared Axis Z (300 ms, fade 30% / 70%, zoom 0.8x ↔ 1.1x)
-    private const val Z_AXIS_TOTAL_MS = 300
-    private const val Z_AXIS_FADE_SPLIT_MS = 90
+    // Especificação Material Motion Shared Axis Z (380 ms, fade suave com zoom 0.8x ↔ 1.1x)
+    private const val Z_AXIS_TOTAL_MS = 380
+    private const val Z_AXIS_FADE_OUT_MS = 120
+    private const val Z_AXIS_FADE_IN_DELAY_MS = 40
+    private const val Z_AXIS_FADE_IN_MS = 280
     private const val Z_AXIS_ZOOM_IN_START = 0.8f
     private const val Z_AXIS_ZOOM_OUT_END = 1.1f
     private const val Z_AXIS_PREDICTIVE_END = 0.9f
 
-    private fun zScaleTween() = tween<Float>(durationMillis = Z_AXIS_TOTAL_MS, easing = FastOutSlowInEasing)
+    const val SHARED_AXIS_Z_EXIT_SCALE = Z_AXIS_ZOOM_OUT_END
+
+    private const val DIALOG_ENTER_MS = 300
+    private const val DIALOG_FADE_IN_MS = 220
+    private const val DIALOG_EXIT_MS = 220
+    private const val DIALOG_FADE_OUT_MS = 200
+    private const val DIALOG_ENTER_SCALE = 0.82f
+    private const val DIALOG_EXIT_SCALE = 0.88f
+
+    fun sharedAxisZScaleSpec(): FiniteAnimationSpec<Float> =
+        tween(durationMillis = Z_AXIS_TOTAL_MS, easing = FastOutSlowInEasing)
+
+    fun sharedAxisZFadeInSpec(): FiniteAnimationSpec<Float> = tween(
+        durationMillis = Z_AXIS_FADE_IN_MS,
+        delayMillis = Z_AXIS_FADE_IN_DELAY_MS,
+        easing = LinearOutSlowInEasing,
+    )
+
+    fun sharedAxisZFadeOutSpec(): FiniteAnimationSpec<Float> = tween(
+        durationMillis = Z_AXIS_FADE_OUT_MS,
+        easing = FastOutLinearInEasing,
+    )
+
+    private fun zScaleTween() = sharedAxisZScaleSpec()
 
     private fun zFadeEnter(): EnterTransition = fadeIn(
-        animationSpec = tween(
-            durationMillis = Z_AXIS_TOTAL_MS - Z_AXIS_FADE_SPLIT_MS,
-            delayMillis = Z_AXIS_FADE_SPLIT_MS,
-            easing = LinearOutSlowInEasing,
-        ),
+        animationSpec = sharedAxisZFadeInSpec(),
     )
 
     private fun zFadeExit(): ExitTransition = fadeOut(
-        animationSpec = tween(
-            durationMillis = Z_AXIS_FADE_SPLIT_MS,
-            easing = FastOutLinearInEasing,
-        ),
+        animationSpec = sharedAxisZFadeOutSpec(),
     )
 
     fun <T> pagerSnapSpec(): SpringSpec<T> =
@@ -216,7 +235,8 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleOut(zScaleTween(), targetScale = Z_AXIS_ZOOM_IN_START) + zFadeExit()
+            scaleOut(zScaleTween(), targetScale = Z_AXIS_ZOOM_IN_START) +
+                fadeOut(tween(durationMillis = Z_AXIS_TOTAL_MS, easing = FastOutLinearInEasing))
         }
 
     fun sharedAxisZPredictivePopExit(
@@ -244,11 +264,11 @@ object PkgStudioMotion {
         }
         val direction = if (targetIndex > initialIndex) 1 else -1
         val enter = slideInHorizontally(
-            animationSpec = motionScheme.fastSpatialSpec(),
+            animationSpec = pagerSnapSpec(),
             initialOffsetX = { fullWidth -> direction * (fullWidth / 8) },
         ) + fadeIn(animationSpec = motionScheme.fastEffectsSpec())
         val exit = slideOutHorizontally(
-            animationSpec = motionScheme.fastSpatialSpec(),
+            animationSpec = pagerSnapSpec(),
             targetOffsetX = { fullWidth -> -direction * (fullWidth / 12) },
         ) + fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         return ContentTransform(
@@ -279,7 +299,7 @@ object PkgStudioMotion {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
             shrinkVertically(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = pagerSnapSpec(),
                 shrinkTowards = Alignment.Top,
             ) + fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         }
@@ -316,7 +336,7 @@ object PkgStudioMotion {
             fadeIn(animationSpec = tween(durationMillis = 80))
         } else {
             slideInVertically(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = pagerSnapSpec(),
                 initialOffsetY = { fullHeight -> fullHeight },
             ) + fadeIn(animationSpec = motionScheme.fastEffectsSpec())
         }
@@ -329,7 +349,7 @@ object PkgStudioMotion {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
             slideOutVertically(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = pagerSnapSpec(),
                 targetOffsetY = { fullHeight -> fullHeight },
             ) + fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         }
@@ -342,7 +362,7 @@ object PkgStudioMotion {
             fadeIn(animationSpec = tween(durationMillis = 80))
         } else {
             slideInHorizontally(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = pagerSnapSpec(),
                 initialOffsetX = { fullWidth -> -fullWidth },
             ) + fadeIn(animationSpec = motionScheme.fastEffectsSpec())
         }
@@ -355,10 +375,50 @@ object PkgStudioMotion {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
             slideOutHorizontally(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = pagerSnapSpec(),
                 targetOffsetX = { fullWidth -> -fullWidth },
             ) + fadeOut(animationSpec = motionScheme.fastEffectsSpec())
         }
+
+    fun dialogEnter(reducedMotion: Boolean): EnterTransition =
+        if (reducedMotion) {
+            fadeIn(animationSpec = tween(durationMillis = 80))
+        } else {
+            scaleIn(
+                animationSpec = tween(durationMillis = DIALOG_ENTER_MS, easing = FastOutSlowInEasing),
+                initialScale = DIALOG_ENTER_SCALE,
+            ) + fadeIn(
+                animationSpec = tween(durationMillis = DIALOG_FADE_IN_MS, easing = LinearOutSlowInEasing),
+            )
+        }
+
+    fun dialogExit(reducedMotion: Boolean): ExitTransition =
+        if (reducedMotion) {
+            fadeOut(animationSpec = tween(durationMillis = 80))
+        } else {
+            scaleOut(
+                animationSpec = tween(durationMillis = DIALOG_EXIT_MS, easing = FastOutLinearInEasing),
+                targetScale = DIALOG_EXIT_SCALE,
+            ) + fadeOut(
+                animationSpec = tween(durationMillis = DIALOG_FADE_OUT_MS, easing = FastOutLinearInEasing),
+            )
+        }
+
+    fun dialogScrimEnter(reducedMotion: Boolean): EnterTransition =
+        fadeIn(
+            animationSpec = tween(
+                durationMillis = if (reducedMotion) 80 else 240,
+                easing = LinearOutSlowInEasing,
+            ),
+        )
+
+    fun dialogScrimExit(reducedMotion: Boolean): ExitTransition =
+        fadeOut(
+            animationSpec = tween(
+                durationMillis = if (reducedMotion) 80 else 200,
+                easing = FastOutLinearInEasing,
+            ),
+        )
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)

@@ -2,7 +2,6 @@ package dev.celldroid.kit.ui.screens.settings
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -10,8 +9,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
@@ -39,6 +39,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -90,7 +91,7 @@ fun AppUpdateScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = scheme.background,
+                    containerColor = Color.Transparent,
                     scrolledContainerColor = scheme.surfaceContainer,
                 ),
                 title = {
@@ -114,244 +115,243 @@ fun AppUpdateScreen(
             )
         },
     ) { innerPadding ->
-        LazyColumn(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(MdSpacing.md),
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(MdSpacing.md),
             verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
         ) {
-            item(key = "update_status_card") {
-                Card(
-                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
-                    colors = CardDefaults.cardColors(
-                        containerColor = CellDroidCardTokens.cardFill(),
-                        contentColor = scheme.onSurface,
-                    ),
-                    border = CellDroidCardTokens.cardBorder(accent = hasUpdate || state.downloadedApkFile != null),
-                    modifier = Modifier.fillMaxWidth(),
+            Card(
+                shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                colors = CardDefaults.cardColors(
+                    containerColor = CellDroidCardTokens.cardFill(),
+                    contentColor = scheme.onSurface,
+                ),
+                border = CellDroidCardTokens.cardBorder(accent = hasUpdate || state.downloadedApkFile != null),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(MdSpacing.md),
+                    verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(MdSpacing.md),
-                        verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                    ) {
-                        when {
-                            state.isChecking -> {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    ContainedLoadingIndicator(modifier = Modifier.size(32.dp))
-                                    Text(
-                                        text = stringResource(R.string.app_update_checking),
-                                        style = MaterialTheme.typography.titleSmall,
-                                    )
-                                }
-                            }
-
-                            state.isDownloading -> {
-                                val pctText = state.downloadProgress?.let {
-                                    val pct = (it.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
-                                    stringResource(R.string.app_update_downloading_pct, pct)
-                                } ?: stringResource(R.string.app_update_downloading_plain)
+                    when {
+                        state.isChecking -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ContainedLoadingIndicator(modifier = Modifier.size(32.dp))
                                 Text(
-                                    text = pctText,
+                                    text = stringResource(R.string.app_update_checking),
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                            }
+                        }
+
+                        state.isDownloading -> {
+                            val pctText = state.downloadProgress?.let {
+                                val pct = (it.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
+                                stringResource(R.string.app_update_downloading_pct, pct)
+                            } ?: stringResource(R.string.app_update_downloading_plain)
+                            Text(
+                                text = pctText,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            ExpressiveWavyProgress(
+                                progress = state.downloadProgress,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        state.downloadedApkFile != null -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                )
+                                Text(
+                                    text = stringResource(
+                                        R.string.app_update_ready_title,
+                                        release?.versionName ?: currentVersion,
+                                    ),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                 )
-                                ExpressiveWavyProgress(
-                                    progress = state.downloadProgress,
-                                    modifier = Modifier.fillMaxWidth(),
+                            }
+                            Text(
+                                text = stringResource(R.string.app_update_ready_body),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = { onInstallApk(state.downloadedApkFile) },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(MdSpacing.xs))
+                                Text(
+                                    stringResource(
+                                        R.string.app_update_install_action,
+                                        release?.versionName ?: currentVersion,
+                                    ),
                                 )
                             }
+                        }
 
-                            state.downloadedApkFile != null -> {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = scheme.primary,
-                                    )
+                        hasUpdate -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.SystemUpdate,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = stringResource(
-                                            R.string.app_update_ready_title,
-                                            release?.versionName ?: currentVersion,
-                                        ),
-                                        style = MaterialTheme.typography.titleSmall,
+                                        text = stringResource(R.string.app_update_available_title, release.versionName),
+                                        style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
                                     )
-                                }
-                                Text(
-                                    text = stringResource(R.string.app_update_ready_body),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                )
-                                Button(
-                                    onClick = { onInstallApk(state.downloadedApkFile) },
-                                    shapes = ButtonDefaults.shapes(),
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Icon(Icons.Rounded.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(MdSpacing.xs))
                                     Text(
-                                        stringResource(
-                                            R.string.app_update_install_action,
-                                            release?.versionName ?: currentVersion,
-                                        ),
+                                        text = if (release.apkSizeBytes > 0L) {
+                                            stringResource(
+                                                R.string.app_update_release_meta,
+                                                formatByteSize(release.apkSizeBytes),
+                                            )
+                                        } else {
+                                            stringResource(R.string.app_update_release_meta_no_size)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
                                     )
                                 }
                             }
 
-                            hasUpdate -> {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Surface(
+                                shape = PkgStudioShapes.medium,
+                                color = scheme.surfaceContainerHigh,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.SystemUpdate,
-                                        contentDescription = null,
-                                        tint = scheme.primary,
+                                    Text(
+                                        text = stringResource(R.string.app_update_changelog_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = scheme.primary,
                                     )
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    SelectionContainer {
                                         Text(
-                                            text = stringResource(R.string.app_update_available_title, release.versionName),
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            text = if (release.apkSizeBytes > 0L) {
-                                                stringResource(
-                                                    R.string.app_update_release_meta,
-                                                    formatByteSize(release.apkSizeBytes),
-                                                )
-                                            } else {
-                                                stringResource(R.string.app_update_release_meta_no_size)
-                                            },
+                                            text = release.changelog.ifBlank { stringResource(R.string.app_update_no_notes) },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = scheme.onSurfaceVariant,
                                         )
                                     }
                                 }
-
-                                Surface(
-                                    shape = PkgStudioShapes.medium,
-                                    color = scheme.surfaceContainerHigh,
-                                    modifier = Modifier.fillMaxWidth(),
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                                    ) {
-                                        Text(
-                                            text = stringResource(R.string.app_update_changelog_title),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = scheme.primary,
-                                        )
-                                        SelectionContainer {
-                                            Text(
-                                                text = release.changelog.ifBlank { stringResource(R.string.app_update_no_notes) },
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = scheme.onSurfaceVariant,
-                                            )
-                                        }
-                                    }
-                                }
-
-                                if (!release.apkDownloadUrl.isNullOrBlank()) {
-                                    Button(
-                                        onClick = { onDownloadUpdate(release) },
-                                        shapes = ButtonDefaults.shapes(),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(MdSpacing.xs))
-                                        Text(
-                                            text = if (release.apkSizeBytes > 0L) {
-                                                stringResource(
-                                                    R.string.app_update_download_action,
-                                                    formatByteSize(release.apkSizeBytes),
-                                                )
-                                            } else {
-                                                stringResource(R.string.app_update_download_action_plain)
-                                            },
-                                        )
-                                    }
-                                } else {
-                                    Text(
-                                        text = stringResource(R.string.app_update_no_apk),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = scheme.onSurfaceVariant,
-                                    )
-                                }
-
-                                if (!release.releasePageUrl.isNullOrBlank()) {
-                                    OutlinedButton(
-                                        onClick = { onOpenReleasePage(release.releasePageUrl) },
-                                        shapes = ButtonDefaults.shapes(),
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(MdSpacing.xs))
-                                        Text(stringResource(R.string.app_update_open_release_page))
-                                    }
-                                }
                             }
 
-                            else -> {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = scheme.primary,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.app_update_up_to_date_title, currentVersion),
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                                Text(
-                                    text = stringResource(R.string.app_update_up_to_date_body),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                )
+                            if (!release.apkDownloadUrl.isNullOrBlank()) {
                                 Button(
-                                    onClick = onCheckNow,
+                                    onClick = { onDownloadUpdate(release) },
                                     shapes = ButtonDefaults.shapes(),
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(MdSpacing.xs))
-                                    Text(stringResource(R.string.app_update_check_now))
+                                    Text(
+                                        text = if (release.apkSizeBytes > 0L) {
+                                            stringResource(
+                                                R.string.app_update_download_action,
+                                                formatByteSize(release.apkSizeBytes),
+                                            )
+                                        } else {
+                                            stringResource(R.string.app_update_download_action_plain)
+                                        },
+                                    )
+                                }
+                            } else {
+                                Text(
+                                    text = stringResource(R.string.app_update_no_apk),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = scheme.onSurfaceVariant,
+                                )
+                            }
+
+                            if (!release.releasePageUrl.isNullOrBlank()) {
+                                OutlinedButton(
+                                    onClick = { onOpenReleasePage(release.releasePageUrl) },
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(MdSpacing.xs))
+                                    Text(stringResource(R.string.app_update_open_release_page))
                                 }
                             }
                         }
 
-                        if (!state.errorMessage.isNullOrBlank()) {
-                            Surface(
-                                shape = PkgStudioShapes.medium,
-                                color = scheme.errorContainer,
-                                contentColor = scheme.onErrorContainer,
+                        else -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.app_update_up_to_date_title, currentVersion),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.app_update_up_to_date_body),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = onCheckNow,
+                                shapes = ButtonDefaults.shapes(),
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Text(
-                                        text = state.errorMessage,
-                                        style = MaterialTheme.typography.bodySmall,
-                                    )
-                                }
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(MdSpacing.xs))
+                                Text(stringResource(R.string.app_update_check_now))
+                            }
+                        }
+                    }
+
+                    if (!state.errorMessage.isNullOrBlank()) {
+                        Surface(
+                            shape = PkgStudioShapes.medium,
+                            color = scheme.errorContainer,
+                            contentColor = scheme.onErrorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = state.errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
                             }
                         }
                     }
@@ -359,34 +359,30 @@ fun AppUpdateScreen(
             }
 
             if (hasUpdate && !state.isChecking && !state.isDownloading) {
-                item(key = "update_check_btn") {
-                    OutlinedButton(
-                        onClick = onCheckNow,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(MdSpacing.xs))
-                        Text(stringResource(R.string.app_update_check_now))
-                    }
+                OutlinedButton(
+                    onClick = onCheckNow,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.app_update_check_now))
                 }
             }
 
-            item(key = "update_auto_switch") {
-                Column {
-                    CellDroidSectionHeader(
-                        icon = Icons.Rounded.SystemUpdate,
-                        title = stringResource(R.string.settings_section_updates),
-                    )
-                    CellDroidSwitchSurface(
-                        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
-                        icon = Icons.Rounded.SystemUpdate,
-                        title = stringResource(R.string.app_update_auto_title),
-                        subtitle = stringResource(R.string.app_update_auto_desc),
-                        checked = autoCheckEnabled,
-                        onCheckedChange = onAutoCheckChange,
-                    )
-                }
+            Column {
+                CellDroidSectionHeader(
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = stringResource(R.string.settings_section_updates),
+                )
+                CellDroidSwitchSurface(
+                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                    icon = Icons.Rounded.SystemUpdate,
+                    title = stringResource(R.string.app_update_auto_title),
+                    subtitle = stringResource(R.string.app_update_auto_desc),
+                    checked = autoCheckEnabled,
+                    onCheckedChange = onAutoCheckChange,
+                )
             }
         }
     }

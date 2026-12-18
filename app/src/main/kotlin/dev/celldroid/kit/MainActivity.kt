@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { _ -> }
 
+    private fun unusedLegacyPlaceholder() = Unit
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(CellDroidLocale.wrapContext(newBase))
     }
@@ -55,7 +57,6 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             captureExternalUri(intent)
             captureBenchmark(intent)
-            maybeRequestNotificationPermission()
         }
 
         val container = (application as CellDroidKitApp).container
@@ -141,18 +142,6 @@ class MainActivity : ComponentActivity() {
                 }
                 pendingExternalUri.value = uri
                 intent.data = null
-            }
-        }
-    }
-
-    private fun maybeRequestNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) {
-                requestNotificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }

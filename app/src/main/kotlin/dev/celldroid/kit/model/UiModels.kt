@@ -1,5 +1,6 @@
 package dev.celldroid.kit.model
 
+import androidx.compose.runtime.Immutable
 import dev.celldroid.core.service.PkgPerformancePolicy
 import dev.celldroid.core.service.TaskStage
 
@@ -80,6 +81,7 @@ data class StoragePermissionState(
     val isReady: Boolean get() = hasAllFilesAccess || safFallbackTreeUri != null
 }
 
+@Immutable
 data class AppPreferences(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val dynamicColor: Boolean = true,

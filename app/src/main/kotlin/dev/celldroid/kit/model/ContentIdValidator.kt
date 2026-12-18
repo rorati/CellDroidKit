@@ -7,7 +7,7 @@ data class ValidationResult(
 
 object ContentIdValidator {
     val contentIdRegex = Regex("""^[A-Z0-9]{6}-[A-Z0-9]{9}_[0-9]{2}-[A-Z0-9_]{16}$""")
-    val titleIdRegex = Regex("""^[A-Z0-9]{4}[0-9]{5}$""")
+    val titleIdRegex = Regex("""^[A-Z0-9]{9}$""")
     val appVerRegex = Regex("""^[0-9]{2}\.[0-9]{2}$""")
     val unsafeFileNameCharRegex = Regex("""[^A-Za-z0-9._-]""")
 
@@ -52,7 +52,7 @@ object ContentIdValidator {
             return ValidationResult(false, "Informe o Title ID (9 caracteres).")
         }
         if (!titleIdRegex.matches(trimmed)) {
-            return ValidationResult(false, "Use 4 letras/dígitos + 5 números (ex.: NPUB30373).")
+            return ValidationResult(false, "Use exatamente 9 letras ou dígitos maiúsculos (ex.: NPUB30373 ou TEST0PAD1).")
         }
         return ValidationResult(true)
     }

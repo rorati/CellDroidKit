@@ -15,6 +15,8 @@ Aplicativo Android modular **CellDroidKit** (`dev.celldroid.kit`) construído em
    - Sincronize indicadores (`CellDroidFloatingPillBar`) na fase de layout via `pageOffsetProvider` sem disparar recomposição por frame, use `animateScrollToPage` sem overshoot (ou `scrollToPage` com `reducedMotion`), e adicione `BackHandler` retornando à primeira aba. **Nunca** use `AnimatedContent` para abas principais.
 2. **Zero marcas registradas visíveis ao usuário:**
    - **NUNCA** exiba nomes ou marcas registradas de fabricante/console em telas, strings, diálogos, erros ou comentários auditados (`TrademarkSafetyTest`). Use apenas **CellDroidKit**, **webMAN MOD**, **wMANdroid** e **Console**.
+   - **Chaves e dados do Console são somente locais:** chaves de assinatura/criptografia, IDPS, PSID, `act.dat`, `.rap` e `.rif` ficam apenas dentro do app, no aparelho do usuário, criptografados com o Android Keystore. **Nunca** vão para o GitHub (repositório, releases, assets, issues ou CI), o APK, os testes ou os logs. O app não traz chaves embutidas; os testes usam só chaves falsas geradas para teste.
+   - **Exceção autorizada pelo usuário:** somente no **PKG Studio** é permitido usar o nome original dos consoles, com a marca registrada, para identificar a plataforma do conteúdo dos PKGs (tipo, etiquetas e detalhes). O `TrademarkSafetyTest` deve ter uma lista de exceções restrita às telas e strings do PKG Studio.
 3. **Material 3 Expressive obrigatório:**
    - Use `androidx.compose.material3:material3:1.5.0-alpha18` (ou compatível), `MaterialExpressiveTheme`, `MotionScheme.expressive()`, indicadores Expressive, *shape morphing* e `PkgStudioShapes` / `PkgStudioExpressiveShapes`.
 4. **Compatibilidade de Regex com Android ICU:**

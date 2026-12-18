@@ -6,12 +6,12 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -44,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -61,12 +62,15 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.celldroid.kit.R
+import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import kotlin.math.roundToInt
 
+@Immutable
 data class FloatingPillTabItem(
     val id: String,
     val label: String,
@@ -82,19 +86,19 @@ fun CellDroidFloatingPillBar(
     pageOffsetProvider: (() -> Float)? = null,
     reducedMotion: Boolean,
     onSelectIndex: (Int) -> Unit,
+    maxBarWidth: Dp = 360.dp,
     modifier: Modifier = Modifier,
 ) {
     if (tabs.isEmpty()) return
     val safeIndex = selectedIndex.coerceIn(0, tabs.lastIndex)
     val motionScheme = MaterialTheme.motionScheme
     val scheme = MaterialTheme.colorScheme
-    val isDark = scheme.background.luminance() < 0.5f
+    val isDark = remember(scheme.background) { scheme.background.luminance() < 0.5f }
     val haptics = LocalHapticFeedback.current
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .background(scheme.background)
             .navigationBarsPadding()
             .padding(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
         contentAlignment = Alignment.Center,
@@ -107,7 +111,7 @@ fun CellDroidFloatingPillBar(
             tonalElevation = 2.dp,
             shadowElevation = if (isDark) 4.dp else 6.dp,
             modifier = Modifier
-                .widthIn(max = 360.dp)
+                .widthIn(max = maxBarWidth)
                 .fillMaxWidth()
                 .height(64.dp),
         ) {
@@ -180,14 +184,14 @@ fun CellDroidFloatingPillBar(
                         ) {
                             Icon(
                                 imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
-                                contentDescription = item.label,
+                                contentDescription = null,
                                 tint = contentColor,
                                 modifier = Modifier.size(21.dp),
                             )
                             Text(
                                 text = item.label,
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontSize = 12.sp,
+                                    fontSize = if (tabs.size >= 4) 11.sp else 12.sp,
                                     letterSpacing = 0.sp,
                                 ),
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
@@ -217,6 +221,7 @@ fun CompactPushBanner(
     push: CompactPushState?,
     reducedMotion: Boolean,
     onDismiss: () -> Unit,
+    onInteractionChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val motionScheme = MaterialTheme.motionScheme
@@ -227,25 +232,33 @@ fun CompactPushBanner(
     AnimatedVisibility(
         visible = push != null,
         enter = if (reducedMotion) {
-            fadeIn()
+            fadeIn(tween(80))
         } else {
             slideInVertically(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = PkgStudioMotion.pagerSnapSpec(),
                 initialOffsetY = { -it },
             ) + fadeIn(motionScheme.fastEffectsSpec())
         },
         exit = if (reducedMotion) {
-            fadeOut()
+            fadeOut(tween(80))
         } else {
             slideOutVertically(
-                animationSpec = motionScheme.fastSpatialSpec(),
+                animationSpec = PkgStudioMotion.pagerSnapSpec(),
                 targetOffsetY = { -it },
             ) + fadeOut(motionScheme.fastEffectsSpec())
         },
         modifier = modifier,
     ) {
         val current = retained ?: return@AnimatedVisibility
-        Surface(
+        SwipeDismissNotificationContainer(
+            onDismiss = onDismiss,
+            dismissKey = current.id,
+            allowSwipeUp = true,
+            reducedMotion = reducedMotion,
+            onInteractionChange = onInteractionChange,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Surface(
             shape = RoundedCornerShape(22.dp),
             color = scheme.surfaceContainerHighest,
             contentColor = scheme.onSurface,
@@ -297,7 +310,7 @@ fun CompactPushBanner(
                         },
                         shapes = ButtonDefaults.shapes(),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier.heightIn(min = 38.dp),
+                        modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text(
                             text = current.actionLabel,
@@ -308,7 +321,6 @@ fun CompactPushBanner(
                 }
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
@@ -317,6 +329,7 @@ fun CompactPushBanner(
                     )
                 }
             }
+        }
         }
     }
 }

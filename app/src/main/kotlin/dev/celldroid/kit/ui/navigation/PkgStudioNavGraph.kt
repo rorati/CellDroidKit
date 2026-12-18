@@ -17,13 +17,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.rememberTransition
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,12 +32,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Build
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,17 +60,22 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -77,11 +84,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.hideFromAccessibility
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -89,15 +101,16 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.celldroid.api.ModuleScreenController
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
+import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.di.AppContainer
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.PkgTaskState
@@ -106,12 +119,17 @@ import dev.celldroid.kit.module.InstalledModuleRecord
 import dev.celldroid.kit.service.SystemNotificationCategory
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.kit.ui.components.CellDroidFloatingPillBar
+import dev.celldroid.kit.ui.components.CellDroidModalOverlayHost
+import dev.celldroid.kit.ui.components.CellDroidModalOverlayLayer
 import dev.celldroid.kit.ui.components.CompactPushBanner
 import dev.celldroid.kit.ui.components.CompactPushState
+import dev.celldroid.kit.ui.components.ConsoleStatusBottomSheet
 import dev.celldroid.kit.ui.components.ConsoleSwitcherSheet
 import dev.celldroid.kit.ui.components.FloatingPillTabItem
+import dev.celldroid.kit.ui.components.LocalModalOverlayHost
 import dev.celldroid.kit.ui.components.StorageBrowserSheet
 import dev.celldroid.kit.ui.components.StoragePickerMode
+import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.kit.ui.modules.ModuleCardStatus
 import dev.celldroid.kit.ui.modules.ModuleHostScreen
@@ -121,14 +139,19 @@ import dev.celldroid.kit.ui.modules.ModulesScreen
 import dev.celldroid.kit.ui.modules.PrivateCatalogTokenDialog
 import dev.celldroid.kit.ui.modules.toModuleHubItemUi
 import dev.celldroid.kit.ui.screens.connect.ConnectConsoleScreen
+import dev.celldroid.kit.ui.screens.hub.HubEmbeddedApp
 import dev.celldroid.kit.ui.screens.hub.HubHomeScreen
 import dev.celldroid.kit.ui.screens.onboarding.OnboardingScreen
 import dev.celldroid.kit.ui.screens.performance.PerformanceScreen
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgPerformanceScreen
+import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioEvent
+import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioHostScreen
+import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioTab
 import dev.celldroid.kit.ui.screens.settings.AboutScreen
 import dev.celldroid.kit.ui.screens.settings.AppUpdateScreen
 import dev.celldroid.kit.ui.screens.settings.AppUpdateUiState
 import dev.celldroid.kit.ui.screens.settings.AppearanceSettingsScreen
+import dev.celldroid.kit.ui.screens.settings.KeysSettingsScreen
 import dev.celldroid.kit.ui.screens.settings.NotificationSettingsScreen
 import dev.celldroid.kit.ui.screens.settings.SettingsScreen
 import dev.celldroid.kit.ui.theme.MdSpacing
@@ -148,12 +171,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val ROUTE_MAIN_TABS = "main_tabs"
+private const val ROUTE_PKG_STUDIO = "pkg_studio"
 private const val ROUTE_MODULE_HOST = "module_host/{moduleId}?nonce={nonce}&uri={uri}"
 private const val ROUTE_SETTINGS_APPEARANCE = "settings_appearance"
 private const val ROUTE_SETTINGS_NOTIFICATIONS = "settings_notifications"
 private const val ROUTE_SETTINGS_PERFORMANCE = "settings_performance"
+private const val ROUTE_SETTINGS_KEYS = "settings_keys"
 private const val ROUTE_SETTINGS_ABOUT = "settings_about"
 private const val ROUTE_APP_UPDATE = "app_update"
+private const val PKG_STUDIO_BUILTIN_ID = "builtin-pkg-studio"
 private const val ROUTE_DEBUG_PERFORMANCE = "debug_performance"
 
 private sealed interface ConnectTarget {
@@ -204,6 +230,7 @@ fun PkgStudioNavGraph(
     val installedModules by container.cdkModuleRegistry.installedModules.collectAsStateWithLifecycle()
     val localeTag by container.localeTag.collectAsStateWithLifecycle()
     val consoleState by container.consoleConnectionManager.state.collectAsStateWithLifecycle()
+    val keyVaultStatus by container.userKeyVault.statusFlow.collectAsStateWithLifecycle()
 
     var onboardingCompleted by rememberSaveable { mutableStateOf(container.initialOnboardingCompleted) }
     var replayOnboarding by rememberSaveable { mutableStateOf(false) }
@@ -224,6 +251,27 @@ fun PkgStudioNavGraph(
     val isConnectOpen = resolveConnectTarget(connectTargetKey) != null
     val lastConnectTarget = resolveConnectTarget(lastConnectTargetKey)
     var showConsoleSwitcher by rememberSaveable { mutableStateOf(false) }
+    var showConsoleStatusSheet by rememberSaveable { mutableStateOf(false) }
+    var retainedConnectedSnapshot by remember { mutableStateOf<ConsoleConnectionState.Connected?>(null) }
+    if (consoleState is ConsoleConnectionState.Connected) {
+        retainedConnectedSnapshot = consoleState as ConsoleConnectionState.Connected
+    } else if (!showConsoleStatusSheet) {
+        retainedConnectedSnapshot = null
+    }
+    DisposableEffect(showConsoleStatusSheet) {
+        container.consoleConnectionManager.setStatusSheetOpen(showConsoleStatusSheet)
+        onDispose {
+            container.consoleConnectionManager.setStatusSheetOpen(false)
+        }
+    }
+
+    fun handleConsoleChipClick() {
+        when {
+            consoleState is ConsoleConnectionState.Connected -> showConsoleStatusSheet = true
+            preferences.consoles.isEmpty() -> connectTargetKey = "NEW"
+            else -> showConsoleSwitcher = true
+        }
+    }
 
     LaunchedEffect(preferences.onboardingCompleted) {
         if (preferences.onboardingCompleted) {
@@ -233,14 +281,36 @@ fun PkgStudioNavGraph(
     }
 
     val navController = rememberNavController()
-    val backStackEntry by navController.currentBackStackEntryAsState()
-    val currentRoute = backStackEntry?.destination?.route
-    val showTopChrome = currentRoute == null || currentRoute == ROUTE_MAIN_TABS
+    val currentRouteState = remember(navController) {
+        mutableStateOf(navController.currentDestination?.route)
+    }
+    val hasSubScreenState = remember(navController) {
+        val route = navController.currentDestination?.route
+        mutableStateOf(route != null && route != ROUTE_MAIN_TABS)
+    }
+    DisposableEffect(navController) {
+        val listener = NavController.OnDestinationChangedListener { _, destination, _ ->
+            currentRouteState.value = destination.route
+            val isSub = destination.route != null && destination.route != ROUTE_MAIN_TABS
+            if (hasSubScreenState.value != isSub) {
+                hasSubScreenState.value = isSub
+            }
+        }
+        navController.addOnDestinationChangedListener(listener)
+        onDispose { navController.removeOnDestinationChangedListener(listener) }
+    }
+    val modalOverlayHost = remember { CellDroidModalOverlayHost() }
 
     val pagerState = rememberPagerState(
         initialPage = TopTab.TOOLS.ordinal,
         pageCount = { TopTab.entries.size },
     )
+    var hubBeyondViewportCount by remember { mutableIntStateOf(0) }
+    LaunchedEffect(Unit) {
+        withFrameNanos {}
+        withFrameNanos {}
+        hubBeyondViewportCount = 2
+    }
     val activeTabIndex by remember {
         derivedStateOf { pagerState.targetPage.coerceIn(0, TopTab.entries.lastIndex) }
     }
@@ -249,6 +319,7 @@ fun PkgStudioNavGraph(
     var isWmanInstalled by remember { mutableStateOf(container.webmanBridge.isWmanInstalled()) }
 
     var activePushBanner by remember { mutableStateOf<CompactPushState?>(null) }
+    var pushBannerPaused by remember { mutableStateOf(false) }
 
     var catalogDocument by remember { mutableStateOf<CdkCatalogDocument?>(null) }
     var isRefreshingCatalog by remember { mutableStateOf(false) }
@@ -274,7 +345,10 @@ fun PkgStudioNavGraph(
 
     fun showSnackbar(message: String) {
         coroutineScope.launch {
-            snackbarHostState.showSnackbar(message)
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Indefinite,
+            )
         }
     }
 
@@ -316,8 +390,17 @@ fun PkgStudioNavGraph(
     }
 
     LaunchedEffect(activePushBanner?.id) {
-        if (activePushBanner != null) {
-            delay(5_200L)
+        pushBannerPaused = false
+        val currentId = activePushBanner?.id ?: return@LaunchedEffect
+        var remainingMs = 5_200L
+        val tickMs = 100L
+        while (remainingMs > 0L) {
+            delay(tickMs)
+            if (!pushBannerPaused && activePushBanner?.id == currentId) {
+                remainingMs -= tickMs
+            }
+        }
+        if (activePushBanner?.id == currentId) {
             activePushBanner = null
         }
     }
@@ -347,6 +430,7 @@ fun PkgStudioNavGraph(
             }
             if (finished == null || finished.id == lastNotifiedTaskId) return@collect
             lastNotifiedTaskId = finished.id
+            if (container.pkgStudioController.isTaskHandledByController(finished.id)) return@collect
             when (finished.state) {
                 PkgTaskState.COMPLETED,
                 PkgTaskState.FAILED,
@@ -364,6 +448,35 @@ fun PkgStudioNavGraph(
     fun navigateSingleTop(route: String) {
         navController.navigate(route) {
             launchSingleTop = true
+        }
+    }
+
+    LaunchedEffect(container.pkgStudioController) {
+        container.pkgStudioController.events.collect { event ->
+            when (event) {
+                is PkgStudioEvent.ShowSnackbar -> showSnackbar(event.message)
+                is PkgStudioEvent.ShowPush -> showCompactPush(
+                    title = event.title,
+                    body = event.body,
+                    actionLabel = if (event.inspectFile != null) {
+                        context.getString(R.string.packer_inspect_result)
+                    } else {
+                        null
+                    },
+                    onAction = event.inspectFile?.let { file ->
+                        {
+                            container.pkgStudioController.openLocalPackage(file)
+                            navigateSingleTop(ROUTE_PKG_STUDIO)
+                        }
+                    },
+                    category = SystemNotificationCategory.GENERAL,
+                )
+                is PkgStudioEvent.StartIntent -> {
+                    runCatching { context.startActivity(event.intent) }.onFailure { err ->
+                        showSnackbar(err.message ?: context.getString(R.string.error_share))
+                    }
+                }
+            }
         }
     }
 
@@ -396,6 +509,11 @@ fun PkgStudioNavGraph(
     }
 
     fun openModuleHost(moduleId: String, launchUri: String? = null) {
+        if (moduleId == PKG_STUDIO_BUILTIN_ID) {
+            container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
+            navigateSingleTop(ROUTE_PKG_STUDIO)
+            return
+        }
         val replacingExisting = navController.currentBackStackEntry?.destination?.route == ROUTE_MODULE_HOST
         val nonce = moduleLaunchNonce++
         val targetRoute = "module_host/${Uri.encode(moduleId)}?nonce=$nonce&uri=${Uri.encode(launchUri.orEmpty())}"
@@ -823,6 +941,11 @@ fun PkgStudioNavGraph(
             } else {
                 importCdkFromUri(uri, displayName.ifBlank { "module.cdk" })
             }
+        } else if (container.pkgStudioController.canHandleExternalExtension(ext, displayName)) {
+            container.storageAccessManager.tryPersistDocumentReadPermission(uri)
+            val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
+            container.pkgStudioController.openExternalUri(uri, displayName, resolvedFile)
+            navigateSingleTop(ROUTE_PKG_STUDIO)
         } else {
             val moduleForExt = if (ext.isNotEmpty()) {
                 container.cdkModuleRegistry.findInstalledForExtension(ext)
@@ -853,6 +976,21 @@ fun PkgStudioNavGraph(
         val catalogIds = HashSet<String>(catalogEntries.size)
 
         val merged = buildList {
+            add(
+                ModuleHubItemUi(
+                    id = PKG_STUDIO_BUILTIN_ID,
+                    title = context.getString(R.string.pkg_studio_title),
+                    description = context.getString(R.string.pkg_studio_module_desc),
+                    iconName = "inventory_2",
+                    installedVersion = BuildConfig.VERSION_NAME,
+                    catalogVersion = null,
+                    sizeBytes = null,
+                    supportedExtensions = listOf("pkg"),
+                    status = ModuleCardStatus.INCLUDED,
+                    isBusy = false,
+                    downloadProgress = null,
+                ),
+            )
             for (entry in catalogEntries) {
                 catalogIds += entry.id
                 val installed = installedById[entry.id]
@@ -901,10 +1039,18 @@ fun PkgStudioNavGraph(
         }
     }
 
-    val engineLabel = remember(preferences.nativeThreads) {
+    val nativePrefixLocalized = stringResource(R.string.engine_native)
+    val rawEngineLabel = remember(preferences.nativeThreads) {
         container.cryptoProvider.activeEngineLabel(preferences.nativeThreads)
     }
-    val hardwareSummary = remember {
+    val engineLabel = remember(rawEngineLabel, nativePrefixLocalized) {
+        if (rawEngineLabel.startsWith("Nativo")) {
+            nativePrefixLocalized + rawEngineLabel.removePrefix("Nativo")
+        } else {
+            rawEngineLabel
+        }
+    }
+    val hardwareSummary = remember(localeTag) {
         container.realRepository.hardwareSummary(BuildConfig.DEBUG)
     }
 
@@ -913,261 +1059,307 @@ fun PkgStudioNavGraph(
         ?.latestRelease
         ?.versionName
 
-    val pillTabs = listOf(
-        TopTab.TOOLS,
-        TopTab.MODULES,
-        TopTab.SETTINGS,
-    ).map { tab ->
-        FloatingPillTabItem(
-            id = tab.id,
-            label = stringResource(tab.labelRes),
-            selectedIcon = tab.selectedIcon,
-            unselectedIcon = tab.unselectedIcon,
+    val modulesHubState = remember(
+        modulesItems,
+        isRefreshingCatalog,
+        catalogLastUpdatedLabel,
+        catalogErrorMessage,
+        catalogStatusMessage,
+        privateTokenConfigured,
+    ) {
+        ModulesHubUiState(
+            items = modulesItems,
+            isRefreshingCatalog = isRefreshingCatalog,
+            catalogLastUpdatedLabel = catalogLastUpdatedLabel,
+            errorMessage = catalogErrorMessage,
+            statusMessage = catalogStatusMessage,
+            privateTokenConfigured = privateTokenConfigured,
+        )
+    }
+
+    val toolsLabel = stringResource(TopTab.TOOLS.labelRes)
+    val modulesLabel = stringResource(TopTab.MODULES.labelRes)
+    val settingsLabel = stringResource(TopTab.SETTINGS.labelRes)
+    val pillTabs = remember(toolsLabel, modulesLabel, settingsLabel) {
+        listOf(
+            FloatingPillTabItem(
+                id = TopTab.TOOLS.id,
+                label = toolsLabel,
+                selectedIcon = TopTab.TOOLS.selectedIcon,
+                unselectedIcon = TopTab.TOOLS.unselectedIcon,
+            ),
+            FloatingPillTabItem(
+                id = TopTab.MODULES.id,
+                label = modulesLabel,
+                selectedIcon = TopTab.MODULES.selectedIcon,
+                unselectedIcon = TopTab.MODULES.unselectedIcon,
+            ),
+            FloatingPillTabItem(
+                id = TopTab.SETTINGS.id,
+                label = settingsLabel,
+                selectedIcon = TopTab.SETTINGS.selectedIcon,
+                unselectedIcon = TopTab.SETTINGS.unselectedIcon,
+            ),
         )
     }
 
     val showOnboarding = !onboardingCompleted || replayOnboarding
+    val hasVisibleModalDialog = modalOverlayHost.entries.any { it.visible }
+    val backgroundHiddenForA11y = isConnectOpen || hasVisibleModalDialog
+    val overlaysClear = storageBrowserMode == null &&
+        !showDebugTokenDialog &&
+        !isConnectOpen &&
+        !showConsoleSwitcher &&
+        !showConsoleStatusSheet &&
+        modalOverlayHost.entries.isEmpty()
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background,
-        contentColor = MaterialTheme.colorScheme.onBackground,
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            AnimatedContent(
-                targetState = showOnboarding,
-                transitionSpec = {
-                    if (reducedMotion) {
-                        fadeIn(tween(80)) togetherWith fadeOut(tween(80))
-                    } else {
-                        (fadeIn(tween(260, easing = PkgStudioMotion.EmphasizedDecelerate)) +
-                            scaleIn(
-                                initialScale = 0.98f,
-                                animationSpec = tween(260, easing = PkgStudioMotion.EmphasizedDecelerate),
-                            )) togetherWith
-                            fadeOut(tween(180, easing = PkgStudioMotion.EmphasizedAccelerate))
-                    }
-                },
-                label = "onboardingGate",
-                modifier = Modifier.fillMaxSize(),
-            ) { isOnboarding ->
-                if (isOnboarding) {
-                    OnboardingScreen(
-                        consoleState = consoleState,
-                        hasAllFilesAccess = hasAllFilesAccess,
-                        onOpenConnectDialog = { connectTargetKey = "NEW" },
-                        onRequestAllFilesAccess = {
-                            runCatching {
-                                context.startActivity(container.storageAccessManager.buildManageAllFilesIntent())
-                            }.onFailure { err ->
-                                err.message?.let(::showSnackbar)
+    fun requestDirectStorageAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            val missing = container.storageAccessManager.requiredLegacyStoragePermissions()
+            if (missing.isNotEmpty()) {
+                onRequestLegacyStorage(missing)
+                return
+            }
+        }
+        runCatching {
+            context.startActivity(container.storageAccessManager.buildManageAllFilesIntent())
+        }.onFailure { err ->
+            err.message?.let(::showSnackbar)
+        }
+    }
+
+    CompositionLocalProvider(LocalModalOverlayHost provides modalOverlayHost) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+            contentColor = MaterialTheme.colorScheme.onBackground,
+        ) {
+            Box(modifier = Modifier.fillMaxSize()) {
+                AnimatedContent(
+                    targetState = showOnboarding,
+                    transitionSpec = {
+                        PkgStudioMotion.sharedAxisZEnter(reducedMotion, motionScheme) togetherWith
+                            PkgStudioMotion.sharedAxisZExit(reducedMotion, motionScheme)
+                    },
+                    label = "onboardingGate",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .semantics {
+                            if (backgroundHiddenForA11y) {
+                                hideFromAccessibility()
                             }
                         },
-                        onFinish = {
-                            val firstLaunch = !onboardingCompleted
-                            container.markOnboardingCompleted()
-                            onboardingCompleted = true
-                            replayOnboarding = false
-                            if (firstLaunch && preferences.completionNotificationsEnabled) {
-                                ensureNotificationPermissionIfNeeded()
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Row(modifier = Modifier.fillMaxSize()) {
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = isWideScreen && showTopChrome,
-                            enter = PkgStudioMotion.railEnter(reducedMotion, motionScheme),
-                            exit = PkgStudioMotion.railExit(reducedMotion, motionScheme),
-                        ) {
-                            NavigationRail(modifier = Modifier.fillMaxHeight()) {
-                                Spacer(Modifier.height(MdSpacing.md))
-                                TopTab.entries.forEach { tab ->
-                                    val selected = activeTabIndex == tab.ordinal
-                                    val label = stringResource(tab.labelRes)
-                                    NavigationRailItem(
-                                        selected = selected,
-                                        onClick = { selectTab(tab) },
-                                        icon = {
-                                            Icon(
-                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                                contentDescription = label,
-                                            )
-                                        },
-                                        label = {
-                                            Text(
-                                                text = label,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        },
-                                    )
+                ) { isOnboarding ->
+                    if (isOnboarding) {
+                        OnboardingScreen(
+                            consoleState = consoleState,
+                            hasAllFilesAccess = hasAllFilesAccess,
+                            onOpenConnectDialog = { connectTargetKey = "NEW" },
+                            onRequestAllFilesAccess = { requestDirectStorageAccess() },
+                            isReplay = replayOnboarding,
+                            onDismissReplay = { replayOnboarding = false },
+                            onFinish = {
+                                val firstLaunch = !onboardingCompleted
+                                container.markOnboardingCompleted()
+                                onboardingCompleted = true
+                                replayOnboarding = false
+                                if (firstLaunch && preferences.completionNotificationsEnabled) {
+                                    ensureNotificationPermissionIfNeeded()
                                 }
-                            }
-                        }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            WideNavigationRail(
+                                isWideScreen = isWideScreen,
+                                hasSubScreenState = hasSubScreenState,
+                                activeTabIndex = activeTabIndex,
+                                reducedMotion = reducedMotion,
+                                onSelectTab = ::selectTab,
+                            )
 
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxSize(),
-                        ) {
-                            NavHost(
-                                navController = navController,
-                                startDestination = ROUTE_MAIN_TABS,
-                                enterTransition = { PkgStudioMotion.sharedAxisZEnter(reducedMotion, motionScheme) },
-                                exitTransition = { PkgStudioMotion.sharedAxisZExit(reducedMotion, motionScheme) },
-                                popEnterTransition = { PkgStudioMotion.sharedAxisZPopEnter(reducedMotion, motionScheme) },
-                                popExitTransition = { PkgStudioMotion.sharedAxisZPopExit(reducedMotion, motionScheme) },
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxSize(),
                             ) {
-                                composable(route = ROUTE_MAIN_TABS) {
-                                    val pagerScrollEnabled = showTopChrome &&
-                                        storageBrowserMode == null &&
-                                        !showDebugTokenDialog &&
-                                        !isConnectOpen &&
-                                        !showConsoleSwitcher
-                                    BackHandler(
-                                        enabled = pagerScrollEnabled && pagerState.currentPage != TopTab.TOOLS.ordinal,
-                                    ) {
-                                        selectTab(TopTab.TOOLS)
-                                    }
+                                NavHost(
+                                    navController = navController,
+                                    startDestination = ROUTE_MAIN_TABS,
+                                    enterTransition = { PkgStudioMotion.sharedAxisZEnter(reducedMotion, motionScheme) },
+                                    exitTransition = { PkgStudioMotion.sharedAxisZExit(reducedMotion, motionScheme) },
+                                    popEnterTransition = { PkgStudioMotion.sharedAxisZPopEnter(reducedMotion, motionScheme) },
+                                    popExitTransition = { PkgStudioMotion.sharedAxisZPopExit(reducedMotion, motionScheme) },
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.background),
+                                ) {
+                                    composable(route = ROUTE_MAIN_TABS) {
+                                        MainTabsBackHandler(
+                                            hasSubScreenState = hasSubScreenState,
+                                            pagerState = pagerState,
+                                            overlaysClear = overlaysClear,
+                                            onBackToTools = { selectTab(TopTab.TOOLS) },
+                                        )
+                                        Surface(
+                                            modifier = Modifier.fillMaxSize(),
+                                            color = MaterialTheme.colorScheme.background,
+                                            contentColor = MaterialTheme.colorScheme.onBackground,
+                                        ) {
+                                            Box(modifier = Modifier.fillMaxSize()) {
+                                                HorizontalPager(
+                                                    state = pagerState,
+                                                    key = { TopTab.entries[it].id },
+                                                    beyondViewportPageCount = hubBeyondViewportCount,
+                                                    pageSize = PageSize.Fill,
+                                                    flingBehavior = PagerDefaults.flingBehavior(
+                                                        state = pagerState,
+                                                        snapAnimationSpec = PkgStudioMotion.pagerSnapSpec(),
+                                                    ),
+                                                    contentPadding = PaddingValues(0.dp),
+                                                    pageSpacing = 0.dp,
+                                                    userScrollEnabled = overlaysClear,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                ) { page ->
+                                                    when (TopTab.entries[page]) {
+                                                        TopTab.TOOLS -> HubHomeScreen(
+                                                            embeddedApps = listOf(
+                                                                HubEmbeddedApp(
+                                                                    id = "pkg-studio",
+                                                                    title = stringResource(R.string.pkg_studio_title),
+                                                                    subtitle = stringResource(R.string.hub_pkg_studio_subtitle),
+                                                                    icon = Icons.Rounded.Inventory2,
+                                                                    onOpen = {
+                                                                        container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
+                                                                        navigateSingleTop(ROUTE_PKG_STUDIO)
+                                                                    },
+                                                                ),
+                                                            ),
+                                                            installedModules = hubInstalledModules,
+                                                            isWmanInstalled = isWmanInstalled,
+                                                            wmanShortcutEnabled = preferences.showWmanShortcut,
+                                                            activeConsole = preferences.activeConsole,
+                                                            consoleState = consoleState,
+                                                            availableAppUpdateVersion = availableAppUpdateVersion,
+                                                            activeTaskFlow = container.realRepository.activeTask,
+                                                            debugEngineLabel = if (BuildConfig.DEBUG) engineLabel else "",
+                                                            onOpenWmanShortcut = { launchWmanApp() },
+                                                            onOpenConsoleConnect = ::handleConsoleChipClick,
+                                                            onOpenModule = { moduleId -> openModuleHost(moduleId) },
+                                                            onOpenMoreModules = { selectTab(TopTab.MODULES) },
+                                                            onOpenAppUpdate = { navigateSingleTop(ROUTE_APP_UPDATE) },
+                                                            onOpenTaskProgress = {
+                                                                if (BuildConfig.DEBUG) {
+                                                                    navigateSingleTop(ROUTE_DEBUG_PERFORMANCE)
+                                                                } else {
+                                                                    navigateSingleTop(ROUTE_SETTINGS_PERFORMANCE)
+                                                                }
+                                                            },
+                                                        )
 
-                                    HorizontalPager(
-                                        state = pagerState,
-                                        key = { TopTab.entries[it].id },
-                                        beyondViewportPageCount = 2,
-                                        pageSize = PageSize.Fill,
-                                        flingBehavior = PagerDefaults.flingBehavior(
-                                            state = pagerState,
-                                            snapAnimationSpec = PkgStudioMotion.pagerSnapSpec(),
-                                        ),
-                                        contentPadding = PaddingValues(0.dp),
-                                        pageSpacing = 0.dp,
-                                        userScrollEnabled = pagerScrollEnabled,
-                                        modifier = Modifier.fillMaxSize(),
-                                    ) { page ->
-                                        when (TopTab.entries[page]) {
-                                            TopTab.TOOLS -> HubHomeScreen(
-                                                embeddedApps = emptyList(),
-                                                installedModules = hubInstalledModules,
-                                                isWmanInstalled = isWmanInstalled,
-                                                wmanShortcutEnabled = preferences.showWmanShortcut,
-                                                activeConsole = preferences.activeConsole,
-                                                consoleState = consoleState,
-                                                availableAppUpdateVersion = availableAppUpdateVersion,
-                                                activeTaskFlow = container.realRepository.activeTask,
-                                                debugEngineLabel = if (BuildConfig.DEBUG) engineLabel else "",
-                                                onOpenWmanShortcut = { launchWmanApp() },
-                                                onOpenConsoleConnect = {
-                                                    if (preferences.consoles.isEmpty()) {
-                                                        connectTargetKey = "NEW"
-                                                    } else {
-                                                        showConsoleSwitcher = true
-                                                    }
-                                                },
-                                                onOpenModule = { moduleId -> openModuleHost(moduleId) },
-                                                onOpenMoreModules = { selectTab(TopTab.MODULES) },
-                                                onOpenAppUpdate = { navigateSingleTop(ROUTE_APP_UPDATE) },
-                                                onOpenTaskProgress = {
-                                                    if (BuildConfig.DEBUG) {
-                                                        navigateSingleTop(ROUTE_DEBUG_PERFORMANCE)
-                                                    } else {
-                                                        navigateSingleTop(ROUTE_SETTINGS_PERFORMANCE)
-                                                    }
-                                                },
-                                            )
+                                                        TopTab.MODULES -> ModulesScreen(
+                                                            state = modulesHubState,
+                                                            onRefreshCatalog = { refreshModulesCatalog(force = true) },
+                                                            onImportLocalCdk = { startFilePicker(HubPickerTarget.LOCAL_CDK) },
+                                                            onInstallOrUpdate = { moduleId -> installOrUpdateCatalogModule(moduleId) },
+                                                            onOpenModule = { moduleId -> openModuleHost(moduleId) },
+                                                            onUninstallModule = { moduleId -> uninstallModule(moduleId) },
+                                                            isWmanInstalled = isWmanInstalled,
+                                                            wmanShortcutEnabled = preferences.showWmanShortcut,
+                                                            onToggleWmanShortcut = {
+                                                                val next = !preferences.showWmanShortcut
+                                                                coroutineScope.launch {
+                                                                    container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = next) }
+                                                                }
+                                                                showSnackbar(
+                                                                    context.getString(
+                                                                        if (next) R.string.wman_shortcut_added else R.string.wman_shortcut_removed,
+                                                                    ),
+                                                                )
+                                                            },
+                                                            onLaunchWman = { launchWmanApp() },
+                                                            onDismissError = { catalogErrorMessage = null },
+                                                            onDismissStatus = { catalogStatusMessage = null },
+                                                            showTechnicalDetails = BuildConfig.DEBUG,
+                                                        )
 
-                                            TopTab.MODULES -> ModulesScreen(
-                                                state = ModulesHubUiState(
-                                                    items = modulesItems,
-                                                    isRefreshingCatalog = isRefreshingCatalog,
-                                                    catalogLastUpdatedLabel = catalogLastUpdatedLabel,
-                                                    errorMessage = catalogErrorMessage,
-                                                    statusMessage = catalogStatusMessage,
-                                                    privateTokenConfigured = privateTokenConfigured,
-                                                ),
-                                                onRefreshCatalog = { refreshModulesCatalog(force = true) },
-                                                onImportLocalCdk = { startFilePicker(HubPickerTarget.LOCAL_CDK) },
-                                                onInstallOrUpdate = { moduleId -> installOrUpdateCatalogModule(moduleId) },
-                                                onOpenModule = { moduleId -> openModuleHost(moduleId) },
-                                                onUninstallModule = { moduleId -> uninstallModule(moduleId) },
-                                                isWmanInstalled = isWmanInstalled,
-                                                wmanShortcutEnabled = preferences.showWmanShortcut,
-                                                onToggleWmanShortcut = {
-                                                    val next = !preferences.showWmanShortcut
-                                                    coroutineScope.launch {
-                                                        container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = next) }
+                                                        TopTab.SETTINGS -> SettingsScreen(
+                                                            preferences = preferences,
+                                                            isWmanInstalled = isWmanInstalled,
+                                                            hasAllFilesAccess = hasAllFilesAccess,
+                                                            availableAppUpdateVersion = availableAppUpdateVersion,
+                                                            showTechnicalDetails = BuildConfig.DEBUG,
+                                                            privateTokenConfigured = privateTokenConfigured,
+                                                            hardwareSummary = hardwareSummary,
+                                                            engineLabel = engineLabel,
+                                                            onOpenAppearance = { navigateSingleTop(ROUTE_SETTINGS_APPEARANCE) },
+                                                            onOpenNotifications = { navigateSingleTop(ROUTE_SETTINGS_NOTIFICATIONS) },
+                                                            onOpenPerformance = { navigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
+                                                            onOpenKeys = { navigateSingleTop(ROUTE_SETTINGS_KEYS) },
+                                                            keyVaultStatus = keyVaultStatus,
+                                                            onOpenAppUpdate = { navigateSingleTop(ROUTE_APP_UPDATE) },
+                                                            onPickDefaultOutputDir = { startFilePicker(HubPickerTarget.DEFAULT_OUTPUT_DIR) },
+                                                            onDefaultOutputDirChange = { dir -> updateOutputRootDir(dir) },
+                                                            onRestoreDefaultOutputDir = {
+                                                                updateOutputRootDir(CellDroidWorkspaceDirs.defaultRootDir().absolutePath)
+                                                            },
+                                                            onRequestAllFilesAccess = { requestDirectStorageAccess() },
+                                                            onLanguageChange = { language ->
+                                                                coroutineScope.launch {
+                                                                    container.preferencesStore.updatePreferences {
+                                                                        it.copy(appLanguage = language)
+                                                                    }
+                                                                    val tag = CellDroidLocale.applyLanguage(context, language)
+                                                                    container.syncLocaleTag(tag)
+                                                                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                                                        activity?.recreate()
+                                                                    }
+                                                                }
+                                                            },
+                                                            onWmanShortcutChange = { enabled ->
+                                                                coroutineScope.launch {
+                                                                    container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = enabled) }
+                                                                }
+                                                            },
+                                                            onBackupSfoChange = { enabled ->
+                                                                coroutineScope.launch {
+                                                                    container.preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
+                                                                }
+                                                            },
+                                                            onSaveManifestChange = { enabled ->
+                                                                coroutineScope.launch {
+                                                                    container.preferencesStore.updatePreferences { it.copy(saveRepackManifest = enabled) }
+                                                                }
+                                                            },
+                                                            onOpenAbout = { navigateSingleTop(ROUTE_SETTINGS_ABOUT) },
+                                                            onOpenPrivateTokenDialog = { showDebugTokenDialog = true },
+                                                        )
                                                     }
-                                                    showSnackbar(
-                                                        context.getString(
-                                                            if (next) R.string.wman_shortcut_added else R.string.wman_shortcut_removed,
-                                                        ),
+                                                }
+
+                                                if (!isWideScreen) {
+                                                    CellDroidFloatingPillBar(
+                                                        tabs = pillTabs,
+                                                        selectedIndex = activeTabIndex,
+                                                        pageOffsetProvider = {
+                                                            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                                                .coerceIn(0f, TopTab.entries.lastIndex.toFloat())
+                                                        },
+                                                        reducedMotion = reducedMotion,
+                                                        onSelectIndex = { idx ->
+                                                            TopTab.entries.getOrNull(idx)?.let(::selectTab)
+                                                        },
+                                                        modifier = Modifier.align(Alignment.BottomCenter),
                                                     )
-                                                },
-                                                onLaunchWman = { launchWmanApp() },
-                                                showTechnicalDetails = BuildConfig.DEBUG,
-                                            )
-
-                                            TopTab.SETTINGS -> SettingsScreen(
-                                                preferences = preferences,
-                                                isWmanInstalled = isWmanInstalled,
-                                                hasAllFilesAccess = hasAllFilesAccess,
-                                                availableAppUpdateVersion = availableAppUpdateVersion,
-                                                showTechnicalDetails = BuildConfig.DEBUG,
-                                                privateTokenConfigured = privateTokenConfigured,
-                                                hardwareSummary = hardwareSummary,
-                                                engineLabel = engineLabel,
-                                                onOpenAppearance = { navigateSingleTop(ROUTE_SETTINGS_APPEARANCE) },
-                                                onOpenNotifications = { navigateSingleTop(ROUTE_SETTINGS_NOTIFICATIONS) },
-                                                onOpenPerformance = { navigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
-                                                onOpenAppUpdate = { navigateSingleTop(ROUTE_APP_UPDATE) },
-                                                onPickDefaultOutputDir = { startFilePicker(HubPickerTarget.DEFAULT_OUTPUT_DIR) },
-                                                onDefaultOutputDirChange = { dir -> updateOutputRootDir(dir) },
-                                                onRestoreDefaultOutputDir = {
-                                                    updateOutputRootDir(CellDroidWorkspaceDirs.defaultRootDir().absolutePath)
-                                                },
-                                                onRequestAllFilesAccess = {
-                                                    runCatching {
-                                                        context.startActivity(container.storageAccessManager.buildManageAllFilesIntent())
-                                                    }.onFailure { err ->
-                                                        err.message?.let(::showSnackbar)
-                                                    }
-                                                },
-                                                onLanguageChange = { language ->
-                                                    coroutineScope.launch {
-                                                        container.preferencesStore.updatePreferences {
-                                                            it.copy(appLanguage = language)
-                                                        }
-                                                        val tag = CellDroidLocale.applyLanguage(context, language)
-                                                        container.syncLocaleTag(tag)
-                                                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                                                            activity?.recreate()
-                                                        }
-                                                    }
-                                                },
-                                                onWmanShortcutChange = { enabled ->
-                                                    coroutineScope.launch {
-                                                        container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = enabled) }
-                                                    }
-                                                },
-                                                onBackupSfoChange = { enabled ->
-                                                    coroutineScope.launch {
-                                                        container.preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
-                                                    }
-                                                },
-                                                onSaveManifestChange = { enabled ->
-                                                    coroutineScope.launch {
-                                                        container.preferencesStore.updatePreferences { it.copy(saveRepackManifest = enabled) }
-                                                    }
-                                                },
-                                                onOpenAbout = { navigateSingleTop(ROUTE_SETTINGS_ABOUT) },
-                                                onOpenPrivateTokenDialog = { showDebugTokenDialog = true },
-                                            )
+                                                }
+                                            }
                                         }
                                     }
-                                }
 
                                 composable(route = ROUTE_SETTINGS_PERFORMANCE) {
+                                    val activeExecutionProfile by container.realRepository.activeExecutionProfile.collectAsStateWithLifecycle()
+                                    val taskHistory by container.preferencesStore.taskHistory.collectAsStateWithLifecycle()
                                     PerformanceScreen(
                                         preferences = preferences,
                                         activeTaskFlow = container.realRepository.activeTask,
@@ -1193,14 +1385,17 @@ fun PkgStudioNavGraph(
                                                 navigateSingleTop(ROUTE_DEBUG_PERFORMANCE)
                                             }
                                         },
-                                        onBack = { navController.popBackStack() },
+                                        onBack = { navController.safePopBackStack() },
+                                        activeExecutionProfile = activeExecutionProfile,
+                                        activeMetricsFlow = container.realRepository.activeTaskMetrics,
+                                        taskHistory = taskHistory,
                                     )
                                 }
 
                                 composable(route = ROUTE_SETTINGS_APPEARANCE) {
                                     AppearanceSettingsScreen(
                                         preferences = preferences,
-                                        onBack = { navController.popBackStack() },
+                                        onBack = { navController.safePopBackStack() },
                                         onThemeModeChange = { mode ->
                                             coroutineScope.launch {
                                                 container.preferencesStore.updatePreferences { it.copy(themeMode = mode) }
@@ -1227,7 +1422,7 @@ fun PkgStudioNavGraph(
                     composable(route = ROUTE_SETTINGS_NOTIFICATIONS) {
                         NotificationSettingsScreen(
                             preferences = preferences,
-                            onBack = { navController.popBackStack() },
+                            onBack = { navController.safePopBackStack() },
                             onCompletionNotificationsChange = { enabled ->
                                 if (enabled) ensureNotificationPermissionIfNeeded()
                                 coroutineScope.launch {
@@ -1276,11 +1471,23 @@ fun PkgStudioNavGraph(
                         )
                     }
 
+                    composable(route = ROUTE_SETTINGS_KEYS) {
+                        KeysSettingsScreen(
+                            status = keyVaultStatus,
+                            onImportKeysText = { rawText, curvesText ->
+                                runCatching { container.userKeyVault.saveRawPayload(rawText, curvesText) }
+                            },
+                            onClearKeys = { container.userKeyVault.clear() },
+                            onBack = { navController.safePopBackStack() },
+                            onShowMessage = ::showSnackbar,
+                        )
+                    }
+
                     composable(route = ROUTE_SETTINGS_ABOUT) {
                         AboutScreen(
                             releaseChangelog = appUpdateState.result?.latestRelease?.changelog,
                             engineLabel = engineLabel,
-                            onBack = { navController.popBackStack() },
+                            onBack = { navController.safePopBackStack() },
                             onReplayOnboarding = { replayOnboarding = true },
                             onOpenUrl = { url ->
                                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
@@ -1301,7 +1508,7 @@ fun PkgStudioNavGraph(
                             currentVersion = BuildConfig.VERSION_NAME,
                             state = appUpdateState,
                             autoCheckEnabled = preferences.autoCheckAppUpdates,
-                            onBack = { navController.popBackStack() },
+                            onBack = { navController.safePopBackStack() },
                             onCheckNow = { checkForAppUpdates(silentErrors = false) },
                             onDownloadUpdate = { release -> downloadAppUpdate(release) },
                             onInstallApk = { apk -> installDownloadedApk(apk) },
@@ -1356,7 +1563,31 @@ fun PkgStudioNavGraph(
                                     container.preferencesStore.updatePreferences { it.copy(nativeThreads = count) }
                                 }
                             },
-                            onBack = { navController.popBackStack() },
+                            onBack = { navController.safePopBackStack() },
+                        )
+                    }
+
+                    composable(route = ROUTE_PKG_STUDIO) {
+                        PkgStudioHostScreen(
+                            controller = container.pkgStudioController,
+                            storageAccessManager = container.storageAccessManager,
+                            preferences = preferences,
+                            activeConsole = preferences.activeConsole,
+                            consoleState = consoleState,
+                            wmanInstalled = isWmanInstalled,
+                            isWideScreen = isWideScreen,
+                            onOpenConsoleConnect = ::handleConsoleChipClick,
+                            onOpenPerformance = { navigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
+                            onOpenKeysSettings = { navigateSingleTop(ROUTE_SETTINGS_KEYS) },
+                            keyVaultStatus = keyVaultStatus,
+                            onRequestDirectStorage = ::requestDirectStorageAccess,
+                            onBack = { navController.safePopBackStack() },
+                            onShowSnackbar = ::showSnackbar,
+                            onLaunchIntent = { intent ->
+                                runCatching { context.startActivity(intent) }.onFailure { err ->
+                                    showSnackbar(err.message ?: context.getString(R.string.error_share))
+                                }
+                            },
                         )
                     }
 
@@ -1413,13 +1644,19 @@ fun PkgStudioNavGraph(
                             ModuleHostScreen(
                                 title = moduleTitle,
                                 controller = activeController,
-                                onBack = { navController.popBackStack() },
+                                onBack = { navController.safePopBackStack() },
                             )
                         } else {
                             Scaffold(
                                 modifier = Modifier.fillMaxSize(),
+                                containerColor = MaterialTheme.colorScheme.background,
+                                contentColor = MaterialTheme.colorScheme.onBackground,
                                 topBar = {
                                     TopAppBar(
+                                        colors = TopAppBarDefaults.topAppBarColors(
+                                            containerColor = Color.Transparent,
+                                            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                        ),
                                         title = { Text(moduleTitle, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                     )
                                 },
@@ -1447,7 +1684,7 @@ fun PkgStudioNavGraph(
                                                 style = MaterialTheme.typography.bodyMedium,
                                             )
                                             Button(
-                                                onClick = { navController.popBackStack() },
+                                                onClick = { navController.safePopBackStack() },
                                                 shapes = ButtonDefaults.shapes(),
                                             ) {
                                                 Text(stringResource(R.string.action_back))
@@ -1462,118 +1699,166 @@ fun PkgStudioNavGraph(
                     }
                 }
 
-                androidx.compose.animation.AnimatedVisibility(
-                    visible = !isWideScreen && showTopChrome,
-                    enter = PkgStudioMotion.bottomBarEnter(reducedMotion, motionScheme),
-                    exit = PkgStudioMotion.bottomBarExit(reducedMotion, motionScheme),
-                    modifier = Modifier.align(Alignment.BottomCenter),
-                ) {
-                    CellDroidFloatingPillBar(
-                        tabs = pillTabs,
-                        selectedIndex = activeTabIndex,
-                        pageOffsetProvider = {
-                            (pagerState.currentPage + pagerState.currentPageOffsetFraction)
-                                .coerceIn(0f, TopTab.entries.lastIndex.toFloat())
-                        },
-                        reducedMotion = reducedMotion,
-                        onSelectIndex = { idx ->
-                            TopTab.entries.getOrNull(idx)?.let(::selectTab)
-                        },
-                    )
+                                AdaptiveSnackbarHost(
+                                    isWideScreen = isWideScreen,
+                                    hasSubScreenState = hasSubScreenState,
+                                    currentRoute = currentRouteState.value,
+                                    snackbarHostState = snackbarHostState,
+                                    reducedMotion = reducedMotion,
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                )
+                            }
+                        }
+                    }
                 }
 
-                SnackbarHost(
-                    hostState = snackbarHostState,
+                val connectTransitionState = remember { MutableTransitionState(false) }
+                connectTransitionState.targetState = isConnectOpen
+                if (isConnectOpen || connectTransitionState.currentState || !connectTransitionState.isIdle) {
+                    lastConnectTarget?.let { target ->
+                        val editing = (target as? ConnectTarget.Edit)?.profile
+                        val connectTransition = rememberTransition(connectTransitionState, label = "connectConsoleOverlay")
+                        val blockerInteraction = remember { MutableInteractionSource() }
+                        BackHandler(enabled = isConnectOpen) { connectTargetKey = null }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .semantics {
+                                    if (hasVisibleModalDialog) {
+                                        hideFromAccessibility()
+                                    }
+                                },
+                        ) {
+                            connectTransition.AnimatedVisibility(
+                                visible = { it },
+                                enter = PkgStudioMotion.dialogScrimEnter(reducedMotion),
+                                exit = PkgStudioMotion.dialogScrimExit(reducedMotion),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(MaterialTheme.colorScheme.background)
+                                        .clickable(
+                                            interactionSource = blockerInteraction,
+                                            indication = null,
+                                        ) {}
+                                        .clearAndSetSemantics {},
+                                )
+                            }
+                            connectTransition.AnimatedVisibility(
+                                visible = { it },
+                                enter = PkgStudioMotion.sharedAxisZEnter(reducedMotion, motionScheme),
+                                exit = PkgStudioMotion.sharedAxisZPopExit(reducedMotion, motionScheme),
+                                modifier = Modifier.fillMaxSize(),
+                            ) {
+                                ConnectConsoleScreen(
+                                    editingProfile = editing,
+                                    connectionManager = container.consoleConnectionManager,
+                                    preferencesStore = container.preferencesStore,
+                                    onConnected = { connectTargetKey = null },
+                                    onCancel = { connectTargetKey = null },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                CellDroidModalOverlayLayer(
+                    host = modalOverlayHost,
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                CompactPushBanner(
+                    push = activePushBanner,
+                    reducedMotion = reducedMotion,
+                    onDismiss = { activePushBanner = null },
+                    onInteractionChange = { pushBannerPaused = it },
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(
-                            bottom = if (!isWideScreen && showTopChrome) 88.dp else MdSpacing.md,
-                        ),
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 64.dp),
                 )
             }
         }
-                }
-            }
 
-            AnimatedVisibility(
-                visible = isConnectOpen,
-                enter = if (reducedMotion) {
-                    fadeIn(tween(80))
-                } else {
-                    slideInVertically(
-                        animationSpec = tween(320, easing = PkgStudioMotion.EmphasizedDecelerate),
-                        initialOffsetY = { it / 6 },
-                    ) + fadeIn(tween(240, easing = PkgStudioMotion.EmphasizedDecelerate))
+        val connectedSnapshot = (consoleState as? ConsoleConnectionState.Connected) ?: retainedConnectedSnapshot
+        if (showConsoleStatusSheet && connectedSnapshot != null) {
+            val activeProfile = preferences.consoles.firstOrNull { it.id == connectedSnapshot.profileId }
+                ?: preferences.activeConsole
+                ?: ConsoleProfile(
+                    id = connectedSnapshot.profileId,
+                    name = connectedSnapshot.name,
+                    host = connectedSnapshot.host,
+                    port = connectedSnapshot.port,
+                    isActive = true,
+                )
+            ConsoleStatusBottomSheet(
+                connected = connectedSnapshot,
+                wmanInstalled = isWmanInstalled,
+                onRefresh = { container.consoleConnectionManager.refreshStatusOnce(activeProfile) },
+                onDisconnect = {
+                    showConsoleStatusSheet = false
+                    retainedConnectedSnapshot = null
+                    container.consoleConnectionManager.disconnectManually()
                 },
-                exit = if (reducedMotion) {
-                    fadeOut(tween(80))
-                } else {
-                    slideOutVertically(
-                        animationSpec = tween(220, easing = PkgStudioMotion.EmphasizedAccelerate),
-                        targetOffsetY = { it / 8 },
-                    ) + fadeOut(tween(180, easing = PkgStudioMotion.EmphasizedAccelerate))
-                },
-            ) {
-                lastConnectTarget?.let { target ->
-                    val editing = (target as? ConnectTarget.Edit)?.profile
-                    BackHandler(enabled = isConnectOpen) { connectTargetKey = null }
-                    Surface(
-                        modifier = Modifier.fillMaxSize(),
-                        color = MaterialTheme.colorScheme.background,
-                    ) {
-                        ConnectConsoleScreen(
-                            editingProfile = editing,
-                            connectionManager = container.consoleConnectionManager,
-                            preferencesStore = container.preferencesStore,
-                            onConnected = { connectTargetKey = null },
-                            onCancel = { connectTargetKey = null },
-                        )
+                onSwitchConsole = {
+                    showConsoleStatusSheet = false
+                    retainedConnectedSnapshot = null
+                    if (preferences.consoles.isEmpty()) {
+                        connectTargetKey = "NEW"
+                    } else {
+                        showConsoleSwitcher = true
                     }
-                }
-            }
-
-        CompactPushBanner(
-            push = activePushBanner,
-            reducedMotion = reducedMotion,
-            onDismiss = { activePushBanner = null },
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 64.dp),
-        )
+                },
+                onOpenInWman = {
+                    showConsoleStatusSheet = false
+                    retainedConnectedSnapshot = null
+                    launchWmanApp()
+                },
+                onDismiss = {
+                    showConsoleStatusSheet = false
+                    if (consoleState !is ConsoleConnectionState.Connected) {
+                        retainedConnectedSnapshot = null
+                    }
+                },
+            )
         }
-    }
 
-    if (showConsoleSwitcher) {
-        ConsoleSwitcherSheet(
-            consoles = preferences.consoles,
-            activeConsoleId = preferences.activeConsoleId,
-            onSelect = { profile ->
-                coroutineScope.launch { container.preferencesStore.setActiveConsole(profile.id) }
-                container.consoleConnectionManager.selectProfile(profile)
-                showConsoleSwitcher = false
-            },
-            onAddNew = {
-                showConsoleSwitcher = false
-                connectTargetKey = "NEW"
-            },
-            onEdit = { profile ->
-                showConsoleSwitcher = false
-                connectTargetKey = "EDIT:${profile.id}"
-            },
-            onDelete = { profile ->
-                coroutineScope.launch {
-                    container.preferencesStore.removeConsole(profile.id)
-                    val remaining = container.preferencesStore.preferences.value.activeConsole
-                    container.consoleConnectionManager.onConsoleRemoved(remaining)
-                }
-            },
-            onDismiss = { showConsoleSwitcher = false },
-        )
-    }
+        if (showConsoleSwitcher) {
+            ConsoleSwitcherSheet(
+                consoles = preferences.consoles,
+                activeConsoleId = preferences.activeConsoleId,
+                onSelect = { profile ->
+                    retainedConnectedSnapshot = null
+                    coroutineScope.launch { container.preferencesStore.setActiveConsole(profile.id) }
+                    container.consoleConnectionManager.selectProfile(profile)
+                    showConsoleSwitcher = false
+                },
+                onAddNew = {
+                    showConsoleSwitcher = false
+                    connectTargetKey = "NEW"
+                },
+                onEdit = { profile ->
+                    showConsoleSwitcher = false
+                    connectTargetKey = "EDIT:${profile.id}"
+                },
+                onDelete = { profile ->
+                    if (retainedConnectedSnapshot?.profileId == profile.id) {
+                        retainedConnectedSnapshot = null
+                    }
+                    coroutineScope.launch {
+                        container.preferencesStore.removeConsole(profile.id)
+                        val remaining = container.preferencesStore.preferences.value.activeConsole
+                        container.consoleConnectionManager.onConsoleRemoved(remaining)
+                    }
+                },
+                onDismiss = { showConsoleSwitcher = false },
+            )
+        }
 
-    if (BuildConfig.DEBUG && showDebugTokenDialog) {
         PrivateCatalogTokenDialog(
+            visible = BuildConfig.DEBUG && showDebugTokenDialog,
             hasConfiguredToken = privateTokenConfigured,
             onDismiss = { showDebugTokenDialog = false },
             onSaveToken = { token ->
@@ -1583,40 +1868,154 @@ fun PkgStudioNavGraph(
                 refreshModulesCatalog(force = true)
             },
         )
+
+        val pickerMode = storageBrowserMode
+        val pickerTarget = activePickerTarget
+        if (pickerMode != null && pickerTarget != null) {
+            StorageBrowserSheet(
+                mode = pickerMode,
+                storageAccessManager = container.storageAccessManager,
+                defaultOutputDir = preferences.defaultOutputDir,
+                initialDirectory = storageBrowserInitialDir,
+                onSelectFile = { selected ->
+                    storageBrowserMode = null
+                    activePickerTarget = null
+                    if (pickerTarget == HubPickerTarget.LOCAL_CDK) {
+                        importLocalCdkFile(selected)
+                    }
+                },
+                onSelectFolder = { folder ->
+                    storageBrowserMode = null
+                    activePickerTarget = null
+                    if (pickerTarget == HubPickerTarget.DEFAULT_OUTPUT_DIR) {
+                        updateOutputRootDir(folder.absolutePath)
+                    }
+                },
+                onUseSystemPicker = {
+                    storageBrowserMode = null
+                    startSystemPicker(pickerTarget)
+                },
+                onDismiss = {
+                    storageBrowserMode = null
+                    activePickerTarget = null
+                },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun WideNavigationRail(
+    isWideScreen: Boolean,
+    hasSubScreenState: State<Boolean>,
+    activeTabIndex: Int,
+    reducedMotion: Boolean,
+    onSelectTab: (TopTab) -> Unit,
+) {
+    val motionScheme = MaterialTheme.motionScheme
+    AnimatedVisibility(
+        visible = isWideScreen && !hasSubScreenState.value,
+        enter = PkgStudioMotion.railEnter(reducedMotion, motionScheme),
+        exit = PkgStudioMotion.railExit(reducedMotion, motionScheme),
+    ) {
+        NavigationRail(modifier = Modifier.fillMaxHeight()) {
+            Spacer(Modifier.height(MdSpacing.md))
+            TopTab.entries.forEach { tab ->
+                val selected = activeTabIndex == tab.ordinal
+                val label = stringResource(tab.labelRes)
+                NavigationRailItem(
+                    selected = selected,
+                    onClick = { onSelectTab(tab) },
+                    icon = {
+                        Icon(
+                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                            contentDescription = null,
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = label,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MainTabsBackHandler(
+    hasSubScreenState: State<Boolean>,
+    pagerState: PagerState,
+    overlaysClear: Boolean,
+    onBackToTools: () -> Unit,
+) {
+    BackHandler(
+        enabled = !hasSubScreenState.value &&
+            pagerState.currentPage != TopTab.TOOLS.ordinal &&
+            overlaysClear,
+        onBack = onBackToTools,
+    )
+}
+
+@Composable
+private fun AdaptiveSnackbarHost(
+    isWideScreen: Boolean,
+    hasSubScreenState: State<Boolean>,
+    currentRoute: String?,
+    snackbarHostState: SnackbarHostState,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    var paused by remember { mutableStateOf(false) }
+    val currentData = snackbarHostState.currentSnackbarData
+    LaunchedEffect(currentData) {
+        paused = false
+        val data = currentData ?: return@LaunchedEffect
+        var remainingMs = if (data.visuals.actionLabel != null) 6_000L else 4_200L
+        val tickMs = 100L
+        while (remainingMs > 0L) {
+            delay(tickMs)
+            if (!paused && snackbarHostState.currentSnackbarData == data) {
+                remainingMs -= tickMs
+            }
+        }
+        if (snackbarHostState.currentSnackbarData == data) {
+            data.dismiss()
+        }
     }
 
-    val pickerMode = storageBrowserMode
-    val pickerTarget = activePickerTarget
-    if (pickerMode != null && pickerTarget != null) {
-        StorageBrowserSheet(
-            mode = pickerMode,
-            storageAccessManager = container.storageAccessManager,
-            defaultOutputDir = preferences.defaultOutputDir,
-            initialDirectory = storageBrowserInitialDir,
-            onSelectFile = { selected ->
-                storageBrowserMode = null
-                activePickerTarget = null
-                if (pickerTarget == HubPickerTarget.LOCAL_CDK) {
-                    importLocalCdkFile(selected)
-                }
-            },
-            onSelectFolder = { folder ->
-                storageBrowserMode = null
-                activePickerTarget = null
-                if (pickerTarget == HubPickerTarget.DEFAULT_OUTPUT_DIR) {
-                    updateOutputRootDir(folder.absolutePath)
-                }
-            },
-            onUseSystemPicker = {
-                storageBrowserMode = null
-                startSystemPicker(pickerTarget)
-            },
-            onDismiss = {
-                storageBrowserMode = null
-                activePickerTarget = null
-            },
-        )
+    val bottomPadding = if (!isWideScreen && (!hasSubScreenState.value || currentRoute == ROUTE_PKG_STUDIO)) {
+        88.dp
+    } else {
+        MdSpacing.md
     }
+
+    SnackbarHost(
+        hostState = snackbarHostState,
+        modifier = modifier
+            .navigationBarsPadding()
+            .padding(bottom = bottomPadding),
+    ) { data ->
+        SwipeDismissNotificationContainer(
+            onDismiss = { data.dismiss() },
+            dismissKey = data,
+            reducedMotion = reducedMotion,
+            onInteractionChange = { paused = it },
+        ) {
+            Snackbar(snackbarData = data)
+        }
+    }
+}
+
+private fun NavController.safePopBackStack(): Boolean {
+    val current = currentBackStackEntry ?: return false
+    if (!current.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return false
+    if (previousBackStackEntry == null) return false
+    return popBackStack()
 }
 
 private fun cleanupOldSafImports(cacheDir: File) {

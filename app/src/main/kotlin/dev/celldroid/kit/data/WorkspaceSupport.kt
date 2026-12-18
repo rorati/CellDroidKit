@@ -169,6 +169,11 @@ internal fun toPackOptions(request: PkgPackRequest): PackOptions = PackOptions(
     splitFat32 = request.splitFat32,
     maxPartBytes = request.maxPartBytes,
     useManifest = request.useManifest,
+    installDirectory = request.installDirectory?.trim()?.takeIf { it.isNotEmpty() },
+    clampMinSystemVersion = request.clampMinSystemVersion?.trim()?.takeIf { it.isNotEmpty() },
+    customHddTargetPath = request.customHddTargetPath?.trim()?.takeIf { it.isNotEmpty() },
+    autoSignExecutables = request.autoSignExecutables,
+    fileOverrides = request.fileOverrides,
 )
 
 internal fun buildCatalogEntryId(index: Int, item: ScannedLibraryItem): String {

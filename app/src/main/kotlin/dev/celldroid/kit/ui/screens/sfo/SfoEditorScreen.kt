@@ -15,29 +15,25 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.SaveAlt
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -45,14 +41,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TonalToggleButton
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,7 +60,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import dev.celldroid.core.sfo.SfoCatalog
 import dev.celldroid.core.sfo.SfoPresetKind
@@ -75,6 +72,9 @@ import dev.celldroid.kit.R
 import dev.celldroid.kit.data.SfoEditorState
 import dev.celldroid.kit.model.SfoFieldUi
 import dev.celldroid.kit.model.SfoValueType
+import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
+import dev.celldroid.kit.ui.components.CellDroidCardTokens
+import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
 import dev.celldroid.kit.ui.components.labelRes
 import dev.celldroid.kit.ui.components.safeSfoKey
 import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
@@ -91,16 +91,15 @@ private val GuidedCategoryChips = listOf(
     "2P" to R.string.category_classic_two,
     "1P" to R.string.category_classic_one,
     "PE" to R.string.engine_portable,
-    "AT" to R.string.category_theme,
+    "WT" to R.string.category_theme,
 )
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun SfoEditorScreen(
     editorState: SfoEditorState?,
     backupEnabled: Boolean,
     savedNotice: String?,
-    onBack: () -> Unit,
     onPickSfoFile: () -> Unit,
     onLoadSfoPath: (String) -> Unit,
     onImportSfoXml: () -> Unit,
@@ -109,7 +108,9 @@ fun SfoEditorScreen(
     onToggleBackup: (Boolean) -> Unit,
     onSaveSfo: (file: File, fields: List<SfoFieldUi>) -> Unit,
     onDismissNotice: () -> Unit,
+    onExportReadableReport: ((List<SfoFieldUi>) -> Unit)? = null,
     isSaving: Boolean = false,
+    contentBottomPadding: Dp = 104.dp,
     modifier: Modifier = Modifier,
 ) {
     var advancedMode by rememberSaveable { mutableStateOf(false) }
@@ -122,7 +123,6 @@ fun SfoEditorScreen(
     var newVal by rememberSaveable { mutableStateOf("") }
     var newType by rememberSaveable { mutableStateOf(SfoValueType.UTF8) }
     var showPresetDialog by rememberSaveable { mutableStateOf(false) }
-    var showOverflowMenu by remember { mutableStateOf(false) }
     var presetKind by rememberSaveable { mutableStateOf(SfoPresetKind.HOMEBREW_APP) }
     val defaultTitle = stringResource(R.string.sfo_default_title)
     var presetTitle by rememberSaveable { mutableStateOf(defaultTitle) }
@@ -152,235 +152,238 @@ fun SfoEditorScreen(
         }
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = stringResource(R.string.sfo_title),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = stringResource(R.string.action_back))
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onPickSfoFile) {
-                        Icon(Icons.Rounded.FolderOpen, contentDescription = stringResource(R.string.sfo_open))
-                    }
-                    Box {
-                        IconButton(onClick = { showOverflowMenu = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = stringResource(R.string.sfo_more_actions))
-                        }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false },
+    Box(modifier = modifier.fillMaxSize()) {
+        AnimatedContent(
+            targetState = editorState != null,
+            transitionSpec = {
+                PkgStudioMotion.stateSwapTransform(reducedMotion, motionScheme)
+            },
+            modifier = Modifier.fillMaxSize(),
+            label = "sfoEditorBodyState",
+        ) { hasState ->
+            val activeEditorState = if (hasState) retainedEditorState else null
+            if (activeEditorState == null) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = MdSpacing.md,
+                        top = MdSpacing.sm,
+                        end = MdSpacing.md,
+                        bottom = contentBottomPadding,
+                    ),
+                ) {
+                    item(key = "sfo_empty_card") {
+                        Surface(
+                            shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                            color = CellDroidCardTokens.cardFill(),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = CellDroidCardTokens.cardBorder(accent = true),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.sfo_template)) },
-                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    showPresetDialog = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.sfo_import)) },
-                                leadingIcon = { Icon(Icons.Rounded.FileOpen, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    onImportSfoXml()
-                                },
-                            )
-                            if (editorState != null) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.sfo_export)) },
-                                    leadingIcon = { Icon(Icons.Rounded.SaveAlt, contentDescription = null) },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        onExportSfoXml(editorState.file, editableFields)
-                                    },
+                            Column(
+                                modifier = Modifier.padding(MdSpacing.lg),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
+                            ) {
+                                ExpressiveIconContainer(
+                                    icon = Icons.Rounded.Description,
+                                    containerSize = 64.dp,
+                                    iconSize = 32.dp,
+                                )
+                                Text(
+                                    text = stringResource(R.string.sfo_empty),
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    text = stringResource(R.string.sfo_hint),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                                OutlinedTextField(
+                                    value = pathInput,
+                                    onValueChange = { pathInput = it },
+                                    label = { Text(stringResource(R.string.sfo_path)) },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                ) {
+                                    Button(
+                                        onClick = onPickSfoFile,
+                                        shapes = ButtonDefaults.shapes(),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(stringResource(R.string.action_pick_file), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { if (pathInput.isNotBlank()) onLoadSfoPath(pathInput.trim()) },
+                                        enabled = pathInput.isNotBlank(),
+                                        shapes = ButtonDefaults.shapes(),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(stringResource(R.string.sfo_open_path), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = onImportSfoXml,
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(stringResource(R.string.sfo_import_file))
+                                }
+                                OutlinedButton(
+                                    onClick = { showPresetDialog = true },
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(stringResource(R.string.sfo_template_categories))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                val displayed = remember(editableFields, advancedMode) {
+                    if (advancedMode) editableFields else editableFields.filter { it.isGuided }
+                }
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = MdSpacing.md,
+                        top = MdSpacing.xs,
+                        end = MdSpacing.md,
+                        bottom = contentBottomPadding,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
+                ) {
+                    item(key = "sfo_toolbar_actions") {
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                        ) {
+                            OutlinedButton(onClick = onPickSfoFile, shapes = ButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.sfo_open), maxLines = 1)
+                            }
+                            OutlinedButton(onClick = { showPresetDialog = true }, shapes = ButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.sfo_template), maxLines = 1)
+                            }
+                            OutlinedButton(onClick = onImportSfoXml, shapes = ButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.sfo_import_xml), maxLines = 1)
+                            }
+                            OutlinedButton(onClick = { onExportSfoXml(activeEditorState.file, editableFields) }, shapes = ButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.sfo_export_xml), maxLines = 1)
+                            }
+                            if (onExportReadableReport != null) {
+                                OutlinedButton(onClick = { onExportReadableReport(editableFields) }, shapes = ButtonDefaults.shapes()) {
+                                    Icon(Icons.Rounded.Description, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.sfo_export_report), maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "sfo_file_path_banner") {
+                        Surface(
+                            shape = PkgStudioShapes.medium,
+                            color = CellDroidCardTokens.cardFill(),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = CellDroidCardTokens.cardBorder(accent = activeEditorState.packageSource != null),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = activeEditorState.packageSource?.let { "${it.name} → PARAM.SFO" }
+                                        ?: activeEditorState.file.absolutePath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
                     }
-                },
-            )
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            AnimatedContent(
-                targetState = editorState != null,
-                transitionSpec = {
-                    PkgStudioMotion.stateSwapTransform(reducedMotion, motionScheme)
-                },
-                modifier = Modifier.fillMaxSize(),
-                label = "sfoEditorBodyState",
-            ) { hasState ->
-                val activeEditorState = if (hasState) retainedEditorState else null
-                if (activeEditorState == null) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(MdSpacing.lg),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Card(
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    ),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(MdSpacing.lg),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
-                    ) {
-                        ExpressiveIconContainer(
-                            icon = Icons.Rounded.Description,
-                            containerSize = 64.dp,
-                            iconSize = 32.dp,
-                        )
-                        Text(stringResource(R.string.sfo_empty), style = MaterialTheme.typography.titleLarge)
-                        Text(
-                            text = stringResource(R.string.sfo_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        OutlinedTextField(
-                            value = pathInput,
-                            onValueChange = { pathInput = it },
-                            label = { Text(stringResource(R.string.sfo_path)) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                        ) {
-                            Button(
-                                onClick = onPickSfoFile,
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(stringResource(R.string.action_pick_file))
-                            }
-                            OutlinedButton(
-                                onClick = { if (pathInput.isNotBlank()) onLoadSfoPath(pathInput.trim()) },
-                                enabled = pathInput.isNotBlank(),
-                                shapes = ButtonDefaults.shapes(),
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Text(stringResource(R.string.sfo_open_path))
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = onImportSfoXml,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.FileOpen, contentDescription = null)
-                            Text(stringResource(R.string.sfo_import_file))
-                        }
-                        OutlinedButton(
-                            onClick = { showPresetDialog = true },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null)
-                            Text(stringResource(R.string.sfo_template_categories))
-                        }
-                    }
-                }
-            }
-                } else {
-                    val displayed = remember(editableFields, advancedMode) {
-                        if (advancedMode) editableFields else editableFields.filter { it.isGuided }
-                    }
 
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(MdSpacing.md),
-                        verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
-                    ) {
-                        item(key = "sfo_file_path_banner") {
-                            Surface(
-                                shape = PkgStudioShapes.medium,
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    item(key = "sfo_mode_and_controls") {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
                                 modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                TonalToggleButton(
+                                    checked = !advancedMode,
+                                    onCheckedChange = { if (it) advancedMode = false },
+                                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                                    colors = ToggleButtonDefaults.tonalToggleButtonColors(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = MdSpacing.minTouchTarget),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Description,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                    )
-                                    Text(
-                                        text = activeEditorState.file.absolutePath,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f),
-                                    )
+                                    Text(stringResource(R.string.sfo_guided), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                TonalToggleButton(
+                                    checked = advancedMode,
+                                    onCheckedChange = { if (it) advancedMode = true },
+                                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                                    colors = ToggleButtonDefaults.tonalToggleButtonColors(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = MdSpacing.minTouchTarget),
+                                ) {
+                                    Text(stringResource(R.string.sfo_advanced), maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
-                        }
 
-                        item(key = "sfo_mode_and_controls") {
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                                ) {
-                                    TonalToggleButton(
-                                        checked = !advancedMode,
-                                        onCheckedChange = { if (it) advancedMode = false },
-                                        shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-                                        colors = ToggleButtonDefaults.tonalToggleButtonColors(),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = MdSpacing.minTouchTarget),
+                            AnimatedVisibility(
+                                visible = savedNotice != null,
+                                enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                                exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                            ) {
+                                val notice = retainedSavedNotice.orEmpty()
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Spacer(Modifier.height(MdSpacing.md))
+                                    SwipeDismissNotificationContainer(
+                                        onDismiss = onDismissNotice,
+                                        dismissKey = notice,
+                                        reducedMotion = reducedMotion,
+                                        modifier = Modifier.fillMaxWidth(),
                                     ) {
-                                        Text(stringResource(R.string.sfo_guided))
-                                    }
-                                    TonalToggleButton(
-                                        checked = advancedMode,
-                                        onCheckedChange = { if (it) advancedMode = true },
-                                        shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                                        colors = ToggleButtonDefaults.tonalToggleButtonColors(),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .heightIn(min = MdSpacing.minTouchTarget),
-                                    ) {
-                                        Text(stringResource(R.string.sfo_advanced))
-                                    }
-                                }
-
-                                AnimatedVisibility(
-                                    visible = savedNotice != null,
-                                    enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
-                                    exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
-                                ) {
-                                    val notice = retainedSavedNotice.orEmpty()
-                                    Column(modifier = Modifier.fillMaxWidth()) {
-                                        Spacer(Modifier.height(MdSpacing.md))
-                                        Card(
-                                            colors = CardDefaults.cardColors(
-                                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                                            ),
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            border = CellDroidCardTokens.cardBorder(accent = true),
+                                            modifier = Modifier.fillMaxWidth(),
                                         ) {
                                             Row(
                                                 modifier = Modifier
@@ -401,266 +404,293 @@ fun SfoEditorScreen(
                                         }
                                     }
                                 }
+                            }
 
-                                AnimatedVisibility(
-                                    visible = !advancedMode,
-                                    enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
-                                    exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
-                                ) {
-                                    val currentCategory = remember(editableFields) {
-                                        editableFields.firstOrNull { it.key == "CATEGORY" }?.value.orEmpty()
-                                    }
-                                    Column(modifier = Modifier.fillMaxWidth()) {
-                                        Spacer(Modifier.height(MdSpacing.md))
-                                        Text(stringResource(R.string.sfo_category), style = MaterialTheme.typography.labelLarge)
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                                            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                                        ) {
-                                            GuidedCategoryChips.forEach { (code, label) ->
-                                                FilterChip(
-                                                    selected = currentCategory == code,
-                                                    onClick = {
-                                                        val hasCat = editableFields.any { it.key == "CATEGORY" }
-                                                        editableFields = if (hasCat) {
-                                                            editableFields.map { field ->
-                                                                if (field.key == "CATEGORY") field.copy(value = code) else field
-                                                            }
-                                                        } else {
-                                                            editableFields + SfoFieldUi(
-                                                                key = "CATEGORY",
-                                                                friendlyLabel = SfoCatalog.keyLabel("CATEGORY"),
-                                                                value = code,
-                                                                type = SfoValueType.UTF8,
-                                                                maxLength = 4,
-                                                                isGuided = true,
-                                                            )
+                            AnimatedVisibility(
+                                visible = !advancedMode,
+                                enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                                exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                            ) {
+                                val currentCategory = remember(editableFields) {
+                                    editableFields.firstOrNull { it.key == "CATEGORY" }?.value.orEmpty()
+                                }
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Spacer(Modifier.height(MdSpacing.md))
+                                    Text(stringResource(R.string.sfo_category), style = MaterialTheme.typography.labelLarge)
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                        verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    ) {
+                                        GuidedCategoryChips.forEach { (code, label) ->
+                                            FilterChip(
+                                                selected = currentCategory == code,
+                                                onClick = {
+                                                    val hasCat = editableFields.any { it.key == "CATEGORY" }
+                                                    editableFields = if (hasCat) {
+                                                        editableFields.map { field ->
+                                                            if (field.key == "CATEGORY") field.copy(value = code) else field
                                                         }
-                                                    },
-                                                    label = { Text(stringResource(R.string.sfo_code, stringResource(label), code)) },
-                                                )
-                                            }
+                                                    } else {
+                                                        editableFields + SfoFieldUi(
+                                                            key = "CATEGORY",
+                                                            friendlyLabel = SfoCatalog.keyLabel("CATEGORY"),
+                                                            value = code,
+                                                            type = SfoValueType.UTF8,
+                                                            maxLength = 4,
+                                                            isGuided = true,
+                                                        )
+                                                    }
+                                                },
+                                                label = { Text(stringResource(R.string.sfo_code, stringResource(label), code)) },
+                                            )
                                         }
                                     }
                                 }
                             }
                         }
-
-                        items(displayed, key = { it.key }, contentType = { "sfo_field" }) { field ->
-                            Card(
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainer,
-                                ),
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(MdSpacing.md),
-                                    verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                                ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = if (advancedMode) stringResource(R.string.sfo_field_type, safeSfoKey(field.key), stringResource(field.type.labelRes)) else sfoLabel(field.key),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            if (advancedMode) {
-                                IconButton(
-                                    onClick = {
-                                        editableFields = editableFields.filterNot { it.key == field.key }
-                                    },
-                                ) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.sfo_remove))
-                                }
-                            }
-                        }
-                        OutlinedTextField(
-                            value = field.value,
-                            onValueChange = { updated ->
-                                editableFields = editableFields.map { cur ->
-                                    if (cur.key == field.key) cur.copy(value = updated) else cur
-                                }
-                            },
-                            supportingText = {
-                                Text(
-                                    if (advancedMode) stringResource(R.string.sfo_key_limit, safeSfoKey(field.key), field.maxLength)
-                                    else stringResource(R.string.sfo_max, field.maxLength),
-                                )
-                            },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        val bitFlags = when (field.key) {
-                            "RESOLUTION" -> SfoCatalog.RESOLUTION_FLAGS
-                            "SOUND_FORMAT" -> SfoCatalog.SOUND_FORMAT_FLAGS
-                            "ATTRIBUTE" -> SfoCatalog.ATTRIBUTE_FLAGS
-                            else -> null
-                        }
-                        if (bitFlags != null) {
-                            val currentMask = remember(field.value) { parseMaskInt(field.value) }
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                            ) {
-                                bitFlags.forEach { flag ->
-                                    val selected = (currentMask and flag.bit) != 0
-                                    FilterChip(
-                                        selected = selected,
-                                        onClick = {
-                                            val nextMask = if (selected) currentMask and flag.bit.inv() else currentMask or flag.bit
-                                            editableFields = editableFields.map { cur ->
-                                                if (cur.key == field.key) cur.copy(value = nextMask.toString()) else cur
-                                            }
-                                        },
-                                        label = { Text(if (field.key == "ATTRIBUTE") attributeLabel(flag) else flag.label) },
-                                    )
-                                }
-                            }
-                        }
                     }
-                }
-            }
 
-            item(key = "sfo_footer") {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
-                ) {
-                    AnimatedVisibility(
-                        visible = advancedMode,
-                        enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
-                        exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
-                    ) {
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ),
+                    items(displayed, key = { it.key }, contentType = { "sfo_field" }) { field ->
+                        Surface(
+                            shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                            color = CellDroidCardTokens.cardFill(),
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            border = CellDroidCardTokens.cardBorder(),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
                             Column(
                                 modifier = Modifier.padding(MdSpacing.md),
-                                verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
                             ) {
-                                Text(stringResource(R.string.sfo_custom), style = MaterialTheme.typography.titleSmall)
-                                OutlinedTextField(
-                                    value = newKey,
-                                    onValueChange = { newKey = it.uppercase() },
-                                    label = { Text(stringResource(R.string.sfo_key_name)) },
-                                    singleLine = true,
+                                Row(
                                     modifier = Modifier.fillMaxWidth(),
-                                )
-                                OutlinedTextField(
-                                    value = newVal,
-                                    onValueChange = { newVal = it },
-                                    label = { Text(stringResource(R.string.sfo_value)) },
-                                    singleLine = true,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                                FlowRow(horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
-                                    SfoValueType.entries.forEach { t ->
-                                        FilterChip(
-                                            selected = newType == t,
-                                            onClick = { newType = t },
-                                            label = { Text(stringResource(t.labelRes)) },
-                                        )
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = if (advancedMode) {
+                                            stringResource(R.string.sfo_field_type, safeSfoKey(field.key), stringResource(field.type.labelRes))
+                                        } else {
+                                            sfoLabel(field.key)
+                                        },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    if (advancedMode) {
+                                        IconButton(
+                                            onClick = {
+                                                editableFields = editableFields.filterNot { it.key == field.key }
+                                            },
+                                        ) {
+                                            Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.sfo_remove))
+                                        }
                                     }
                                 }
-                                OutlinedButton(
-                                    onClick = {
-                                        val cleanKey = newKey.trim().uppercase().replace(' ', '_')
-                                        if (cleanKey.isNotEmpty()) {
-                                            val nextField = SfoFieldUi(
-                                                key = cleanKey,
-                                                friendlyLabel = cleanKey,
-                                                value = newVal,
-                                                type = newType,
-                                                maxLength = if (newType == SfoValueType.INT32) 4 else 128,
-                                                isGuided = false,
-                                            )
-                                            editableFields = editableFields.filterNot { it.key == cleanKey } + nextField
-                                            newKey = ""
-                                            newVal = ""
+                                val isIntInvalid = field.type == SfoValueType.INT32 && parseIntOrNull(field.value) == null
+                                val isLengthExceeded = field.type != SfoValueType.INT32 &&
+                                    field.value.toByteArray(Charsets.UTF_8).size > field.maxLength
+                                val fieldHasError = isIntInvalid || isLengthExceeded
+                                OutlinedTextField(
+                                    value = field.value,
+                                    onValueChange = { updated ->
+                                        editableFields = editableFields.map { cur ->
+                                            if (cur.key == field.key) cur.copy(value = updated) else cur
                                         }
                                     },
-                                    enabled = newKey.isNotBlank(),
-                                    shapes = ButtonDefaults.shapes(),
-                                ) {
-                                    Icon(Icons.Rounded.Add, contentDescription = null)
-                                    Text(stringResource(R.string.sfo_add))
+                                    isError = fieldHasError,
+                                    supportingText = {
+                                        Text(
+                                            if (advancedMode) stringResource(R.string.sfo_key_limit, safeSfoKey(field.key), field.maxLength)
+                                            else stringResource(R.string.sfo_max, field.maxLength),
+                                        )
+                                    },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                val bitFlags = when (field.key) {
+                                    "RESOLUTION" -> SfoCatalog.RESOLUTION_FLAGS
+                                    "SOUND_FORMAT" -> SfoCatalog.SOUND_FORMAT_FLAGS
+                                    "ATTRIBUTE" -> SfoCatalog.ATTRIBUTE_FLAGS
+                                    else -> null
+                                }
+                                if (bitFlags != null) {
+                                    val currentMask = remember(field.value) { parseMaskInt(field.value) }
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                        verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    ) {
+                                        bitFlags.forEach { flag ->
+                                            val selected = (currentMask and flag.bit) != 0
+                                            FilterChip(
+                                                selected = selected,
+                                                onClick = {
+                                                    val nextMask = if (selected) currentMask and flag.bit.inv() else currentMask or flag.bit
+                                                    editableFields = editableFields.map { cur ->
+                                                        if (cur.key == field.key) cur.copy(value = nextMask.toString()) else cur
+                                                    }
+                                                },
+                                                label = { Text(if (field.key == "ATTRIBUTE") attributeLabel(flag) else flag.label) },
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
 
-                    if (activeEditorState.packageSource != null) {
-                        Text(stringResource(R.string.sfo_preserve))
-                    } else Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.sfo_backup),
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Switch(checked = backupEnabled, onCheckedChange = onToggleBackup)
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                    ) {
-                        OutlinedButton(
-                            onClick = onImportSfoXml,
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.weight(1f),
+                    item(key = "sfo_footer") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
                         ) {
-                            Text(stringResource(R.string.sfo_import_xml), maxLines = 1)
+                            AnimatedVisibility(
+                                visible = advancedMode,
+                                enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                                exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                                    color = CellDroidCardTokens.cardFill(),
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    border = CellDroidCardTokens.cardBorder(),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(MdSpacing.md),
+                                        verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                    ) {
+                                        Text(stringResource(R.string.sfo_custom), style = MaterialTheme.typography.titleSmall)
+                                        val cleanNewKey = newKey.trim().uppercase().replace(' ', '_')
+                                        val isValidNewKey = cleanNewKey.isNotEmpty() &&
+                                            cleanNewKey.all { it.code in 0x21..0x7E }
+                                        val isValidNewVal = newType != SfoValueType.INT32 ||
+                                            newVal.isBlank() ||
+                                            parseIntOrNull(newVal) != null
+                                        OutlinedTextField(
+                                            value = newKey,
+                                            onValueChange = { newKey = it.uppercase() },
+                                            label = { Text(stringResource(R.string.sfo_key_name)) },
+                                            isError = newKey.isNotBlank() && !isValidNewKey,
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        OutlinedTextField(
+                                            value = newVal,
+                                            onValueChange = { newVal = it },
+                                            label = { Text(stringResource(R.string.sfo_value)) },
+                                            isError = !isValidNewVal,
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth(),
+                                        )
+                                        FlowRow(horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
+                                            SfoValueType.entries.forEach { t ->
+                                                FilterChip(
+                                                    selected = newType == t,
+                                                    onClick = { newType = t },
+                                                    label = { Text(stringResource(t.labelRes)) },
+                                                )
+                                            }
+                                        }
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (isValidNewKey && isValidNewVal) {
+                                                    val nextField = SfoFieldUi(
+                                                        key = cleanNewKey,
+                                                        friendlyLabel = cleanNewKey,
+                                                        value = if (newType == SfoValueType.INT32 && newVal.isBlank()) "0" else newVal,
+                                                        type = newType,
+                                                        maxLength = if (newType == SfoValueType.INT32) 4 else 128,
+                                                        isGuided = false,
+                                                    )
+                                                    editableFields = editableFields.filterNot { it.key == cleanNewKey } + nextField
+                                                    newKey = ""
+                                                    newVal = ""
+                                                }
+                                            },
+                                            enabled = isValidNewKey && isValidNewVal,
+                                            shapes = ButtonDefaults.shapes(),
+                                        ) {
+                                            Icon(Icons.Rounded.Add, contentDescription = null)
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(stringResource(R.string.sfo_add))
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeEditorState.packageSource != null) {
+                                Text(
+                                    text = stringResource(R.string.sfo_preserve),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.sfo_backup),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Switch(checked = backupEnabled, onCheckedChange = onToggleBackup)
+                                }
+                            }
+                            val allFieldsValid = remember(editableFields) {
+                                editableFields.all { field ->
+                                    if (field.type == SfoValueType.INT32) {
+                                        parseIntOrNull(field.value) != null
+                                    } else {
+                                        field.value.toByteArray(Charsets.UTF_8).size <= field.maxLength
+                                    }
+                                }
+                            }
+                            Button(
+                                onClick = { onSaveSfo(activeEditorState.file, editableFields) },
+                                enabled = !isSaving && allFieldsValid,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                if (isSaving) {
+                                    ContainedLoadingIndicator(modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                }
+                                Text(
+                                    if (activeEditorState.packageSource == null) {
+                                        stringResource(R.string.sfo_save)
+                                    } else {
+                                        stringResource(R.string.sfo_apply)
+                                    },
+                                )
+                            }
                         }
-                        OutlinedButton(
-                            onClick = { onExportSfoXml(activeEditorState.file, editableFields) },
-                            shapes = ButtonDefaults.shapes(),
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(stringResource(R.string.sfo_export_xml), maxLines = 1)
-                        }
-                    }
-                    Button(
-                        onClick = { onSaveSfo(activeEditorState.file, editableFields) },
-                        enabled = !isSaving,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(if (activeEditorState.packageSource == null) stringResource(R.string.sfo_save) else stringResource(R.string.sfo_apply))
                     }
                 }
-            }
-                    }
-                }
-            }
-            if (showPresetDialog) {
-                SfoPresetDialog(
-                    selectedKind = presetKind,
-                    title = presetTitle,
-                    titleId = presetTitleId,
-                    appVer = presetAppVer,
-                    version = presetVersion,
-                    systemVersion = presetSysVer,
-                    onKindChange = { presetKind = it },
-                    onTitleChange = { presetTitle = it },
-                    onTitleIdChange = { presetTitleId = it },
-                    onAppVerChange = { presetAppVer = it },
-                    onVersionChange = { presetVersion = it },
-                    onSystemVersionChange = { presetSysVer = it },
-                    onConfirm = {
-                        showPresetDialog = false
-                        onCreateFromPreset(presetKind, presetTitle, presetTitleId, presetAppVer, presetVersion, presetSysVer)
-                    },
-                    onDismiss = { showPresetDialog = false },
-                )
             }
         }
+
+        SfoPresetDialog(
+            visible = showPresetDialog,
+            selectedKind = presetKind,
+            title = presetTitle,
+            titleId = presetTitleId,
+            appVer = presetAppVer,
+            version = presetVersion,
+            systemVersion = presetSysVer,
+            onKindChange = { presetKind = it },
+            onTitleChange = { presetTitle = it },
+            onTitleIdChange = { presetTitleId = it },
+            onAppVerChange = { presetAppVer = it },
+            onVersionChange = { presetVersion = it },
+            onSystemVersionChange = { presetSysVer = it },
+            onConfirm = {
+                showPresetDialog = false
+                onCreateFromPreset(presetKind, presetTitle, presetTitleId, presetAppVer, presetVersion, presetSysVer)
+            },
+            onDismiss = { showPresetDialog = false },
+        )
     }
 }
 
@@ -695,16 +725,24 @@ private val SfoFieldsSaver: Saver<List<SfoFieldUi>, Any> = listSaver<List<SfoFie
     },
 )
 
-private fun parseMaskInt(raw: String): Int {
+private fun parseIntOrNull(raw: String): Int? {
     val t = raw.trim()
-    return runCatching {
-        if (t.startsWith("0x", ignoreCase = true)) t.substring(2).toLong(16).toInt() else t.toLong().toInt()
-    }.getOrDefault(0)
+    if (t.isEmpty()) return null
+    val parsed = if (t.startsWith("0x", ignoreCase = true)) {
+        t.substring(2).toLongOrNull(16)
+    } else {
+        t.toLongOrNull()
+    } ?: return null
+    if (parsed < Int.MIN_VALUE.toLong() || parsed > 0xFFFFFFFFL) return null
+    return parsed.toInt()
 }
+
+private fun parseMaskInt(raw: String): Int = parseIntOrNull(raw) ?: 0
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SfoPresetDialog(
+    visible: Boolean,
     selectedKind: SfoPresetKind,
     title: String,
     titleId: String,
@@ -720,12 +758,18 @@ private fun SfoPresetDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    val titleIdValid = remember(titleId) {
+        val clean = titleId.trim().uppercase()
+        clean.length == 9 &&
+            clean.take(4).all { it in 'A'..'Z' } &&
+            clean.drop(4).all { it in '0'..'9' }
+    }
+    CellDroidAnimatedDialog(
+        visible = visible,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sfo_create_template)) },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 FlowRow(
@@ -741,7 +785,14 @@ private fun SfoPresetDialog(
                     }
                 }
                 OutlinedTextField(value = title, onValueChange = onTitleChange, label = { Text(stringResource(R.string.sfo_app_title)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                OutlinedTextField(value = titleId, onValueChange = onTitleIdChange, label = { Text(stringResource(R.string.sfo_title_id)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(
+                    value = titleId,
+                    onValueChange = { onTitleIdChange(it.uppercase()) },
+                    label = { Text(stringResource(R.string.sfo_title_id)) },
+                    isError = titleId.isNotBlank() && !titleIdValid,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
                     OutlinedTextField(value = appVer, onValueChange = onAppVerChange, label = { Text(stringResource(R.string.sfo_app_ver)) }, singleLine = true, modifier = Modifier.weight(1f))
                     OutlinedTextField(value = version, onValueChange = onVersionChange, label = { Text(stringResource(R.string.sfo_version)) }, singleLine = true, modifier = Modifier.weight(1f))
@@ -750,12 +801,18 @@ private fun SfoPresetDialog(
             }
         },
         confirmButton = {
-            Button(onClick = onConfirm, enabled = title.isNotBlank() && titleId.isNotBlank(), shapes = ButtonDefaults.shapes()) {
+            Button(
+                onClick = onConfirm,
+                enabled = title.isNotBlank() && titleIdValid,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_create))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) {
+                Text(stringResource(R.string.action_cancel))
+            }
         },
     )
 }

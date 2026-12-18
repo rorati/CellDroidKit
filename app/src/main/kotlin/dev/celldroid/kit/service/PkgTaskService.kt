@@ -19,13 +19,13 @@ import dev.celldroid.kit.CellDroidKitApp
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.formatByteSize
+import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.core.service.TaskStage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import java.util.concurrent.atomic.AtomicBoolean
@@ -82,15 +82,21 @@ class PkgTaskService : Service() {
         lastStartId = startId
         when (intent?.action) {
             ACTION_CANCEL_TASK -> {
-                coordinator?.cancelActiveTask()
-                if (!inForeground) {
-                    stopSelfResult(lastStartId)
+                val coord = coordinator
+                coord?.cancelActiveTask()
+                if (!inForeground || coord == null || (coord.activeTask.value == null && coord.queuedCount.value == 0)) {
+                    stopIdle()
                     return START_NOT_STICKY
                 }
             }
             else -> {
                 // Requisito do sistema: entrar em primeiro plano logo após startForegroundService.
-                promoteToForeground(buildNotification(coordinator?.activeTask?.value, null))
+                val coord = coordinator
+                promoteToForeground(buildNotification(coord?.activeTask?.value, null))
+                if (coord == null || (coord.activeTask.value == null && coord.queuedCount.value == 0)) {
+                    stopIdle()
+                    return START_NOT_STICKY
+                }
                 if (inForeground) startObserving()
             }
         }
@@ -137,12 +143,8 @@ class PkgTaskService : Service() {
                         lastNotifiedTaskId = null
                         lastNotifiedStage = null
                         releaseWakeLock()
-                        // Pequena carência para emendar tarefas enfileiradas em sequência.
                         if (queued > 0) return@collectLatest
-                        delay(IDLE_GRACE_MS)
-                        if (coord.activeTask.value == null && coord.queuedCount.value == 0) {
-                            stopIdle()
-                        }
+                        stopIdle()
                     }
                 }
             } finally {
@@ -152,12 +154,18 @@ class PkgTaskService : Service() {
     }
 
     private fun stopIdle() {
-        if (!stopSelfResult(lastStartId)) return
         isRunning.set(false)
         releaseWakeLock()
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { notifManager.cancel(NOTIFICATION_ID) }
         inForeground = false
         observeJob?.cancel()
+        observeJob = null
+        if (lastStartId != 0) {
+            stopSelfResult(lastStartId)
+        } else {
+            stopSelf()
+        }
     }
 
     private fun acquireWakeLock() {
@@ -178,7 +186,14 @@ class PkgTaskService : Service() {
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 15+: limite de tempo do tipo dataSync atingido.
         coordinator?.cancelActiveTask()
-        stopIdle()
+        isRunning.set(false)
+        releaseWakeLock()
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        runCatching { notifManager.cancel(NOTIFICATION_ID) }
+        inForeground = false
+        observeJob?.cancel()
+        observeJob = null
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -200,8 +215,8 @@ class PkgTaskService : Service() {
 
         if (task == null) {
             return builder
-                .setContentTitle("CellDroidKit")
-                .setContentText("Preparando tarefa…")
+                .setContentTitle(getString(R.string.app_name))
+                .setContentText(getString(R.string.notif_task_preparing))
                 .setProgress(0, 0, true)
                 .build()
         }
@@ -214,7 +229,7 @@ class PkgTaskService : Service() {
         val eta = metrics?.etaSeconds?.let { formatEta(it) }
         val compactSummary = when {
             itemProgress != null -> "$percent% · ${itemProgress.itemsProcessed}/${itemProgress.totalItems}"
-            task.totalBytes <= 0 -> listOfNotNull(stageLabel(task.stage), item).joinToString(" · ")
+            task.totalBytes <= 0 -> listOfNotNull(stageLabel(this, task.stage), item).joinToString(" · ")
             else -> listOfNotNull("$percent%", speed, eta).joinToString(" · ")
         }
 
@@ -222,7 +237,7 @@ class PkgTaskService : Service() {
             .setContentTitle(task.title)
             .setContentText(compactSummary)
             .setProgress(100, percent, task.totalBytes <= 0 && itemProgress == null)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancelar", cancelPendingIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.action_cancel), cancelPendingIntent)
             .build()
     }
 
@@ -235,16 +250,21 @@ class PkgTaskService : Service() {
         private const val REQUEST_OPEN = 2
         private const val WAKE_LOCK_TAG = "CellDroidKit:TaskWakeLock"
         private const val WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L
-        private const val IDLE_GRACE_MS = 1_500L
         private const val NOTIFICATION_THROTTLE_MS = 350L
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+            val localized = CellDroidLocale.wrapContext(context)
+            val existing = nm.getNotificationChannel(CHANNEL_ID)
+            val importance = existing?.importance ?: NotificationManager.IMPORTANCE_LOW
             nm.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Tarefas do CellDroidKit", NotificationManager.IMPORTANCE_LOW).apply {
-                    description = "Progresso de empacotamento, extração, verificação e divisão de pacotes"
+                NotificationChannel(
+                    CHANNEL_ID,
+                    localized.getString(R.string.notif_task_channel_name),
+                    importance,
+                ).apply {
+                    description = localized.getString(R.string.notif_task_channel_desc)
                     setShowBadge(false)
                 },
             )
@@ -257,16 +277,16 @@ class PkgTaskService : Service() {
             ContextCompat.startForegroundService(context, Intent(context, PkgTaskService::class.java).setAction(ACTION_START))
         }.isSuccess
 
-        fun stageLabel(stage: TaskStage): String = when (stage) {
-            TaskStage.PREPARING -> "Preparando"
-            TaskStage.INSPECTING -> "Inspecionando"
-            TaskStage.VERIFYING -> "Verificando integridade"
-            TaskStage.UNPACKING -> "Extraindo"
-            TaskStage.PACKING -> "Empacotando"
-            TaskStage.SIGNING -> "Assinando"
-            TaskStage.SPLITTING -> "Dividindo para FAT32"
-            TaskStage.JOINING -> "Juntando partes"
-            TaskStage.FINALIZING -> "Finalizando"
+        fun stageLabel(context: Context, stage: TaskStage): String = when (stage) {
+            TaskStage.PREPARING -> context.getString(R.string.stage_preparing)
+            TaskStage.INSPECTING -> context.getString(R.string.stage_inspecting)
+            TaskStage.VERIFYING -> context.getString(R.string.stage_verifying)
+            TaskStage.UNPACKING -> context.getString(R.string.stage_unpacking)
+            TaskStage.PACKING -> context.getString(R.string.stage_packing)
+            TaskStage.SIGNING -> context.getString(R.string.stage_signing)
+            TaskStage.SPLITTING -> context.getString(R.string.stage_splitting)
+            TaskStage.JOINING -> context.getString(R.string.stage_joining)
+            TaskStage.FINALIZING -> context.getString(R.string.stage_finalizing)
         }
 
         fun formatEta(seconds: Long): String {

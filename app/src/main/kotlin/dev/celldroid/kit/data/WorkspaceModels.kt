@@ -8,6 +8,7 @@ import dev.celldroid.kit.model.SfoFieldUi
 import dev.celldroid.core.crypto.PkgCryptoConstants
 import dev.celldroid.core.project.FolderProfile
 import dev.celldroid.core.project.FolderValidationResult
+import dev.celldroid.core.project.InferredFolderPkgMetadata
 import dev.celldroid.core.project.RepackManifest
 import dev.celldroid.core.self.BinaryInspection
 import dev.celldroid.core.service.LibraryItemKind
@@ -19,6 +20,20 @@ import dev.celldroid.core.sfo.SfoDocument
 import dev.celldroid.isokit.IsoInspection
 import java.io.File
 
+enum class AtomicPackageKind {
+    AVATAR_EDAT,
+    THEME_EDAT,
+    LICENSE_NATIVE,
+    LICENSE_CUSTOM_EXDATA,
+}
+
+data class LocalLicenseMatch(
+    val found: Boolean,
+    val fileName: String? = null,
+    val path: String? = null,
+    val kind: String = "",
+)
+
 /** Resultado da inspeção de um Pacote PKG, pronto para a tela do inspetor. */
 class RealPkgInspectionState(
     val summary: PkgSummaryUi,
@@ -28,6 +43,7 @@ class RealPkgInspectionState(
     val inspection: PkgInspection,
     val sourcePath: String,
     val engineLabel: String,
+    val licenseMatch: LocalLicenseMatch = LocalLicenseMatch(found = false),
 )
 
 /** Rascunho de empacotamento obtido de uma pasta de origem. */
@@ -48,6 +64,7 @@ data class PkgFolderDraft(
     val plan: PkgPackPlan? = null,
     val workload: PkgWorkloadStats? = null,
     val executionProfile: PkgExecutionProfile? = null,
+    val inferredMetadata: InferredFolderPkgMetadata? = null,
 ) {
     val isValid: Boolean get() = validation.isValid
     val totalBytes: Long get() = validation.totalBytes
@@ -63,6 +80,12 @@ data class PkgPackRequest(
     val maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
     val useManifest: Boolean = true,
     val itemFlags: Map<String, Int> = emptyMap(),
+    val installDirectory: String? = null,
+    val clampMinSystemVersion: String? = null,
+    val customHddTargetPath: String? = null,
+    val multiPkgFat32Parts: Boolean = false,
+    val autoSignExecutables: Boolean = false,
+    val fileOverrides: Map<String, File> = emptyMap(),
 )
 
 /** Estado do editor de PARAM.SFO. */
@@ -71,6 +94,7 @@ data class SfoEditorState(
     val document: SfoDocument,
     val fields: List<SfoFieldUi>,
     val packageSource: File? = null,
+    val safUri: Uri? = null,
 )
 
 data class SfoSaveResult(

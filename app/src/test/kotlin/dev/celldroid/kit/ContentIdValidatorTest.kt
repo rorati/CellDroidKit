@@ -27,7 +27,11 @@ class ContentIdValidatorTest {
     fun validatesTitleIdAndSuggestsIdsByProfile() {
         assertTrue(ContentIdValidator.validateTitleId("NPUB30373").isValid)
         assertTrue(ContentIdValidator.validateTitleId("HOME00001").isValid)
+        assertTrue(ContentIdValidator.validateTitleId("TEST0PAD1").isValid)
+        assertTrue(ContentIdValidator.validateTitleId("LOADWMMOD").isValid)
         assertFalse(ContentIdValidator.validateTitleId("INVALID").isValid)
+        assertFalse(ContentIdValidator.validateTitleId("TOO_LONG_10").isValid)
+        assertFalse(ContentIdValidator.validateTitleId("TEST0PAD!").isValid)
 
         val std = ContentIdValidator.suggestContentId("npub30373", PkgPackProfile.STANDARD_APP)
         assertEquals(36, std.length)
