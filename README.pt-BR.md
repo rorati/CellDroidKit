@@ -115,14 +115,6 @@ Os ativos vetoriais oficiais do **Media Kit do CellDroidKit** ficam em [`docs/br
 
 ---
 
-## Créditos
-
-- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — animação de transição entre telas (*Shared Axis Z*) adaptada do Morphe.
-
-Atribuições adicionais de referências usadas no núcleo de empacotamento estão documentadas em [`NOTICE`](NOTICE).
-
----
-
 ## Licença e aviso
 
 Distribuído sob a licença **[GNU General Public License v3.0](LICENSE)**.

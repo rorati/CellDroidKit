@@ -76,18 +76,28 @@ object PkgStudioMotion {
     val EmphasizedDecelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1.0f)
     val EmphasizedAccelerate = CubicBezierEasing(0.3f, 0.0f, 0.8f, 0.15f)
 
-    // Parâmetros literais Shared Axis Z do Morphe (`Animations.kt`)
-    private const val SHARED_AXIS_DURATION = 300
-    private const val SHARED_AXIS_FADE_OUT = 90
-    private const val SHARED_AXIS_FADE_IN = SHARED_AXIS_DURATION - SHARED_AXIS_FADE_OUT
-    private const val SHARED_AXIS_Z_BELOW = 0.8f
-    private const val SHARED_AXIS_Z_ABOVE = 1.1f
-    private val SharedAxisScale = tween<Float>(SHARED_AXIS_DURATION, easing = FastOutSlowInEasing)
-    private val SharedAxisFadeIn = fadeIn(
-        tween(SHARED_AXIS_FADE_IN, delayMillis = SHARED_AXIS_FADE_OUT, easing = LinearOutSlowInEasing),
+    // Especificação Material Motion Shared Axis Z (300 ms, fade 30% / 70%, zoom 0.8x ↔ 1.1x)
+    private const val Z_AXIS_TOTAL_MS = 300
+    private const val Z_AXIS_FADE_SPLIT_MS = 90
+    private const val Z_AXIS_ZOOM_IN_START = 0.8f
+    private const val Z_AXIS_ZOOM_OUT_END = 1.1f
+    private const val Z_AXIS_PREDICTIVE_END = 0.9f
+
+    private fun zScaleTween() = tween<Float>(durationMillis = Z_AXIS_TOTAL_MS, easing = FastOutSlowInEasing)
+
+    private fun zFadeEnter(): EnterTransition = fadeIn(
+        animationSpec = tween(
+            durationMillis = Z_AXIS_TOTAL_MS - Z_AXIS_FADE_SPLIT_MS,
+            delayMillis = Z_AXIS_FADE_SPLIT_MS,
+            easing = LinearOutSlowInEasing,
+        ),
     )
-    private val SharedAxisFadeOut = fadeOut(
-        tween(SHARED_AXIS_FADE_OUT, easing = FastOutLinearInEasing),
+
+    private fun zFadeExit(): ExitTransition = fadeOut(
+        animationSpec = tween(
+            durationMillis = Z_AXIS_FADE_SPLIT_MS,
+            easing = FastOutLinearInEasing,
+        ),
     )
 
     fun <T> pagerSnapSpec(): SpringSpec<T> =
@@ -176,7 +186,7 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeIn(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleIn(SharedAxisScale, initialScale = SHARED_AXIS_Z_BELOW) + SharedAxisFadeIn
+            scaleIn(zScaleTween(), initialScale = Z_AXIS_ZOOM_IN_START) + zFadeEnter()
         }
 
     fun sharedAxisZExit(
@@ -186,7 +196,7 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleOut(SharedAxisScale, targetScale = SHARED_AXIS_Z_ABOVE) + SharedAxisFadeOut
+            scaleOut(zScaleTween(), targetScale = Z_AXIS_ZOOM_OUT_END) + zFadeExit()
         }
 
     fun sharedAxisZPopEnter(
@@ -196,7 +206,7 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeIn(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleIn(SharedAxisScale, initialScale = SHARED_AXIS_Z_ABOVE) + SharedAxisFadeIn
+            scaleIn(zScaleTween(), initialScale = Z_AXIS_ZOOM_OUT_END) + zFadeEnter()
         }
 
     fun sharedAxisZPopExit(
@@ -206,7 +216,7 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleOut(SharedAxisScale, targetScale = SHARED_AXIS_Z_BELOW) + SharedAxisFadeOut
+            scaleOut(zScaleTween(), targetScale = Z_AXIS_ZOOM_IN_START) + zFadeExit()
         }
 
     fun sharedAxisZPredictivePopExit(
@@ -215,8 +225,8 @@ object PkgStudioMotion {
         if (reducedMotion) {
             fadeOut(animationSpec = tween(durationMillis = 80))
         } else {
-            scaleOut(tween(SHARED_AXIS_DURATION, easing = FastOutSlowInEasing), targetScale = 0.9f) +
-                fadeOut(tween(SHARED_AXIS_DURATION, easing = FastOutLinearInEasing))
+            scaleOut(tween(Z_AXIS_TOTAL_MS, easing = FastOutSlowInEasing), targetScale = Z_AXIS_PREDICTIVE_END) +
+                fadeOut(tween(Z_AXIS_TOTAL_MS, easing = FastOutLinearInEasing))
         }
 
     fun sharedAxisXTransform(

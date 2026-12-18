@@ -115,14 +115,6 @@ Official monochrome brand assets from the **CellDroidKit Media Kit** are availab
 
 ---
 
-## Credits
-
-- [**Morphe**](https://github.com/MorpheApp/morphe-manager) (`GPL-3.0`) — screen transition animation (*Shared Axis Z*) adapted from Morphe.
-
-Additional upstream attributions for the package core are documented in [`NOTICE`](NOTICE).
-
----
-
 ## License & Disclaimer
 
 Licensed under the **[GNU General Public License v3.0](LICENSE)**.

@@ -1,7 +1,6 @@
 CellDroidKit (pkg-studio-android)
 Licensed under the GNU General Public License v3.0 (GPL-3.0). See LICENSE.
 
-Open-source code and format attributions:
-- Morphe (MorpheApp/morphe-manager, GPL-3.0): Shared Axis Z screen enter/exit transition animation parameters (Motion.kt).
+Open-source references and attributions:
 - PS3Xploit / PS3xploit-resigner (GPL-3.0): VSH/HAN 160-bit ECDSA curve parameters and finalized package signing scheme.
 - fail0verflow / ps3tools (GPL-2.0) and qwikrazor87 / pkgrip: PS3 package binary layout, metadata TLV, and PARAM.SFO structural references.

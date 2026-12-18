@@ -11,7 +11,7 @@ Aplicativo Android modular **CellDroidKit** (`dev.celldroid.kit`) construído em
 1. **Navegação horizontal obrigatória entre abas (padrão wMANdroid):**
    - Toda navegação principal com abas neste app (e em futuros sub-apps embutidos com abas) **DEVE** usar `HorizontalPager` com deslize horizontal 1:1 acompanhando o dedo, seguindo o padrão de referência do `wMANdroid`.
    - Pré-componha páginas adjacentes (`beyondViewportPageCount = 2` para 3 abas principais) para evitar atraso ao trocar de aba.
-   - Use amortecimento crítico sem balanço (`Spring.DampingRatioNoBouncy`) no `HorizontalPager` e na sincronização da barra inferior (`CellDroidFloatingPillBar`), sem `expressivePressScale` nos itens da barra inferior. Use a transição literal Shared Axis Z do Morphe para abertura e saída de telas detalhadas.
+   - Use amortecimento crítico sem balanço (`Spring.DampingRatioNoBouncy`) no `HorizontalPager` e na sincronização da barra inferior (`CellDroidFloatingPillBar`), sem `expressivePressScale` nos itens da barra inferior. Use a transição Shared Axis Z (Material Motion) para abertura e saída de telas detalhadas.
    - Sincronize indicadores (`CellDroidFloatingPillBar`) na fase de layout via `pageOffsetProvider` sem disparar recomposição por frame, use `animateScrollToPage` sem overshoot (ou `scrollToPage` com `reducedMotion`), e adicione `BackHandler` retornando à primeira aba. **Nunca** use `AnimatedContent` para abas principais.
 2. **Zero marcas registradas visíveis ao usuário:**
    - **NUNCA** exiba nomes ou marcas registradas de fabricante/console em telas, strings, diálogos, erros ou comentários auditados (`TrademarkSafetyTest`). Use apenas **CellDroidKit**, **webMAN MOD**, **wMANdroid** e **Console**.
