@@ -17,13 +17,17 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -37,6 +41,14 @@ private const val XREGISTRY_NICKNAME_ENDPOINT = "/xmb.ps3\$xregistry(/setting/sy
 private const val ADMIN_ENABLE_PREFIX = "/admin.ps3?enable&pwd="
 private const val POPUP_PREFIX = "/popup.ps3?"
 
+enum class ConsoleFanMode {
+    DYNAMIC,
+    MANUAL,
+    AUTO,
+    SYSCON,
+    LEGACY,
+}
+
 data class ConsoleProbeResult(
     val host: String,
     val port: Int,
@@ -45,6 +57,13 @@ data class ConsoleProbeResult(
     val rsxTempC: Int?,
     val isAdmin: Boolean = false,
     val isLiteEdition: Boolean = false,
+    val fanPercent: Int? = null,
+    val fanMode: ConsoleFanMode? = null,
+    val fanTargetValue: Int? = null,
+    val freeHddText: String? = null,
+    val freeRamKb: Long? = null,
+    val uptime: String? = null,
+    val firmware: String? = null,
 )
 
 private fun trMsg(pt: String, en: String): String =
@@ -136,6 +155,13 @@ object ConsoleWebmanClient {
     private const val END_MARKER = 0xCCDD
     private const val MAX_XREG_ENTRIES = 8192
     private const val UNRESERVED_HEX = "0123456789ABCDEF"
+    private const val MAX_GLOBAL_HTTP_REQUESTS = 4
+    private const val MAX_HOST_HTTP_REQUESTS = 2
+    private val globalHttpSemaphore = Semaphore(MAX_GLOBAL_HTTP_REQUESTS)
+    private val hostHttpSemaphores = ConcurrentHashMap<String, Semaphore>()
+
+    private fun hostSemaphore(cleanHost: String, port: Int): Semaphore =
+        hostHttpSemaphores.computeIfAbsent("$cleanHost:$port") { Semaphore(MAX_HOST_HTTP_REQUESTS) }
 
     private val TEMP_C_REGEX = Regex(
         """CPU:\s*(-?\d+)\s*(?:°|&deg;|&#176;|\uFFFD)?\s*C.*?RSX:\s*(-?\d+)\s*(?:°|&deg;|&#176;|\uFFFD)?\s*C""",
@@ -156,6 +182,27 @@ object ConsoleWebmanClient {
     private val EDITION_LITE_REGEX = Regex("""\[Lite\]""", RegexOption.IGNORE_CASE)
     private val USER_FOOTER_REGEX = Regex("""Simple Web Server[^<\n]*\[USER\]""", RegexOption.IGNORE_CASE)
     private val HTML_TAG_REGEX = Regex("""<[^>]+>""")
+    private val FAN_MODE_SLICE_REGEX = Regex(
+        """CPU:\s*-?\d+\s*(?:°|&deg;|&#176;|\uFFFD)?\s*[CF]\s*(.*?)<br>\s*RSX:""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val FAN_LINK_REGEX = Regex(
+        """href="/cpursx\.ps3\?mode"[^>]*>(.*?)</a>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val FAN_SPEED_REGEX = Regex("""(\d+)\s*%\s*\(0x([0-9A-Fa-f]+)\)""")
+    private val FAN_SLIDER_REGEX = Regex("""<input\s+type="range"\s+value="(\d+)"""", RegexOption.IGNORE_CASE)
+    private val MODE_DYNAMIC_REGEX = Regex("""MAX:\s*(\d+)""", RegexOption.IGNORE_CASE)
+    private val MODE_MANUAL_REGEX = Regex("""\[FAN:\s*(\d+)\s*%""", RegexOption.IGNORE_CASE)
+    private val MEM_KB_REGEX = Regex("""MEM:\s*([\d.,'\s\u00A0]+?)\s*KB""", RegexOption.IGNORE_CASE)
+    private val HDD_FREE_REGEX = Regex("""href="/dev_hdd0"[^>]*>\s*HDD:\s*([^<]+)</a>""", RegexOption.IGNORE_CASE)
+    private val UPTIME_REGEX = Regex(
+        """<label\s+title="Startup">.*?</label>\s*([^<]+)</a>""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+    )
+    private val FIRMWARE_REGEX = Regex("""href="/setup\.ps3">([^<]*)<br>""", RegexOption.IGNORE_CASE)
+    private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
+    private val SAFE_FW_TOKEN_REGEX = Regex("""^[0-9]+(?:\.[0-9]+)*[A-Za-z]?$|^CEX$|^DEX$|^PEX$|^D-PEX$|^CFW$|^OFW$|^HFW$|^HEN$|^Cobra$|^Mamba$|^Beta$|^Lite$|^Full$|^NAND$|^NOR$""", RegexOption.IGNORE_CASE)
 
     fun sanitizeHost(raw: String): String {
         val cleaned = raw.trim()
@@ -330,6 +377,38 @@ object ConsoleWebmanClient {
         val hasVersionFooter = VERSION_FOOTER_REGEX.containsMatchIn(body) || "simple web server" in body.lowercase()
         val isAdmin = hasVersionFooter && !USER_FOOTER_REGEX.containsMatchIn(body)
 
+        val modeText = FAN_MODE_SLICE_REGEX.find(body)?.groupValues?.getOrNull(1).orEmpty()
+        var fanTarget: Int? = null
+        val fanMode: ConsoleFanMode? = when {
+            modeText.contains("2 Mode", ignoreCase = true) -> ConsoleFanMode.LEGACY
+            modeText.contains("(AUTO)", ignoreCase = true) -> ConsoleFanMode.AUTO
+            MODE_DYNAMIC_REGEX.containsMatchIn(modeText) -> {
+                fanTarget = MODE_DYNAMIC_REGEX.find(modeText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ConsoleFanMode.DYNAMIC
+            }
+            MODE_MANUAL_REGEX.containsMatchIn(modeText) -> {
+                fanTarget = MODE_MANUAL_REGEX.find(modeText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                ConsoleFanMode.MANUAL
+            }
+            modeText.contains("SYSCON", ignoreCase = true) -> ConsoleFanMode.SYSCON
+            else -> null
+        }
+        if (fanMode == ConsoleFanMode.MANUAL && fanTarget == null) {
+            fanTarget = FAN_SLIDER_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+
+        val fanLinkText = FAN_LINK_REGEX.find(body)?.groupValues?.getOrNull(1).orEmpty()
+        val fanPercent = FAN_SPEED_REGEX.find(fanLinkText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            ?: FAN_SPEED_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val freeRamKb = MEM_KB_REGEX.find(body)?.groupValues?.getOrNull(1)
+            ?.filter { it.isDigit() }?.toLongOrNull()
+        val freeHddText = HDD_FREE_REGEX.find(body)?.groupValues?.getOrNull(1)
+            ?.let(::stripSimpleHtml)?.takeIf { it.isNotBlank() }
+        val uptime = UPTIME_REGEX.find(body)?.groupValues?.getOrNull(1)
+            ?.let(::stripSimpleHtml)?.takeIf { it.isNotBlank() }
+        val firmware = FIRMWARE_REGEX.find(body)?.groupValues?.getOrNull(1)
+            ?.let(::sanitizeFirmwareText)?.takeIf { it.isNotBlank() }
+
         return ConsoleProbeResult(
             host = host,
             port = port,
@@ -338,6 +417,13 @@ object ConsoleWebmanClient {
             rsxTempC = rsx,
             isAdmin = isAdmin,
             isLiteEdition = isLite,
+            fanPercent = fanPercent,
+            fanMode = fanMode,
+            fanTargetValue = fanTarget,
+            freeHddText = freeHddText,
+            freeRamKb = freeRamKb,
+            uptime = uptime,
+            firmware = firmware,
         )
     }
 
@@ -541,7 +627,7 @@ object ConsoleWebmanClient {
         connectTimeoutMs: Int,
         readTimeoutMs: Int,
         maxBytes: Int,
-    ): ByteArray = withContext(Dispatchers.IO) {
+    ): ByteArray {
         val cleanHost = sanitizeHost(host)
         if (cleanHost.isEmpty() || port !in 1..65535) {
             throw ConsoleWebmanException.InvalidAddress(host.ifBlank { trMsg("desconhecido", "unknown") })
@@ -553,64 +639,99 @@ object ConsoleWebmanClient {
         }.getOrElse {
             throw ConsoleWebmanException.InvalidAddress(cleanHost)
         }
-        var connection: HttpURLConnection? = null
-        try {
-            connection = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = connectTimeoutMs
-                readTimeout = readTimeoutMs
-                useCaches = false
-                instanceFollowRedirects = false
-                if (forceClose || !normalized.startsWith("/dev_")) {
-                    setRequestProperty("Connection", "close")
+        return globalHttpSemaphore.withPermit {
+            hostSemaphore(cleanHost, port).withPermit {
+                coroutineScope {
+                    val connRef = AtomicReference<HttpURLConnection?>(null)
+                    val cancelled = AtomicBoolean(false)
+                    val cancelWatcher = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            cancelled.set(true)
+                            runCatching { connRef.getAndSet(null)?.disconnect() }
+                        }
+                    }
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val connection = (url.openConnection() as HttpURLConnection).apply {
+                                requestMethod = "GET"
+                                connectTimeout = connectTimeoutMs
+                                readTimeout = readTimeoutMs
+                                useCaches = false
+                                instanceFollowRedirects = false
+                                if (forceClose || !normalized.startsWith("/dev_")) {
+                                    setRequestProperty("Connection", "close")
+                                }
+                            }
+                            connRef.set(connection)
+                            if (cancelled.get()) {
+                                runCatching { connRef.getAndSet(null)?.disconnect() }
+                                throw CancellationException("HTTP request cancelled")
+                            }
+                            ensureActive()
+                            val code = connection.responseCode
+                            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+                            val bytes = stream?.use { readLimited(it, maxBytes) { ensureActive() } } ?: ByteArray(0)
+                            when (code) {
+                                in 200..299 -> bytes
+                                400 -> {
+                                    val clean = stripSimpleHtml(String(bytes, Charsets.UTF_8))
+                                    val adminDisabled = clean.lineSequence().any { line ->
+                                        val status = line.trim().trimEnd('!', '.')
+                                        status.equals("ADMIN Disabled", ignoreCase = true) ||
+                                            status.equals("ADMIN Desativado", ignoreCase = true) ||
+                                            status.equals("ERROR ADMIN Disabled", ignoreCase = true) ||
+                                            status.equals("ERRO ADMIN Desativado", ignoreCase = true)
+                                    }
+                                    if (adminDisabled) throw ConsoleWebmanException.AdminRequired()
+                                    if (clean.isNotBlank()) {
+                                        throw ConsoleWebmanException.BadResponse(
+                                            trMsg("O console recusou o comando.", "The console rejected the command."),
+                                            serverDetail = clean.take(180),
+                                        )
+                                    }
+                                    throw ConsoleWebmanException.Http(400)
+                                }
+                                403 -> throw ConsoleWebmanException.Forbidden()
+                                404 -> throw ConsoleWebmanException.NotFound(normalized)
+                                503 -> throw ConsoleWebmanException.Busy()
+                                else -> throw ConsoleWebmanException.Http(code)
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: ConsoleWebmanException) {
+                        if (cancelled.get()) throw CancellationException("HTTP request cancelled", e)
+                        ensureActive()
+                        throw e
+                    } catch (e: IOException) {
+                        if (cancelled.get()) throw CancellationException("HTTP request cancelled", e)
+                        ensureActive()
+                        throw mapIoException(e)
+                    } finally {
+                        val activeConn = connRef.getAndSet(null)
+                        cancelWatcher.cancel()
+                        runCatching { activeConn?.disconnect() }
+                    }
                 }
             }
-            val code = connection.responseCode
-            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
-            val bytes = stream?.use { readLimited(it, maxBytes) } ?: ByteArray(0)
-            when (code) {
-                in 200..299 -> bytes
-                400 -> {
-                    val clean = stripSimpleHtml(String(bytes, Charsets.UTF_8))
-                    val adminDisabled = clean.lineSequence().any { line ->
-                        val status = line.trim().trimEnd('!', '.')
-                        status.equals("ADMIN Disabled", ignoreCase = true) ||
-                            status.equals("ADMIN Desativado", ignoreCase = true) ||
-                            status.equals("ERROR ADMIN Disabled", ignoreCase = true) ||
-                            status.equals("ERRO ADMIN Desativado", ignoreCase = true)
-                    }
-                    if (adminDisabled) throw ConsoleWebmanException.AdminRequired()
-                    if (clean.isNotBlank()) {
-                        throw ConsoleWebmanException.BadResponse(
-                            trMsg("O console recusou o comando.", "The console rejected the command."),
-                            serverDetail = clean.take(180),
-                        )
-                    }
-                    throw ConsoleWebmanException.Http(400)
-                }
-                403 -> throw ConsoleWebmanException.Forbidden()
-                404 -> throw ConsoleWebmanException.NotFound(normalized)
-                503 -> throw ConsoleWebmanException.Busy()
-                else -> throw ConsoleWebmanException.Http(code)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: ConsoleWebmanException) {
-            throw e
-        } catch (e: IOException) {
-            throw mapIoException(e)
-        } finally {
-            runCatching { connection?.disconnect() }
         }
     }
 
-    private fun readLimited(stream: java.io.InputStream, maxBytes: Int): ByteArray {
+    private inline fun readLimited(
+        stream: java.io.InputStream,
+        maxBytes: Int,
+        checkActive: () -> Unit = {},
+    ): ByteArray {
         val out = ByteArrayOutputStream(minOf(8192, maxBytes))
         val buf = ByteArray(4096)
         var total = 0
         while (total < maxBytes) {
+            checkActive()
             val read = stream.read(buf, 0, minOf(buf.size, maxBytes - total))
             if (read <= 0) break
+            checkActive()
             out.write(buf, 0, read)
             total += read
         }
@@ -639,6 +760,19 @@ object ConsoleWebmanClient {
 
     private fun isTransientXmbError(e: ConsoleWebmanException): Boolean =
         e is ConsoleWebmanException.Busy || e is ConsoleWebmanException.Network || e is ConsoleWebmanException.Timeout
+
+    private fun sanitizeFirmwareText(raw: String): String {
+        var cleaned = stripSimpleHtml(raw).replace('\u00A0', ' ')
+        val colon = cleaned.indexOf(':')
+        if (colon in 0..20) {
+            cleaned = cleaned.substring(colon + 1)
+        }
+        val tokens = cleaned.split(WHITESPACE_RUN_REGEX)
+            .map { it.trim(',', ';', '(', ')') }
+            .filter { it.isNotBlank() && SAFE_FW_TOKEN_REGEX.matches(it) }
+            .filterNot { it.equals("NAND", ignoreCase = true) || it.equals("NOR", ignoreCase = true) }
+        return tokens.joinToString(" ").trim()
+    }
 
     private fun stripSimpleHtml(raw: String): String =
         HTML_TAG_REGEX.replace(raw, " ")

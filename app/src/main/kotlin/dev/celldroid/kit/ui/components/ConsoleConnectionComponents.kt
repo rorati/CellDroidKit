@@ -5,6 +5,7 @@ import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -24,16 +25,27 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Air
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Schedule
+import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
@@ -46,14 +58,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -62,17 +78,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import dev.celldroid.core.net.ConsoleFanMode
+import dev.celldroid.core.net.ConsoleProbeResult
 import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
+import java.util.Locale
+import kotlinx.coroutines.delay
 
 /**
  * Chip clicável da barra superior espelhando exatamente o `ConsoleSelectorChip` do wMANdroid.
@@ -112,7 +138,7 @@ fun ConsoleSelectorChip(
     val reducedMotion = rememberReducedMotion()
     val animatedDotColor by animateColorAsState(
         targetValue = targetDotColor,
-        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+        animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.fastEffectsSpec(),
         label = "consoleSelectorDotColor",
     )
     val dotAlpha = if (isBusy && !reducedMotion) {
@@ -158,6 +184,7 @@ fun ConsoleSelectorChip(
                 style = MaterialTheme.typography.labelLarge,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clearAndSetSemantics {},
             )
         },
         trailingIcon = {
@@ -372,42 +399,457 @@ fun ConsoleSwitcherSheet(
         }
     }
 
-    consolePendingDeletion?.let { target ->
-        val displayName = target.name.ifBlank { target.host }
-        AlertDialog(
-            onDismissRequest = { consolePendingDeletion = null },
-            icon = {
-                Icon(
-                    imageVector = Icons.Rounded.Warning,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error,
-                )
-            },
-            title = { Text(stringResource(R.string.console_sheet_remove_title)) },
-            text = { Text(stringResource(R.string.console_sheet_remove_message, displayName)) },
-            confirmButton = {
-                Button(
-                    onClick = {
+    val heldDeleteTarget = rememberHeldValue(consolePendingDeletion != null, consolePendingDeletion)
+    CellDroidAnimatedDialog(
+        visible = consolePendingDeletion != null && heldDeleteTarget != null,
+        onDismissRequest = { consolePendingDeletion = null },
+        useWindowDialog = true,
+        icon = {
+            Icon(
+                imageVector = Icons.Rounded.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+            )
+        },
+        title = { Text(stringResource(R.string.console_sheet_remove_title)) },
+        text = {
+            val target = heldDeleteTarget ?: return@CellDroidAnimatedDialog
+            val displayName = target.name.ifBlank { target.host }
+            Text(stringResource(R.string.console_sheet_remove_message, displayName))
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val target = heldDeleteTarget
+                    if (target != null) {
                         onDelete(target)
-                        consolePendingDeletion = null
+                    }
+                    consolePendingDeletion = null
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = MaterialTheme.colorScheme.error,
+                    contentColor = MaterialTheme.colorScheme.onError,
+                ),
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_remove))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { consolePendingDeletion = null },
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+/**
+ * Folha modal com status em tempo real do Console conectado (polling de 5s apenas aberta e RESUMED).
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun ConsoleStatusBottomSheet(
+    connected: ConsoleConnectionState.Connected,
+    wmanInstalled: Boolean,
+    onRefresh: suspend () -> Result<ConsoleProbeResult>,
+    onDisconnect: () -> Unit,
+    onSwitchConsole: () -> Unit,
+    onOpenInWman: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scheme = MaterialTheme.colorScheme
+    val isDark = scheme.surface.luminance() < 0.5f
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isRefreshing by remember { mutableStateOf(false) }
+    var hasRefreshError by remember { mutableStateOf(false) }
+    var retryNonce by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(lifecycleOwner, connected.host, connected.port, retryNonce) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                isRefreshing = true
+                val res = onRefresh()
+                isRefreshing = false
+                hasRefreshError = res.isFailure
+                delay(5_000L)
+            }
+        }
+    }
+
+    val endpoint = if (connected.port == ConsoleProfile.DEFAULT_PORT) {
+        connected.host
+    } else {
+        "${connected.host}:${connected.port}"
+    }
+    val subtitle = buildString {
+        append(endpoint)
+        if (!connected.webmanVersion.isNullOrBlank()) {
+            append(" · webMAN MOD ")
+            append(connected.webmanVersion)
+        }
+        if (connected.isLiteEdition) {
+            append(" (Lite)")
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = MaterialTheme.shapes.extraLarge,
+        containerColor = scheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = MdSpacing.md)
+                .padding(bottom = MdSpacing.lg),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(12.dp)
+                        .clip(CircleShape)
+                        .background(if (isDark) Color(0xFF22C55E) else Color(0xFF16A34A)),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = connected.name.ifBlank { connected.host },
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (isRefreshing) {
+                    LoadingIndicator(modifier = Modifier.size(24.dp))
+                }
+            }
+
+            if (hasRefreshError) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = scheme.errorContainer,
+                    contentColor = scheme.onErrorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.console_status_refresh_failed),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { retryNonce++ },
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(stringResource(R.string.console_status_retry))
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+            ) {
+                ConsoleTempCard(
+                    label = stringResource(R.string.console_status_cpu),
+                    tempC = connected.cpuTempC,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f),
+                )
+                ConsoleTempCard(
+                    label = stringResource(R.string.console_status_rsx),
+                    tempC = connected.rsxTempC,
+                    isDark = isDark,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            val fanText = formatFanSummary(connected.fanPercent, connected.fanMode, connected.fanTargetValue)
+            val memText = connected.freeRamKb?.let(::formatRamKb)
+            val hddDisplay = connected.freeHddText?.trim()?.let { raw ->
+                if (raw.endsWith(" free", ignoreCase = true)) raw.dropLast(5).trim() else raw
+            }?.takeIf { it.isNotEmpty() }
+            val uptimeDisplay = connected.uptime?.trim()?.let { raw ->
+                if (raw.startsWith("Up ", ignoreCase = true)) raw.drop(3).trim() else raw
+            }?.takeIf { it.isNotEmpty() }
+            val hasDetails = fanText != null ||
+                hddDisplay != null ||
+                memText != null ||
+                uptimeDisplay != null ||
+                !connected.firmware.isNullOrBlank()
+
+            if (hasDetails) {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = scheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                    ) {
+                        if (fanText != null) {
+                            ConsoleStatusDetailRow(
+                                icon = Icons.Rounded.Air,
+                                label = stringResource(R.string.console_status_fan),
+                                value = fanText,
+                            )
+                        }
+                        if (hddDisplay != null) {
+                            ConsoleStatusDetailRow(
+                                icon = Icons.Rounded.Storage,
+                                label = stringResource(R.string.console_status_hdd),
+                                value = hddDisplay,
+                            )
+                        }
+                        if (memText != null) {
+                            ConsoleStatusDetailRow(
+                                icon = Icons.Rounded.Memory,
+                                label = stringResource(R.string.console_status_ram),
+                                value = memText,
+                            )
+                        }
+                        if (uptimeDisplay != null) {
+                            ConsoleStatusDetailRow(
+                                icon = Icons.Rounded.Schedule,
+                                label = stringResource(R.string.console_status_uptime),
+                                value = uptimeDisplay,
+                            )
+                        }
+                        if (!connected.firmware.isNullOrBlank()) {
+                            ConsoleStatusDetailRow(
+                                icon = Icons.Rounded.Verified,
+                                label = stringResource(R.string.console_status_firmware),
+                                value = connected.firmware,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
+                FilledTonalButton(
+                    onClick = {
+                        onDismiss()
+                        onSwitchConsole()
                     },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.error,
-                        contentColor = MaterialTheme.colorScheme.onError,
-                    ),
                     shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = MdSpacing.minTouchTarget),
                 ) {
-                    Text(stringResource(R.string.action_remove))
+                    Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.sm))
+                    Text(stringResource(R.string.console_status_switch))
                 }
-            },
-            dismissButton = {
+                if (wmanInstalled) {
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenInWman()
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = MdSpacing.minTouchTarget),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(MdSpacing.sm))
+                        Text(stringResource(R.string.console_status_open_wman))
+                    }
+                }
                 TextButton(
-                    onClick = { consolePendingDeletion = null },
+                    onClick = {
+                        onDismiss()
+                        onDisconnect()
+                    },
                     shapes = ButtonDefaults.shapes(),
+                    colors = ButtonDefaults.textButtonColors(contentColor = scheme.error),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = MdSpacing.minTouchTarget),
                 ) {
-                    Text(stringResource(R.string.action_cancel))
+                    Icon(Icons.Rounded.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.sm))
+                    Text(stringResource(R.string.console_status_disconnect))
                 }
-            },
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConsoleTempCard(
+    label: String,
+    tempC: Int?,
+    isDark: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val accentColor = when {
+        tempC == null -> scheme.onSurfaceVariant
+        tempC < 65 -> if (isDark) Color(0xFF4ADE80) else Color(0xFF166534)
+        tempC <= 74 -> if (isDark) Color(0xFFFBBF24) else Color(0xFF92400E)
+        else -> if (isDark) Color(0xFFFCA5A5) else Color(0xFFB91C1C)
+    }
+    val rangeLabel = when {
+        tempC == null -> stringResource(R.string.console_status_unavailable)
+        tempC < 65 -> stringResource(R.string.console_status_temp_normal)
+        tempC <= 74 -> stringResource(R.string.console_status_temp_warm)
+        else -> stringResource(R.string.console_status_temp_hot)
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = if (tempC != null) accentColor.copy(alpha = if (isDark) 0.14f else 0.10f) else scheme.surfaceContainer,
+        modifier = modifier,
+    ) {
+        Column(
+            modifier = Modifier.padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Thermostat,
+                    contentDescription = null,
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = if (tempC != null) "${tempC}°C" else "--",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                color = accentColor,
+            )
+            Text(
+                text = rangeLabel,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = accentColor,
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConsoleStatusDetailRow(
+    icon: ImageVector,
+    label: String,
+    value: String,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(18.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
     }
 }
+
+@Composable
+private fun formatFanSummary(
+    fanPercent: Int?,
+    fanMode: ConsoleFanMode?,
+    fanTarget: Int?,
+): String? {
+    val modeLabel = when (fanMode) {
+        ConsoleFanMode.DYNAMIC -> if (fanTarget != null) {
+            stringResource(R.string.console_status_fan_dynamic_target, fanTarget)
+        } else {
+            stringResource(R.string.console_status_fan_dynamic)
+        }
+        ConsoleFanMode.MANUAL -> if (fanTarget != null) {
+            stringResource(R.string.console_status_fan_manual_target, fanTarget)
+        } else {
+            stringResource(R.string.console_status_fan_manual)
+        }
+        ConsoleFanMode.AUTO -> stringResource(R.string.console_status_fan_auto)
+        ConsoleFanMode.SYSCON -> stringResource(R.string.console_status_fan_syscon)
+        ConsoleFanMode.LEGACY -> stringResource(R.string.console_status_fan_legacy)
+        null -> null
+    }
+    return when {
+        fanPercent != null && modeLabel != null -> "$fanPercent% · $modeLabel"
+        fanPercent != null -> "$fanPercent%"
+        modeLabel != null -> modeLabel
+        else -> null
+    }
+}
+
+private fun formatRamKb(kb: Long): String =
+    if (kb >= 1024L) {
+        String.format(Locale.US, "%.1f MB", kb / 1024.0)
+    } else {
+        "$kb KB"
+    }

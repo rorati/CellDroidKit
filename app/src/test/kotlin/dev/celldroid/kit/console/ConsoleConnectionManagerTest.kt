@@ -1,13 +1,18 @@
 package dev.celldroid.kit.console
 
+import dev.celldroid.core.net.ConsoleFanMode
 import dev.celldroid.core.net.ConsoleProbeResult
 import dev.celldroid.core.net.ConsoleWebmanException
 import dev.celldroid.kit.model.ConsoleProfile
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -341,6 +346,408 @@ class ConsoleConnectionManagerTest {
                 offlineOnly.state.first { it is ConsoleConnectionState.Offline }
             } as ConsoleConnectionState.Offline
             assertEquals("192.168.1.10", offline.host)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun disconnectManuallyStopsPollingAndRefreshStatusOnceUpdatesExtendedFields() = runBlocking {
+        val probeCalls = AtomicInteger(0)
+        val shouldFail = AtomicBoolean(false)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val profile = ConsoleProfile(id = "c1", name = "Sala", host = "192.168.1.55", port = 80, isActive = true)
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { host, port ->
+                    probeCalls.incrementAndGet()
+                    if (shouldFail.get()) {
+                        Result.failure(ConsoleWebmanException.Timeout())
+                    } else {
+                        Result.success(
+                            ConsoleProbeResult(
+                                host = host,
+                                port = port,
+                                webmanVersion = "1.47.50",
+                                cpuTempC = 64,
+                                rsxTempC = 70,
+                                fanPercent = 38,
+                                fanMode = ConsoleFanMode.DYNAMIC,
+                                fanTargetValue = 68,
+                                freeHddText = "120 GB free",
+                                freeRamKb = 98_304L,
+                                uptime = "0d 00:45:10",
+                                firmware = "4.91 CEX Cobra 8.5",
+                            ),
+                        )
+                    }
+                },
+                discoverFn = { null },
+                pollIntervalMs = 20_000L,
+            )
+
+            manager.selectProfile(profile)
+            val initial = withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            } as ConsoleConnectionState.Connected
+            assertEquals(38, initial.fanPercent)
+            assertEquals("120 GB free", initial.freeHddText)
+            assertEquals("4.91 CEX Cobra 8.5", initial.firmware)
+
+            shouldFail.set(true)
+            val failedRefresh = manager.refreshStatusOnce(profile)
+            assertTrue(failedRefresh.isFailure)
+            assertTrue(manager.state.value is ConsoleConnectionState.Connected)
+
+            shouldFail.set(false)
+            val okRefresh = manager.refreshStatusOnce(profile)
+            assertTrue(okRefresh.isSuccess)
+            assertEquals(98_304L, (manager.state.value as ConsoleConnectionState.Connected).freeRamKb)
+
+            manager.disconnectManually()
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            val countAfterDisconnect = probeCalls.get()
+            manager.onForeground(profile, wmanInstalled = false) {}
+            delay(60L)
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            assertEquals(countAfterDisconnect, probeCalls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun autoDiscoveryOnDifferentHostNeverLeaksSavedAdminPassword() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val leakedPassword = AtomicReference<String?>(null)
+            val saved = ConsoleProfile(
+                id = "saved-secret",
+                name = "Principal",
+                host = "192.168.1.10",
+                port = 80,
+                adminPassword = "super-secret-admin-pw",
+                isActive = true,
+            )
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { _, _ -> Result.failure(ConsoleWebmanException.Offline()) },
+                deviceNameFn = { _, _, pwd ->
+                    leakedPassword.set(pwd)
+                    "Outro Console"
+                },
+                discoverFn = { port -> ConsoleProbeResult("192.168.1.88", port, "1.47.50", 50, 55) },
+                pollIntervalMs = 5_000L,
+            )
+
+            var discovered: ConsoleProfile? = null
+            manager.onForeground(
+                activeProfile = saved,
+                wmanInstalled = false,
+                onAutoDiscoveredConsole = { discovered = it },
+            )
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+            assertEquals("", leakedPassword.get())
+            assertEquals("", discovered?.adminPassword)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun statusSheetOpenSkipsOfflineTransitionAndRefreshStatusRecoversPolling() = runBlocking {
+        val probeCalls = AtomicInteger(0)
+        val shouldFail = AtomicBoolean(false)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val profile = ConsoleProfile(id = "c-sheet", name = "Sala", host = "192.168.1.44", port = 80, isActive = true)
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { host, port ->
+                    probeCalls.incrementAndGet()
+                    if (shouldFail.get()) {
+                        Result.failure(ConsoleWebmanException.Timeout())
+                    } else {
+                        Result.success(ConsoleProbeResult(host, port, "1.47.50", 57, 61))
+                    }
+                },
+                discoverFn = { null },
+                pollIntervalMs = 25L,
+            )
+
+            manager.selectProfile(profile)
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+
+            manager.setStatusSheetOpen(true)
+            shouldFail.set(true)
+            delay(90L)
+            assertTrue(manager.state.value is ConsoleConnectionState.Connected)
+
+            manager.setStatusSheetOpen(false)
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Offline }
+            }
+
+            shouldFail.set(false)
+            val recovered = manager.refreshStatusOnce(profile)
+            assertTrue(recovered.isSuccess)
+            assertTrue(manager.state.value is ConsoleConnectionState.Connected)
+            val callsAfterRecovery = probeCalls.get()
+            delay(80L)
+            assertTrue(probeCalls.get() > callsAfterRecovery)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun connectedEventsDeduplicateAcrossForegroundResumesAndSuspendPreventsLateRace() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val profile = ConsoleProfile(id = "c-dedup", name = "Sala", host = "192.168.1.33", port = 80, isActive = true)
+            val events = CopyOnWriteArrayList<ConsoleConnectionState.Connected>()
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { host, port -> Result.success(ConsoleProbeResult(host, port, "1.47.50", 52, 57)) },
+                discoverFn = { null },
+                pollIntervalMs = 5_000L,
+            )
+            val collectJob = scope.launch {
+                manager.connectedEvents.collect { events += it }
+            }
+            delay(20L)
+
+            manager.onForeground(profile, wmanInstalled = false) {}
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+            delay(30L)
+            assertEquals(1, events.size)
+
+            manager.suspendForBackground()
+            manager.onForeground(profile, wmanInstalled = false) {}
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+            delay(30L)
+            assertEquals(1, events.size)
+
+            manager.disconnectManually()
+            manager.selectProfile(profile)
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+            delay(30L)
+            assertEquals(2, events.size)
+            collectJob.cancel()
+
+            // Race check: suspendForBackground while probe is in flight must stay Disconnected
+            val probeEntered = CompletableDeferred<Unit>()
+            val releaseProbe = CompletableDeferred<Unit>()
+            val racingManager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { host, port ->
+                    probeEntered.complete(Unit)
+                    releaseProbe.await()
+                    Result.success(ConsoleProbeResult(host, port, "1.47.50", 52, 57))
+                },
+                discoverFn = { null },
+                pollIntervalMs = 5_000L,
+            )
+            racingManager.selectProfile(profile)
+            withTimeout(2_000L) { probeEntered.await() }
+            racingManager.suspendForBackground()
+            assertEquals(ConsoleConnectionState.Disconnected, racingManager.state.value)
+            releaseProbe.complete(Unit)
+            delay(60L)
+            assertEquals(ConsoleConnectionState.Disconnected, racingManager.state.value)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun refreshStatusOnceIgnoresStaleGenerationAndFailedPingPreservesActivePolling() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val profile1 = ConsoleProfile(id = "c-first", name = "Sala", host = "192.168.1.10", port = 80, isActive = true)
+            val profile2 = ConsoleProfile(id = "c-second", name = "Quarto", host = "192.168.1.20", port = 80, isActive = false)
+            val unreachable = ConsoleProfile(id = "c-dead", name = "Inativo", host = "192.168.1.99", port = 80, isActive = false)
+
+            val gateProfile1Refresh = AtomicBoolean(false)
+            val refreshEntered = CompletableDeferred<Unit>()
+            val releaseRefresh = CompletableDeferred<Unit>()
+            val nextProfile2Poll = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                pingFn = { host, _ ->
+                    if (host == unreachable.host) {
+                        Result.failure(ConsoleWebmanException.Offline())
+                    } else {
+                        Result.success(Unit)
+                    }
+                },
+                probeFn = { host, port ->
+                    if (host == profile1.host && gateProfile1Refresh.get()) {
+                        refreshEntered.complete(Unit)
+                        releaseRefresh.await()
+                        Result.success(ConsoleProbeResult(host, port, "1.47.50", 69, 71))
+                    } else {
+                        if (host == profile2.host) {
+                            nextProfile2Poll.get()?.complete(Unit)
+                        }
+                        Result.success(ConsoleProbeResult(host, port, "1.47.50", 51, 56))
+                    }
+                },
+                discoverFn = { null },
+                pollIntervalMs = 25L,
+            )
+
+            manager.selectProfile(profile1)
+            withTimeout(2_000L) {
+                manager.state.first { (it as? ConsoleConnectionState.Connected)?.host == profile1.host }
+            }
+
+            // Start refreshStatusOnce for profile1, then switch to profile2 before probeFn returns.
+            gateProfile1Refresh.set(true)
+            val staleRefresh = async { manager.refreshStatusOnce(profile1) }
+            withTimeout(2_000L) { refreshEntered.await() }
+
+            manager.selectProfile(profile2)
+            withTimeout(2_000L) {
+                manager.state.first { (it as? ConsoleConnectionState.Connected)?.host == profile2.host }
+            }
+
+            releaseRefresh.complete(Unit)
+            assertTrue(staleRefresh.await().isSuccess)
+            val afterStale = manager.state.value as ConsoleConnectionState.Connected
+            assertEquals(profile2.id, afterStale.profileId)
+            assertEquals(profile2.host, afterStale.host)
+
+            // Failed ping in testAndConnectProfile must NOT cancel profile2's connection or polling loop.
+            val failedConnect = manager.testAndConnectProfile(
+                initialProfile = unreachable,
+                readDeviceNameWhenBlank = true,
+                notifyMessage = "",
+                onStageChange = {},
+                onPersistConsole = {},
+            )
+            assertTrue(failedConnect.isFailure)
+            val stillConnected = manager.state.value as ConsoleConnectionState.Connected
+            assertEquals(profile2.id, stillConnected.profileId)
+            assertEquals(profile2.host, stillConnected.host)
+
+            val pollLatch = CompletableDeferred<Unit>()
+            nextProfile2Poll.set(pollLatch)
+            withTimeout(2_000L) {
+                pollLatch.await()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun latePingFinishingAfterDisconnectOrProfileSwitchNeverOverridesState() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val slowProfile = ConsoleProfile(id = "c-slow", name = "Lento", host = "192.168.1.77", port = 80, isActive = false)
+            val newerProfile = ConsoleProfile(id = "c-newer", name = "Novo", host = "192.168.1.22", port = 80, isActive = true)
+
+            val pingEnteredRef = AtomicReference(CompletableDeferred<Unit>())
+            val releasePingRef = AtomicReference(CompletableDeferred<Unit>())
+            val newerPollLatchRef = AtomicReference<CompletableDeferred<Unit>?>(null)
+            val slowProbeCalls = AtomicInteger(0)
+            val persistedIds = CopyOnWriteArrayList<String>()
+
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                pingFn = { host, _ ->
+                    if (host == slowProfile.host) {
+                        pingEnteredRef.get().complete(Unit)
+                        releasePingRef.get().await()
+                    }
+                    Result.success(Unit)
+                },
+                probeFn = { host, port ->
+                    if (host == slowProfile.host) slowProbeCalls.incrementAndGet()
+                    if (host == newerProfile.host) newerPollLatchRef.get()?.complete(Unit)
+                    Result.success(ConsoleProbeResult(host, port, "1.47.50", 53, 58))
+                },
+                discoverFn = { null },
+                pollIntervalMs = 25L,
+            )
+
+            // 1) Late ping finishing after disconnectManually() must NOT reconnect or clear manualDisconnected.
+            val slowConnect1 = async {
+                manager.testAndConnectProfile(
+                    initialProfile = slowProfile,
+                    readDeviceNameWhenBlank = false,
+                    notifyMessage = "",
+                    onStageChange = {},
+                    onPersistConsole = { persistedIds += it.id },
+                )
+            }
+            withTimeout(2_000L) { pingEnteredRef.get().await() }
+            manager.disconnectManually()
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+
+            releasePingRef.get().complete(Unit)
+            assertTrue(slowConnect1.await().isFailure)
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            assertTrue(persistedIds.isEmpty())
+            assertEquals(0, slowProbeCalls.get())
+
+            // Proves manualDisconnected remained true (onForeground is a no-op while manually disconnected).
+            manager.onForeground(slowProfile, wmanInstalled = false) {}
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            assertEquals(0, slowProbeCalls.get())
+
+            // 2) Late ping finishing after selectProfile(newerProfile) must NOT cancel newerProfile's polling.
+            pingEnteredRef.set(CompletableDeferred())
+            releasePingRef.set(CompletableDeferred())
+            val slowConnect2 = async {
+                manager.testAndConnectProfile(
+                    initialProfile = slowProfile,
+                    readDeviceNameWhenBlank = false,
+                    notifyMessage = "",
+                    onStageChange = {},
+                    onPersistConsole = { persistedIds += it.id },
+                )
+            }
+            withTimeout(2_000L) { pingEnteredRef.get().await() }
+
+            manager.selectProfile(newerProfile)
+            withTimeout(2_000L) {
+                manager.state.first { (it as? ConsoleConnectionState.Connected)?.host == newerProfile.host }
+            }
+
+            releasePingRef.get().complete(Unit)
+            assertTrue(slowConnect2.await().isFailure)
+            val activeState = manager.state.value as ConsoleConnectionState.Connected
+            assertEquals(newerProfile.id, activeState.profileId)
+            assertEquals(newerProfile.host, activeState.host)
+            assertTrue(persistedIds.isEmpty())
+            assertEquals(0, slowProbeCalls.get())
+
+            val newerPollLatch = CompletableDeferred<Unit>()
+            newerPollLatchRef.set(newerPollLatch)
+            withTimeout(2_000L) {
+                newerPollLatch.await()
+            }
         } finally {
             scope.cancel()
         }

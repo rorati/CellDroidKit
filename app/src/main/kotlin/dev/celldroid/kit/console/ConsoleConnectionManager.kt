@@ -3,6 +3,7 @@ package dev.celldroid.kit.console
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import dev.celldroid.core.net.ConsoleFanMode
 import dev.celldroid.core.net.ConsoleProbeResult
 import dev.celldroid.core.net.ConsoleWebmanClient
 import dev.celldroid.core.net.ConsoleWebmanException
@@ -47,6 +48,13 @@ sealed interface ConsoleConnectionState {
         val rsxTempC: Int?,
         val isLiteEdition: Boolean = false,
         val autoDetected: Boolean = false,
+        val fanPercent: Int? = null,
+        val fanMode: ConsoleFanMode? = null,
+        val fanTargetValue: Int? = null,
+        val freeHddText: String? = null,
+        val freeRamKb: Long? = null,
+        val uptime: String? = null,
+        val firmware: String? = null,
     ) : ConsoleConnectionState
     data class Offline(
         val host: String,
@@ -128,93 +136,132 @@ class ConsoleConnectionManager(
     private val _connectedEvents = MutableSharedFlow<ConsoleConnectionState.Connected>(extraBufferCapacity = 4)
     val connectedEvents: SharedFlow<ConsoleConnectionState.Connected> = _connectedEvents.asSharedFlow()
 
-    @Volatile
-    private var isInForeground = false
+    private val stateLock = Any()
 
-    @Volatile
+    private var suspendedInBackground = false
+
     private var manualDisconnected = false
 
-    @Volatile
+    private var statusSheetOpen = false
+
     private var activeProfileKey: String? = null
 
+    private var lastNotifiedConnectionKey: String? = null
+
     private var activeJob: Job? = null
+
+    private var stateGeneration: Long = 0L
+
+    private var backgroundSuspendSeq: Long = 0L
+
+    private fun isGenerationActive(gen: Long): Boolean = synchronized(stateLock) {
+        gen == stateGeneration && !suspendedInBackground && !manualDisconnected
+    }
+
+    fun setStatusSheetOpen(open: Boolean) {
+        synchronized(stateLock) {
+            statusSheetOpen = open
+        }
+    }
 
     fun onForeground(
         activeProfile: ConsoleProfile?,
         wmanInstalled: Boolean,
         onAutoDiscoveredConsole: (ConsoleProfile) -> Unit,
     ) {
-        isInForeground = true
-        if (manualDisconnected) return
-
-        activeJob?.cancel()
-        activeJob = scope.launch {
-            var resolvedProfile = activeProfile
-            var connectedResult: ConsoleProbeResult? = null
-            var lastError: Throwable? = null
-            var autoDetected = false
-
+        synchronized(stateLock) {
+            suspendedInBackground = false
+            if (manualDisconnected) return
+            val gen = ++stateGeneration
+            activeJob?.cancel()
             if (activeProfile != null) {
                 activeProfileKey = activeProfile.connectionKey()
                 _state.value = ConsoleConnectionState.Connecting(activeProfile.host, activeProfile.name)
-                val probe = probeFn(activeProfile.host, activeProfile.port)
-                connectedResult = probe.getOrNull()
-                lastError = probe.exceptionOrNull()
             }
+            activeJob = scope.launch {
+                var resolvedProfile = activeProfile
+                var connectedResult: ConsoleProbeResult? = null
+                var lastError: Throwable? = null
+                var autoDetected = false
 
-            if (connectedResult == null && isInForeground) {
-                _state.value = ConsoleConnectionState.Scanning
-                val found = discoverFn(activeProfile?.port ?: ConsoleWebmanClient.DEFAULT_PORT)
-                if (found != null && isInForeground) {
-                    val discoveredProfile = if (
-                        activeProfile != null &&
-                        activeProfile.host == found.host &&
-                        activeProfile.port == found.port
-                    ) {
-                        activeProfile.copy(isActive = true)
-                    } else {
-                        val discoveredName = deviceNameFn(found.host, found.port, activeProfile?.adminPassword.orEmpty())
-                            ?.trim()
-                            ?.takeIf { it.isNotBlank() }
-                            ?: defaultConsoleNameForHost(found.host)
-                        ConsoleProfile(
-                            id = "wifi-${found.host}:${found.port}",
-                            name = discoveredName,
-                            host = found.host,
-                            port = found.port,
-                            adminPassword = activeProfile?.adminPassword.orEmpty(),
-                            isActive = true,
-                        )
+                if (activeProfile != null) {
+                    val probe = probeFn(activeProfile.host, activeProfile.port)
+                    connectedResult = probe.getOrNull()
+                    lastError = probe.exceptionOrNull()
+                }
+
+                if (connectedResult == null && isGenerationActive(gen)) {
+                    synchronized(stateLock) {
+                        if (gen != stateGeneration || suspendedInBackground || manualDisconnected) return@launch
+                        _state.value = ConsoleConnectionState.Scanning
                     }
-                    resolvedProfile = discoveredProfile
-                    connectedResult = found
-                    autoDetected = true
-                    activeProfileKey = discoveredProfile.connectionKey()
-                    onAutoDiscoveredConsole(discoveredProfile)
+                    val found = discoverFn(activeProfile?.port ?: ConsoleWebmanClient.DEFAULT_PORT)
+                    if (found != null && isGenerationActive(gen)) {
+                        val sameAsSaved = activeProfile != null &&
+                            activeProfile.host == found.host &&
+                            activeProfile.port == found.port
+                        val discoveredProfile = if (sameAsSaved) {
+                            activeProfile.copy(isActive = true)
+                        } else {
+                            val discoveredName = deviceNameFn(found.host, found.port, "")
+                                ?.trim()
+                                ?.takeIf { it.isNotBlank() }
+                                ?: defaultConsoleNameForHost(found.host)
+                            ConsoleProfile(
+                                id = "wifi-${found.host}:${found.port}",
+                                name = discoveredName,
+                                host = found.host,
+                                port = found.port,
+                                adminPassword = "",
+                                isActive = true,
+                            )
+                        }
+                        if (!isGenerationActive(gen)) return@launch
+                        resolvedProfile = discoveredProfile
+                        connectedResult = found
+                        autoDetected = true
+                        synchronized(stateLock) {
+                            if (gen != stateGeneration || suspendedInBackground || manualDisconnected) return@launch
+                            activeProfileKey = discoveredProfile.connectionKey()
+                        }
+                        onAutoDiscoveredConsole(discoveredProfile)
+                    }
+                }
+
+                var shouldEmitConnected: ConsoleConnectionState.Connected? = null
+                val finalProfile = resolvedProfile
+                val finalResult = connectedResult
+                synchronized(stateLock) {
+                    if (gen != stateGeneration || suspendedInBackground || manualDisconnected) {
+                        if (suspendedInBackground || manualDisconnected) {
+                            _state.value = ConsoleConnectionState.Disconnected
+                        }
+                        return@launch
+                    }
+                    if (finalResult == null || finalProfile == null) {
+                        _state.value = if (activeProfile != null) {
+                            ConsoleConnectionState.Offline(
+                                host = activeProfile.host,
+                                message = friendlyConnectionError(lastError),
+                            )
+                        } else {
+                            ConsoleConnectionState.Disconnected
+                        }
+                        return@launch
+                    }
+                    val connectedState = finalResult.toConnectedState(finalProfile, autoDetected)
+                    _state.value = connectedState
+                    val connKey = finalProfile.connectionKey()
+                    if (connKey != lastNotifiedConnectionKey) {
+                        lastNotifiedConnectionKey = connKey
+                        shouldEmitConnected = connectedState
+                    }
+                }
+                shouldEmitConnected?.let { _connectedEvents.tryEmit(it) }
+                if (finalProfile != null && finalResult != null) {
+                    runForegroundPollLoop(finalProfile, autoDetected, gen)
                 }
             }
-
-            if (!isInForeground) {
-                _state.value = ConsoleConnectionState.Disconnected
-                return@launch
-            }
-
-            if (connectedResult == null || resolvedProfile == null) {
-                _state.value = if (activeProfile != null) {
-                    ConsoleConnectionState.Offline(
-                        host = activeProfile.host,
-                        message = friendlyConnectionError(lastError),
-                    )
-                } else {
-                    ConsoleConnectionState.Disconnected
-                }
-                return@launch
-            }
-
-            val connectedState = connectedResult.toConnectedState(resolvedProfile, autoDetected)
-            _state.value = connectedState
-            _connectedEvents.tryEmit(connectedState)
-            runForegroundPollLoop(resolvedProfile, autoDetected)
         }
     }
 
@@ -230,8 +277,9 @@ class ConsoleConnectionManager(
         onStageChange: (ConnectTestStage) -> Unit,
         onPersistConsole: suspend (ConsoleProfile) -> Unit,
     ): Result<ConnectProfileOutcome> {
-        isInForeground = true
-        manualDisconnected = false
+        val (startGen, suspendSeqAtStart) = synchronized(stateLock) {
+            stateGeneration to backgroundSuspendSeq
+        }
 
         onStageChange(ConnectTestStage.CONNECTING)
         val pingResult = pingFn(initialProfile.host, initialProfile.port)
@@ -239,6 +287,17 @@ class ConsoleConnectionManager(
             return Result.failure(
                 pingResult.exceptionOrNull() ?: IOException(friendlyConnectionError(null)),
             )
+        }
+
+        val gen = synchronized(stateLock) {
+            if (stateGeneration != startGen || backgroundSuspendSeq != suspendSeqAtStart) {
+                return Result.failure(ConsoleWebmanException.BadResponse(cancelledConnectionMessage()))
+            }
+            suspendedInBackground = false
+            manualDisconnected = false
+            activeJob?.cancel()
+            activeJob = null
+            ++stateGeneration
         }
 
         val resolvedProfile = if (readDeviceNameWhenBlank) {
@@ -254,12 +313,15 @@ class ConsoleConnectionManager(
             initialProfile
         }
 
+        if (!isGenerationActive(gen)) {
+            return Result.failure(ConsoleWebmanException.BadResponse(cancelledConnectionMessage()))
+        }
+
         onStageChange(ConnectTestStage.LOADING_STATUS)
         onPersistConsole(resolvedProfile)
-        activeProfileKey = resolvedProfile.connectionKey()
 
         val status = probeFn(resolvedProfile.host, resolvedProfile.port).getOrNull()
-        if (status != null && !status.isLiteEdition && notifyMessage.isNotBlank()) {
+        if (status != null && !status.isLiteEdition && notifyMessage.isNotBlank() && isGenerationActive(gen)) {
             scope.launch {
                 runCatching { notifyConnectFn(resolvedProfile.host, resolvedProfile.port, notifyMessage) }
             }
@@ -273,65 +335,150 @@ class ConsoleConnectionManager(
             rsxTempC = null,
         )).toConnectedState(resolvedProfile, autoDetected = false)
 
-        activeJob?.cancel()
-        _state.value = connectedState
-        _connectedEvents.tryEmit(connectedState)
-        if (isInForeground) {
-            activeJob = scope.launch {
-                runForegroundPollLoop(resolvedProfile, autoDetected = false)
+        var shouldEmit = false
+        synchronized(stateLock) {
+            if (gen == stateGeneration && !suspendedInBackground && !manualDisconnected) {
+                activeProfileKey = resolvedProfile.connectionKey()
+                lastNotifiedConnectionKey = resolvedProfile.connectionKey()
+                activeJob?.cancel()
+                _state.value = connectedState
+                shouldEmit = true
+                activeJob = scope.launch {
+                    runForegroundPollLoop(resolvedProfile, autoDetected = false, gen = gen)
+                }
             }
         }
+        if (!shouldEmit) {
+            return Result.failure(ConsoleWebmanException.BadResponse(cancelledConnectionMessage()))
+        }
+        _connectedEvents.tryEmit(connectedState)
         return Result.success(ConnectProfileOutcome(resolvedProfile, status))
     }
 
     fun selectProfile(profile: ConsoleProfile) {
-        manualDisconnected = false
-        isInForeground = true
-        activeProfileKey = profile.connectionKey()
-        activeJob?.cancel()
-        activeJob = scope.launch {
+        synchronized(stateLock) {
+            manualDisconnected = false
+            suspendedInBackground = false
+            val gen = ++stateGeneration
+            activeProfileKey = profile.connectionKey()
+            activeJob?.cancel()
             _state.value = ConsoleConnectionState.Connecting(profile.host, profile.name)
-            val probe = probeFn(profile.host, profile.port)
-            val result = probe.getOrNull()
-            if (!isInForeground) {
-                _state.value = ConsoleConnectionState.Disconnected
-                return@launch
+            activeJob = scope.launch {
+                val probe = probeFn(profile.host, profile.port)
+                val result = probe.getOrNull()
+                var shouldEmit: ConsoleConnectionState.Connected? = null
+                synchronized(stateLock) {
+                    if (gen != stateGeneration || suspendedInBackground || manualDisconnected) {
+                        if (suspendedInBackground || manualDisconnected) {
+                            _state.value = ConsoleConnectionState.Disconnected
+                        }
+                        return@launch
+                    }
+                    if (result == null) {
+                        _state.value = ConsoleConnectionState.Offline(
+                            host = profile.host,
+                            message = friendlyConnectionError(probe.exceptionOrNull()),
+                        )
+                        return@launch
+                    }
+                    val connectedState = result.toConnectedState(profile, autoDetected = false)
+                    _state.value = connectedState
+                    lastNotifiedConnectionKey = profile.connectionKey()
+                    shouldEmit = connectedState
+                }
+                shouldEmit?.let { _connectedEvents.tryEmit(it) }
+                if (result != null) {
+                    runForegroundPollLoop(profile, autoDetected = false, gen = gen)
+                }
             }
-            if (result == null) {
-                _state.value = ConsoleConnectionState.Offline(
-                    host = profile.host,
-                    message = friendlyConnectionError(probe.exceptionOrNull()),
-                )
-                return@launch
-            }
-            val connectedState = result.toConnectedState(profile, autoDetected = false)
-            _state.value = connectedState
-            _connectedEvents.tryEmit(connectedState)
-            runForegroundPollLoop(profile, autoDetected = false)
         }
     }
 
     fun onConsoleRemoved(remainingActive: ConsoleProfile?) {
-        if (remainingActive == null) {
-            activeJob?.cancel()
-            activeJob = null
-            activeProfileKey = null
-            _state.value = ConsoleConnectionState.Disconnected
-        } else if (activeProfileKey != remainingActive.connectionKey()) {
-            if (isInForeground) {
-                selectProfile(remainingActive)
+        val toSelect = synchronized(stateLock) {
+            if (remainingActive == null) {
+                ++stateGeneration
+                activeJob?.cancel()
+                activeJob = null
+                activeProfileKey = null
+                lastNotifiedConnectionKey = null
+                statusSheetOpen = false
+                _state.value = ConsoleConnectionState.Disconnected
+                null
+            } else if (activeProfileKey != remainingActive.connectionKey()) {
+                lastNotifiedConnectionKey = null
+                if (!suspendedInBackground) {
+                    remainingActive
+                } else {
+                    activeProfileKey = remainingActive.connectionKey()
+                    null
+                }
             } else {
-                activeProfileKey = remainingActive.connectionKey()
+                null
             }
         }
+        if (toSelect != null) {
+            selectProfile(toSelect)
+        }
+    }
+
+    /** Desconecta manualmente até o usuário selecionar ou adicionar um Console novamente. */
+    fun disconnectManually() {
+        synchronized(stateLock) {
+            ++stateGeneration
+            manualDisconnected = true
+            statusSheetOpen = false
+            lastNotifiedConnectionKey = null
+            activeJob?.cancel()
+            activeJob = null
+            _state.value = ConsoleConnectionState.Disconnected
+        }
+    }
+
+    /** Atualiza uma vez o status do Console ativo (usado pela folha de status a cada 5s). */
+    suspend fun refreshStatusOnce(profile: ConsoleProfile): Result<ConsoleProbeResult> {
+        val expectedKey = profile.connectionKey()
+        val (startGen, autoDetected) = synchronized(stateLock) {
+            val currentConnected = _state.value as? ConsoleConnectionState.Connected
+            stateGeneration to (currentConnected?.autoDetected ?: false)
+        }
+        val refresh = probeFn(profile.host, profile.port)
+        val result = refresh.getOrNull()
+        if (result != null) {
+            synchronized(stateLock) {
+                if (
+                    startGen == stateGeneration &&
+                    (activeProfileKey == null || activeProfileKey == expectedKey) &&
+                    !suspendedInBackground &&
+                    !manualDisconnected
+                ) {
+                    activeProfileKey = expectedKey
+                    _state.value = result.toConnectedState(
+                        profile = profile,
+                        autoDetected = autoDetected,
+                    )
+                    if (activeJob?.isActive != true) {
+                        val gen = ++stateGeneration
+                        activeJob = scope.launch {
+                            runForegroundPollLoop(profile, autoDetected, gen)
+                        }
+                    }
+                }
+            }
+        }
+        return refresh
     }
 
     /** Interrompe imediatamente conexões e varreduras quando o aplicativo vai para segundo plano. */
     fun suspendForBackground() {
-        isInForeground = false
-        activeJob?.cancel()
-        activeJob = null
-        _state.value = ConsoleConnectionState.Disconnected
+        synchronized(stateLock) {
+            ++stateGeneration
+            ++backgroundSuspendSeq
+            suspendedInBackground = true
+            activeJob?.cancel()
+            activeJob = null
+            _state.value = ConsoleConnectionState.Disconnected
+        }
     }
 
     suspend fun scanLocalNetwork(
@@ -389,23 +536,31 @@ class ConsoleConnectionManager(
     private suspend fun runForegroundPollLoop(
         profile: ConsoleProfile,
         autoDetected: Boolean,
+        gen: Long,
     ) {
         try {
-            while (isInForeground && scope.isActive) {
+            while (isGenerationActive(gen) && scope.isActive) {
                 delay(pollIntervalMs)
-                if (!isInForeground) break
+                if (!isGenerationActive(gen)) break
                 val refresh = probeFn(profile.host, profile.port)
                 val result = refresh.getOrNull()
-                if (result == null) {
-                    _state.value = ConsoleConnectionState.Offline(
-                        host = profile.host,
-                        message = friendlyConnectionError(refresh.exceptionOrNull()),
-                    )
-                    break
+                var shouldStop = false
+                synchronized(stateLock) {
+                    if (gen != stateGeneration || suspendedInBackground || manualDisconnected) {
+                        shouldStop = true
+                    } else if (result == null) {
+                        if (!statusSheetOpen) {
+                            _state.value = ConsoleConnectionState.Offline(
+                                host = profile.host,
+                                message = friendlyConnectionError(refresh.exceptionOrNull()),
+                            )
+                            shouldStop = true
+                        }
+                    } else {
+                        _state.value = result.toConnectedState(profile, autoDetected)
+                    }
                 }
-                if (isInForeground) {
-                    _state.value = result.toConnectedState(profile, autoDetected)
-                }
+                if (shouldStop) break
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -425,6 +580,13 @@ class ConsoleConnectionManager(
         rsxTempC = rsxTempC,
         isLiteEdition = isLiteEdition,
         autoDetected = autoDetected,
+        fanPercent = fanPercent,
+        fanMode = fanMode,
+        fanTargetValue = fanTargetValue,
+        freeHddText = freeHddText,
+        freeRamKb = freeRamKb,
+        uptime = uptime,
+        firmware = firmware,
     )
 
     companion object {
@@ -458,6 +620,13 @@ class ConsoleConnectionManager(
         } else {
             "Could not connect to the console. Check the IP and Wi-Fi network."
         }
+
+        private fun cancelledConnectionMessage(): String =
+            if (Locale.getDefault().language.equals("pt", ignoreCase = true)) {
+                "Conexão substituída ou cancelada."
+            } else {
+                "Connection superseded or cancelled."
+            }
 
         internal suspend fun discoverWifiConsole(context: Context?, port: Int): ConsoleProbeResult? {
             if (context != null && !isOnLocalWifiOrLan(context)) return null

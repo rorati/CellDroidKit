@@ -6,13 +6,8 @@ import android.content.ContextWrapper
 import android.view.Window
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -52,7 +47,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -61,6 +55,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -74,7 +69,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
@@ -82,7 +79,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -97,7 +93,9 @@ import dev.celldroid.kit.console.NetworkScanProgress
 import dev.celldroid.kit.data.PkgPreferencesStore
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.defaultConsoleNameForHost
+import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
 import dev.celldroid.kit.ui.theme.MdSpacing
+import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
@@ -215,10 +213,10 @@ fun ConnectConsoleScreen(
     }
 
     val reducedMotion = rememberReducedMotion()
-    val sizeSpec: FiniteAnimationSpec<IntSize> = MaterialTheme.motionScheme.defaultSpatialSpec()
+    val motionScheme = MaterialTheme.motionScheme
     val chevronRotation by animateFloatAsState(
         targetValue = if (showAdvanced) 180f else 0f,
-        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        animationSpec = if (reducedMotion) snap() else PkgStudioMotion.pagerSnapSpec(),
         label = "connectAdvancedChevron",
     )
 
@@ -324,10 +322,19 @@ fun ConnectConsoleScreen(
         }
     }
 
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground,
         topBar = {
             if (onCancel != null || isEditing) {
                 TopAppBar(
+                    scrollBehavior = scrollBehavior,
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Transparent,
+                        scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    ),
                     title = {
                         Text(
                             text = stringResource(
@@ -480,22 +487,31 @@ fun ConnectConsoleScreen(
                             }
                         }
 
-                        AnimatedVisibility(visible = isScanning) {
+                        AnimatedVisibility(
+                            visible = isScanning,
+                            enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                            exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                        ) {
                             val progress = scanProgress
                             if (progress != null && progress.total > 0) {
                                 val fraction = (progress.scanned.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
-                                LinearWavyProgressIndicator(
-                                    progress = { fraction },
+                                ExpressiveWavyProgress(
+                                    progress = fraction,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             } else {
-                                LinearWavyProgressIndicator(
+                                ExpressiveWavyProgress(
+                                    progress = null,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
                         }
 
-                        AnimatedVisibility(visible = discoveredConsoles.isNotEmpty()) {
+                        AnimatedVisibility(
+                            visible = discoveredConsoles.isNotEmpty(),
+                            enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                            exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                        ) {
                             Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
                                 discoveredConsoles.forEach { console ->
                                     Surface(
@@ -656,8 +672,8 @@ fun ConnectConsoleScreen(
 
                         AnimatedVisibility(
                             visible = showAdvanced,
-                            enter = if (reducedMotion) fadeIn(tween(80)) else expandVertically(animationSpec = sizeSpec) + fadeIn(tween(200)),
-                            exit = if (reducedMotion) fadeOut(tween(80)) else shrinkVertically(animationSpec = sizeSpec) + fadeOut(tween(150)),
+                            enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                            exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.md)) {
                                 OutlinedTextField(
@@ -735,7 +751,11 @@ fun ConnectConsoleScreen(
                     }
                 }
 
-                AnimatedVisibility(visible = isTesting) {
+                AnimatedVisibility(
+                    visible = isTesting,
+                    enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                    exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                ) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.medium,
@@ -767,14 +787,19 @@ fun ConnectConsoleScreen(
                                     )
                                 }
                             }
-                            LinearWavyProgressIndicator(
+                            ExpressiveWavyProgress(
+                                progress = null,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
                 }
 
-                AnimatedVisibility(visible = testResult != null && !isTesting) {
+                AnimatedVisibility(
+                    visible = testResult != null && !isTesting,
+                    enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                    exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                ) {
                     when (val result = testResult) {
                         is ConnectTestResult.Success -> {
                             Card(

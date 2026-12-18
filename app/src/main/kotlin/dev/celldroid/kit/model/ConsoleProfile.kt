@@ -1,11 +1,13 @@
 package dev.celldroid.kit.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 /**
  * Perfil de Console salvo pelo usuário (persistido em JSON via DataStore),
  * compatível com o modelo multi-console do wMANdroid.
  */
+@Immutable
 @Serializable
 data class ConsoleProfile(
     val id: String,

@@ -237,6 +237,34 @@ class ConsoleWebmanClientTest {
     }
 
     @Test
+    fun parseStatusBodyExtractsFanHddRamUptimeAndSanitizesFirmware() {
+        val html = """
+            <html><body>
+            <b>webMAN 1.47.50<br>
+            <font>CPU: 67°C MAX: 68°C<br>RSX: 76°C</font>
+            <a href="/cpursx.ps3?mode">FAN SPEED: 42% (0x6B)</a>
+            <a href="/dev_hdd0">HDD: 214.5 GB free</a>
+            MEM: 102,400 KB (XMB)
+            <a href="/cpursx.ps3"><label title="Startup">Up</label> 0d 01:23:45</a>
+            <a href="/setup.ps3">NOR FW: 4.91 CEX Cobra 8.5 PS3<br></a>
+            <hr>webMAN 1.47.50 - Simple Web Server [USER]
+            </body></html>
+        """.trimIndent()
+        val parsed = ConsoleWebmanClient.parseStatusBody("192.168.1.50", 80, html)!!
+        assertEquals(67, parsed.cpuTempC)
+        assertEquals(76, parsed.rsxTempC)
+        assertEquals(42, parsed.fanPercent)
+        assertEquals(ConsoleFanMode.DYNAMIC, parsed.fanMode)
+        assertEquals(68, parsed.fanTargetValue)
+        assertEquals("214.5 GB free", parsed.freeHddText)
+        assertEquals(102_400L, parsed.freeRamKb)
+        assertEquals("0d 01:23:45", parsed.uptime)
+        assertEquals("4.91 CEX Cobra 8.5", parsed.firmware)
+        assertFalse(parsed.firmware!!.contains("PS3", ignoreCase = true))
+        assertFalse(parsed.isAdmin)
+    }
+
+    @Test
     fun scanSubnetRejectsInvalidPrefixAndInvalidPortSafely() = runBlocking {
         assertTrue(ConsoleWebmanClient.scanSubnet("invalid", "127.0.0.1", 80).isEmpty())
         assertTrue(ConsoleWebmanClient.scanSubnet("192.168", "127.0.0.1", 80).isEmpty())
