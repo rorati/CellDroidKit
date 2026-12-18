@@ -2,8 +2,10 @@ package dev.celldroid.kit.ui.modules
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,7 +42,6 @@ import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
@@ -65,6 +66,7 @@ import androidx.compose.material3.TonalToggleButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -86,9 +88,11 @@ import dev.celldroid.api.ModuleManifest
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.formatByteSize
+import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
+import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
 import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
 import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
 import dev.celldroid.kit.ui.theme.MdSpacing
@@ -104,6 +108,7 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 enum class ModuleCardStatus {
+    INCLUDED,
     AVAILABLE,
     INSTALLED,
     UPDATE_AVAILABLE,
@@ -179,6 +184,8 @@ fun ModulesScreen(
     wmanShortcutEnabled: Boolean = false,
     onToggleWmanShortcut: () -> Unit = {},
     onLaunchWman: () -> Unit = {},
+    onDismissError: () -> Unit = {},
+    onDismissStatus: () -> Unit = {},
     showTechnicalDetails: Boolean = BuildConfig.DEBUG,
     modifier: Modifier = Modifier,
 ) {
@@ -187,11 +194,27 @@ fun ModulesScreen(
     val isWide = LocalConfiguration.current.screenWidthDp >= 600
     var selectedFilter by rememberSaveable { mutableStateOf(ModulesFilterTab.ALL) }
 
+    var retainedErrorMessage by remember { mutableStateOf(state.errorMessage) }
+    if (!state.errorMessage.isNullOrBlank()) {
+        retainedErrorMessage = state.errorMessage
+    }
+    val errorTransition = remember { MutableTransitionState(false) }
+    errorTransition.targetState = !state.errorMessage.isNullOrBlank()
+
+    var retainedStatusMessage by remember { mutableStateOf(state.statusMessage) }
+    if (!state.statusMessage.isNullOrBlank()) {
+        retainedStatusMessage = state.statusMessage
+    }
+    val statusTransition = remember { MutableTransitionState(false) }
+    statusTransition.targetState = !state.statusMessage.isNullOrBlank()
+
     val filteredItems = remember(state.items, selectedFilter) {
         when (selectedFilter) {
             ModulesFilterTab.ALL -> state.items
             ModulesFilterTab.INSTALLED -> state.items.filter {
-                it.status == ModuleCardStatus.INSTALLED || it.status == ModuleCardStatus.UPDATE_AVAILABLE
+                it.status == ModuleCardStatus.INCLUDED ||
+                    it.status == ModuleCardStatus.INSTALLED ||
+                    it.status == ModuleCardStatus.UPDATE_AVAILABLE
             }
             ModulesFilterTab.AVAILABLE -> state.items.filter {
                 it.status == ModuleCardStatus.AVAILABLE || it.status == ModuleCardStatus.UPDATE_AVAILABLE
@@ -201,12 +224,12 @@ fun ModulesScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = Color.Transparent,
         contentColor = MaterialTheme.colorScheme.onBackground,
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
+                    containerColor = Color.Transparent,
                     scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                 ),
                 title = {
@@ -273,60 +296,76 @@ fun ModulesScreen(
                 }
             }
 
-            if (!state.errorMessage.isNullOrBlank()) {
+            if (errorTransition.currentState || errorTransition.targetState || !errorTransition.isIdle) {
                 item(key = "error_banner", contentType = "banner") {
                     AnimatedVisibility(
-                        visible = !state.errorMessage.isNullOrBlank(),
+                        visibleState = errorTransition,
                         enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
                         exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                     ) {
-                        Surface(
-                            shape = PkgStudioShapes.large,
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        val displayError = retainedErrorMessage.orEmpty()
+                        SwipeDismissNotificationContainer(
+                            onDismiss = onDismissError,
+                            dismissKey = displayError,
+                            reducedMotion = reducedMotion,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(MdSpacing.md),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            Surface(
+                                shape = PkgStudioShapes.large,
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null)
-                                Text(
-                                    text = state.errorMessage.orEmpty(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Row(
+                                    modifier = Modifier.padding(MdSpacing.md),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                ) {
+                                    Icon(Icons.Rounded.ErrorOutline, contentDescription = null)
+                                    Text(
+                                        text = displayError,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if (!state.statusMessage.isNullOrBlank()) {
+            if (statusTransition.currentState || statusTransition.targetState || !statusTransition.isIdle) {
                 item(key = "status_banner", contentType = "banner") {
                     AnimatedVisibility(
-                        visible = !state.statusMessage.isNullOrBlank(),
+                        visibleState = statusTransition,
                         enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
                         exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                     ) {
-                        Surface(
-                            shape = PkgStudioShapes.large,
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        val displayStatus = retainedStatusMessage.orEmpty()
+                        SwipeDismissNotificationContainer(
+                            onDismiss = onDismissStatus,
+                            dismissKey = displayStatus,
+                            reducedMotion = reducedMotion,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(MdSpacing.md),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            Surface(
+                                shape = PkgStudioShapes.large,
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Icon(Icons.Rounded.Info, contentDescription = null)
-                                Text(
-                                    text = state.statusMessage.orEmpty(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Row(
+                                    modifier = Modifier.padding(MdSpacing.md),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                ) {
+                                    Icon(Icons.Rounded.Info, contentDescription = null)
+                                    Text(
+                                        text = displayStatus,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
@@ -473,6 +512,18 @@ fun ModulesScreen(
                         )
                     }
                 }
+                if (selectedFilter == ModulesFilterTab.ALL &&
+                    filteredItems.none { it.status != ModuleCardStatus.INCLUDED }
+                ) {
+                    item(key = "catalog_cta_card", contentType = "catalog_cta") {
+                        ModulesCatalogCtaCard(
+                            isRefreshing = state.isRefreshingCatalog,
+                            onRefreshCatalog = onRefreshCatalog,
+                            onImportLocalCdk = onImportLocalCdk,
+                            modifier = expressiveItemModifier(),
+                        )
+                    }
+                }
             }
 
             if (isWmanInstalled && selectedFilter != ModulesFilterTab.AVAILABLE) {
@@ -566,6 +617,66 @@ private fun ModulesEmptyStateCard(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
+private fun ModulesCatalogCtaCard(
+    isRefreshing: Boolean,
+    onRefreshCatalog: () -> Unit,
+    onImportLocalCdk: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .expressiveContentSize(),
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = CellDroidCardTokens.cardFill(),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+        border = CellDroidCardTokens.cardBorder(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+        ) {
+            Text(
+                text = stringResource(R.string.modules_catalog_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(R.string.modules_catalog_card_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                FilledTonalButton(
+                    onClick = onRefreshCatalog,
+                    enabled = !isRefreshing,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_refresh_catalog))
+                }
+                OutlinedButton(
+                    onClick = onImportLocalCdk,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_import_local_short))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
 private fun ModuleHubItemCard(
     item: ModuleHubItemUi,
     showTechnicalDetails: Boolean,
@@ -576,6 +687,11 @@ private fun ModuleHubItemCard(
 ) {
     val scheme = MaterialTheme.colorScheme
     val (badgeLabel, badgeContainer, badgeContent) = when (item.status) {
+        ModuleCardStatus.INCLUDED -> Triple(
+            stringResource(R.string.modules_status_included),
+            scheme.primaryContainer,
+            scheme.onPrimaryContainer,
+        )
         ModuleCardStatus.INSTALLED -> Triple(
             stringResource(R.string.modules_status_installed),
             scheme.primaryContainer,
@@ -593,10 +709,16 @@ private fun ModuleHubItemCard(
         )
     }
 
+    val canOpenWholeCard = !item.isBusy && (
+        item.status == ModuleCardStatus.INCLUDED ||
+            item.status == ModuleCardStatus.INSTALLED ||
+            item.status == ModuleCardStatus.UPDATE_AVAILABLE
+        )
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .expressiveContentSize(),
+            .expressiveContentSize()
+            .then(if (canOpenWholeCard) Modifier.clickable(onClick = onOpenModule) else Modifier),
         shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
         colors = CardDefaults.cardColors(
             containerColor = CellDroidCardTokens.cardFill(),
@@ -615,7 +737,7 @@ private fun ModuleHubItemCard(
             ) {
                 ExpressiveIconContainer(
                     icon = resolveModuleIcon(item.iconName),
-                    shape = if (item.status == ModuleCardStatus.INSTALLED) {
+                    shape = if (item.status == ModuleCardStatus.INSTALLED || item.status == ModuleCardStatus.INCLUDED) {
                         PkgStudioExpressiveShapes.cookie6Sided()
                     } else {
                         PkgStudioExpressiveShapes.slanted()
@@ -629,6 +751,11 @@ private fun ModuleHubItemCard(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     val metaText = when (item.status) {
+                        ModuleCardStatus.INCLUDED -> {
+                            item.installedVersion?.takeIf { it.isNotBlank() }?.let {
+                                stringResource(R.string.modules_version_installed, it)
+                            }.orEmpty()
+                        }
                         ModuleCardStatus.UPDATE_AVAILABLE -> {
                             val from = item.installedVersion.orEmpty()
                             val to = item.catalogVersion.orEmpty()
@@ -685,7 +812,7 @@ private fun ModuleHubItemCard(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        if (item.status == ModuleCardStatus.INSTALLED) {
+                        if (item.status == ModuleCardStatus.INSTALLED || item.status == ModuleCardStatus.INCLUDED) {
                             Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
                         }
                         Text(
@@ -766,6 +893,21 @@ private fun ModuleHubItemCard(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 when (item.status) {
+                    ModuleCardStatus.INCLUDED -> {
+                        val openInteraction = remember { MutableInteractionSource() }
+                        Button(
+                            onClick = onOpenModule,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            interactionSource = openInteraction,
+                            modifier = Modifier.expressivePressScale(openInteraction, enabled = !item.isBusy),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_open))
+                        }
+                    }
+
                     ModuleCardStatus.AVAILABLE -> {
                         val installInteraction = remember { MutableInteractionSource() }
                         Button(
@@ -964,6 +1106,7 @@ private fun WmanInstalledAppCard(
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun PrivateCatalogTokenDialog(
+    visible: Boolean,
     hasConfiguredToken: Boolean,
     onDismiss: () -> Unit,
     onSaveToken: (String) -> Unit,
@@ -971,7 +1114,15 @@ internal fun PrivateCatalogTokenDialog(
     var tokenText by rememberSaveable { mutableStateOf("") }
     var showRawToken by rememberSaveable { mutableStateOf(false) }
 
-    AlertDialog(
+    LaunchedEffect(visible) {
+        if (!visible) {
+            tokenText = ""
+            showRawToken = false
+        }
+    }
+
+    CellDroidAnimatedDialog(
+        visible = visible,
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.modules_private_token)) },
         text = {

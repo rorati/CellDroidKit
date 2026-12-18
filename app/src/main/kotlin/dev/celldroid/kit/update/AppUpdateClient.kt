@@ -9,6 +9,7 @@ import androidx.core.content.FileProvider
 import dev.celldroid.kit.integration.WebmanBridgeContract
 import dev.celldroid.kit.module.CdkHttpRequest
 import dev.celldroid.kit.module.CdkHttpTransport
+import dev.celldroid.kit.module.GithubReleaseCatalogClient
 import dev.celldroid.kit.module.HttpUrlConnectionTransport
 import dev.celldroid.runtime.CdkSecurityException
 import kotlinx.serialization.SerialName
@@ -85,7 +86,9 @@ class AppUpdateClient(
             "User-Agent" to USER_AGENT,
         )
         bearerToken?.trim()?.takeIf { it.isNotEmpty() && isSafeHeaderValue(it) }?.let { token ->
-            headers["Authorization"] = "Bearer $token"
+            if (GithubReleaseCatalogClient.isTrustedAuthDestination(url, listOf(latestReleaseUrl))) {
+                headers["Authorization"] = "Bearer $token"
+            }
         }
         val payload = transport.execute(CdkHttpRequest(url, headers)).use { response ->
             when (response.code) {
@@ -146,7 +149,9 @@ class AppUpdateClient(
             "User-Agent" to USER_AGENT,
         )
         bearerToken?.trim()?.takeIf { it.isNotEmpty() && isSafeHeaderValue(it) }?.let { token ->
-            headers["Authorization"] = "Bearer $token"
+            if (GithubReleaseCatalogClient.isTrustedAuthDestination(url, listOf(latestReleaseUrl))) {
+                headers["Authorization"] = "Bearer $token"
+            }
         }
         try {
             transport.execute(CdkHttpRequest(url, headers)).use { response ->

@@ -54,7 +54,7 @@ class CdkModuleConventionPlugin : Plugin<Project> {
             iconName.convention("extension")
             supportedExtensions.convention(emptyList())
             permissions.convention(emptyList())
-            downloadBaseUrl.convention("https://github.com/rorati/CellDroidKit/releases/latest/download")
+            downloadBaseUrl.convention("https://github.com/rorati/celldroidkit-modules/releases/latest/download")
             privateKeyPath.convention(defaultCdkKey())
         }
         val embed = configurations.create("cdkEmbed") {

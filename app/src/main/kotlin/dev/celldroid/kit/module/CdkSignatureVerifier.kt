@@ -6,6 +6,7 @@ import dev.celldroid.kit.crypto.NativeCryptoEngine
 import dev.celldroid.runtime.CdkArchiveVerifier
 import dev.celldroid.runtime.CdkCatalogDocument
 import dev.celldroid.runtime.CdkSecurityException
+import dev.celldroid.runtime.ENTRY_CLASS_REGEX
 import dev.celldroid.runtime.Ed25519JvmVerifier
 import dev.celldroid.runtime.Ed25519Verifier
 import dev.celldroid.runtime.ID_REGEX
@@ -95,7 +96,9 @@ class CdkSignatureVerifier(
         if (CELLDROID_MODULE_API_VERSION !in manifest.minApiVersion..manifest.maxApiVersion) {
             throw CdkSecurityException("Módulo instalado incompatível com a API do host")
         }
-        if (manifest.entryClass.isBlank()) throw CdkSecurityException("Manifesto instalado sem classe de entrada")
+        if (manifest.entryClass.isBlank() || !ENTRY_CLASS_REGEX.matches(manifest.entryClass)) {
+            throw CdkSecurityException("Classe de entrada inválida no manifesto instalado")
+        }
         return manifest
     }
 

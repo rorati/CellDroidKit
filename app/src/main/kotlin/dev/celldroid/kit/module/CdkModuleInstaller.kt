@@ -5,11 +5,13 @@ import dev.celldroid.api.ModuleManifest
 import dev.celldroid.runtime.CLASSES_DEX_ENTRY
 import dev.celldroid.runtime.CdkSecurityException
 import dev.celldroid.runtime.I18N_PREFIX
+import dev.celldroid.runtime.SIG_BLOB_SIZE
 import dev.celldroid.runtime.VerifiedCdkArchive
 import dev.celldroid.runtime.encodeSignatureBlob
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -18,7 +20,9 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermission
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /** Módulo instalado (somente metadados; nenhum DEX é carregado para montá-lo). */
@@ -206,9 +210,43 @@ class CdkModuleInstaller(
 
     private fun isIdenticalInstall(dir: File, verified: VerifiedCdkArchive): Boolean = runCatching {
         val manifest = File(dir, MANIFEST_FILE)
+        val sig = File(dir, SIGNATURE_FILE)
         val dexJar = File(dir, DEX_JAR_NAME)
-        manifest.isFile && dexJar.isFile && manifest.readBytes().contentEquals(verified.manifestBytes)
+        if (!manifest.isFile || !sig.isFile || !dexJar.isFile || dexJar.length() <= 0L) return@runCatching false
+        if (sig.length() != SIG_BLOB_SIZE.toLong()) return@runCatching false
+        val dexDigest = verified.manifest.files[CLASSES_DEX_ENTRY] ?: return@runCatching false
+        val expectedSig = encodeSignatureBlob(verified.signatureBlob.keyId, verified.signatureBlob.signature64)
+        manifest.readBytes().contentEquals(verified.manifestBytes) &&
+            sig.readBytes().contentEquals(expectedSig) &&
+            dexJarMatchesDigest(dexJar, dexDigest.sha256, dexDigest.sizeBytes)
     }.getOrDefault(false)
+
+    private fun dexJarMatchesDigest(dexJar: File, expectedSha256: String, expectedSize: Long): Boolean {
+        if (expectedSize <= 0L || expectedSha256.length != 64) return false
+        val sha = MessageDigest.getInstance("SHA-256")
+        var found = false
+        ZipInputStream(BufferedInputStream(dexJar.inputStream())).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name != CLASSES_DEX_ENTRY || found) return false
+                found = true
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = zip.read(buffer)
+                    if (n < 0) break
+                    total += n
+                    if (total > expectedSize) return false
+                    sha.update(buffer, 0, n)
+                }
+                if (total != expectedSize) return false
+                zip.closeEntry()
+            }
+        }
+        if (!found) return false
+        val actualHex = sha.digest().joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+        return actualHex.equals(expectedSha256, ignoreCase = true)
+    }
 
     // ---- Leitura rápida (sem DEX) ----
 

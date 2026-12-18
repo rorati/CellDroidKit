@@ -18,6 +18,11 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 /** Requisição GET feita pelo cliente de catálogo. */
 data class CdkHttpRequest(
@@ -115,9 +120,11 @@ class GithubReleaseCatalogClient(
     }
 
     private fun fetchCatalogOnce(bearerToken: String?, etag: String?): CdkCatalogFetchResult {
-        val headers = buildHeaders(bearerToken, accept = "application/json")
+        val checkedCatalogUrl = requireHttps(catalogUrl)
+        val headers = buildHeaders(checkedCatalogUrl, bearerToken, accept = "application/json")
         if (etag != null) headers["If-None-Match"] = etag
-        val (code, newEtag, catalogBytes) = transport.execute(CdkHttpRequest(requireHttps(catalogUrl), headers)).use { response ->
+        var resolvedAssets: Map<String, String>? = null
+        val (code, newEtag, catalogBytes) = transport.execute(CdkHttpRequest(checkedCatalogUrl, headers)).use { response ->
             when (response.code) {
                 HTTP_NOT_MODIFIED -> Triple(HTTP_NOT_MODIFIED, null, null)
                 HttpURLConnection.HTTP_OK -> Triple(
@@ -125,6 +132,31 @@ class GithubReleaseCatalogClient(
                     response.header("ETag"),
                     readLimited(response.body, MAX_CATALOG_BYTES.toLong(), "catálogo"),
                 )
+                HttpURLConnection.HTTP_NOT_FOUND -> {
+                    val parsed = parseGithubLatestDownloadUrl(catalogUrl)
+                    if (!bearerToken.isNullOrBlank() && parsed != null) {
+                        val assets = fetchGithubReleaseAssets(parsed.first, parsed.second, bearerToken)
+                        resolvedAssets = assets
+                        val assetUrl = requireHttps(
+                            assets[parsed.third]
+                                ?: throw IOException("Asset ${parsed.third} não encontrado na release mais recente"),
+                        )
+                        transport.execute(
+                            CdkHttpRequest(assetUrl, buildHeaders(assetUrl, bearerToken, accept = "application/octet-stream")),
+                        ).use { assetResp ->
+                            if (assetResp.code != HttpURLConnection.HTTP_OK) {
+                                throw IOException("Falha ao baixar o catálogo via API: HTTP ${assetResp.code}")
+                            }
+                            Triple(
+                                HttpURLConnection.HTTP_OK,
+                                assetResp.header("ETag"),
+                                readLimited(assetResp.body, MAX_CATALOG_BYTES.toLong(), "catálogo"),
+                            )
+                        }
+                    } else {
+                        throw IOException("Falha ao baixar o catálogo: HTTP ${response.code}")
+                    }
+                }
                 else -> throw IOException("Falha ao baixar o catálogo: HTTP ${response.code}")
             }
         }
@@ -138,13 +170,37 @@ class GithubReleaseCatalogClient(
             return CdkCatalogFetchResult(cached, fromCache = true)
         }
 
+        val sigParsed = parseGithubLatestDownloadUrl(signatureUrl)
+        val directSigUrl = requireHttps(
+            if (resolvedAssets != null && sigParsed != null) {
+                resolvedAssets!![sigParsed.third] ?: signatureUrl
+            } else {
+                signatureUrl
+            },
+        )
         val sigBytes = transport.execute(
-            CdkHttpRequest(requireHttps(signatureUrl), buildHeaders(bearerToken, accept = "application/octet-stream")),
+            CdkHttpRequest(directSigUrl, buildHeaders(directSigUrl, bearerToken, accept = "application/octet-stream")),
         ).use { response ->
-            if (response.code != HttpURLConnection.HTTP_OK) {
-                throw IOException("Falha ao baixar a assinatura do catálogo: HTTP ${response.code}")
+            if (response.code == HttpURLConnection.HTTP_NOT_FOUND && !bearerToken.isNullOrBlank() && sigParsed != null) {
+                val assets = resolvedAssets ?: fetchGithubReleaseAssets(sigParsed.first, sigParsed.second, bearerToken)
+                val assetUrl = requireHttps(
+                    assets[sigParsed.third]
+                        ?: throw IOException("Asset ${sigParsed.third} não encontrado na release mais recente"),
+                )
+                transport.execute(
+                    CdkHttpRequest(assetUrl, buildHeaders(assetUrl, bearerToken, accept = "application/octet-stream")),
+                ).use { assetResp ->
+                    if (assetResp.code != HttpURLConnection.HTTP_OK) {
+                        throw IOException("Falha ao baixar a assinatura via API: HTTP ${assetResp.code}")
+                    }
+                    readLimited(assetResp.body, MAX_SIGNATURE_BYTES, "assinatura do catálogo")
+                }
+            } else {
+                if (response.code != HttpURLConnection.HTTP_OK) {
+                    throw IOException("Falha ao baixar a assinatura do catálogo: HTTP ${response.code}")
+                }
+                readLimited(response.body, MAX_SIGNATURE_BYTES, "assinatura do catálogo")
             }
-            readLimited(response.body, MAX_SIGNATURE_BYTES, "assinatura do catálogo")
         }
         val document = verifier.verifyCatalog(catalogBytes!!, sigBytes)
         persistCache(catalogBytes, sigBytes, newEtag)
@@ -200,12 +256,7 @@ class GithubReleaseCatalogClient(
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
         try {
             val sha = MessageDigest.getInstance("SHA-256")
-            transport.execute(
-                CdkHttpRequest(requireHttps(entry.downloadUrl), buildHeaders(bearerToken, accept = "application/octet-stream")),
-            ).use { response ->
-                if (response.code != HttpURLConnection.HTTP_OK) {
-                    throw IOException("Falha ao baixar o módulo ${entry.id}: HTTP ${response.code}")
-                }
+            fun streamFromResponse(response: CdkHttpResponse) {
                 if (response.contentLength > entry.sizeBytes) {
                     throw CdkSecurityException("Módulo ${entry.id} maior que o declarado no catálogo")
                 }
@@ -232,6 +283,32 @@ class GithubReleaseCatalogClient(
                     out.fd.sync()
                 }
             }
+            val checkedDownloadUrl = requireHttps(entry.downloadUrl)
+            transport.execute(
+                CdkHttpRequest(checkedDownloadUrl, buildHeaders(checkedDownloadUrl, bearerToken, accept = "application/octet-stream")),
+            ).use { response ->
+                if (response.code == HttpURLConnection.HTTP_OK) {
+                    streamFromResponse(response)
+                } else if (response.code == HttpURLConnection.HTTP_NOT_FOUND && !bearerToken.isNullOrBlank()) {
+                    val parsed = parseGithubLatestDownloadUrl(entry.downloadUrl)
+                        ?: throw IOException("Falha ao baixar o módulo ${entry.id}: HTTP ${response.code}")
+                    val assets = fetchGithubReleaseAssets(parsed.first, parsed.second, bearerToken)
+                    val assetUrl = requireHttps(
+                        assets[parsed.third]
+                            ?: throw IOException("Asset ${parsed.third} não encontrado na release mais recente"),
+                    )
+                    transport.execute(
+                        CdkHttpRequest(assetUrl, buildHeaders(assetUrl, bearerToken, accept = "application/octet-stream")),
+                    ).use { assetResp ->
+                        if (assetResp.code != HttpURLConnection.HTTP_OK) {
+                            throw IOException("Falha ao baixar o módulo ${entry.id} via API: HTTP ${assetResp.code}")
+                        }
+                        streamFromResponse(assetResp)
+                    }
+                } else {
+                    throw IOException("Falha ao baixar o módulo ${entry.id}: HTTP ${response.code}")
+                }
+            }
             if (!MessageDigest.isEqual(sha.digest(), hexToBytes(expectedSha))) {
                 throw CdkSecurityException("SHA-256 divergente no módulo baixado ${entry.id}")
             }
@@ -244,12 +321,36 @@ class GithubReleaseCatalogClient(
 
     // ---- Utilitários ----
 
-    private fun buildHeaders(bearerToken: String?, accept: String): MutableMap<String, String> {
+    private fun fetchGithubReleaseAssets(owner: String, repo: String, bearerToken: String): Map<String, String> {
+        val apiUrl = requireHttps("https://api.github.com/repos/$owner/$repo/releases/latest")
+        val body = transport.execute(
+            CdkHttpRequest(apiUrl, buildHeaders(apiUrl, bearerToken, accept = "application/vnd.github+json")),
+        ).use { response ->
+            if (response.code != HttpURLConnection.HTTP_OK) {
+                throw IOException("Falha ao consultar release privada: HTTP ${response.code}")
+            }
+            readLimited(response.body, MAX_CATALOG_BYTES.toLong(), "metadados da release")
+        }
+        val root = Json.parseToJsonElement(body.toString(Charsets.UTF_8)).jsonObject
+        val assets = root["assets"]?.jsonArray ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for (elem in assets) {
+            val obj = elem.jsonObject
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+            val url = obj["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("https://api.github.com/", ignoreCase = true) } ?: continue
+            result[name] = url
+        }
+        return result
+    }
+
+    private fun buildHeaders(targetUrl: String, bearerToken: String?, accept: String): MutableMap<String, String> {
         val headers = linkedMapOf("Accept" to accept, "User-Agent" to USER_AGENT)
         val token = bearerToken?.trim()
         if (!token.isNullOrEmpty()) {
             if (!isSafeHeaderValue(token)) throw IllegalArgumentException("Token de acesso inválido")
-            headers["Authorization"] = "Bearer $token"
+            if (isTrustedAuthDestination(targetUrl, listOf(catalogUrl, signatureUrl))) {
+                headers["Authorization"] = "Bearer $token"
+            }
         }
         return headers
     }
@@ -290,13 +391,22 @@ class GithubReleaseCatalogClient(
     private class CacheInvalidException(cause: Throwable) : Exception("Cache do catálogo inválido", cause)
 
     companion object {
-        const val DEFAULT_CATALOG_URL = "https://github.com/rorati/CellDroidKit/releases/latest/download/catalog.json"
-        const val DEFAULT_SIGNATURE_URL = "https://github.com/rorati/CellDroidKit/releases/latest/download/catalog.sig"
+        const val DEFAULT_CATALOG_URL = "https://github.com/rorati/celldroidkit-modules/releases/latest/download/catalog.json"
+        const val DEFAULT_SIGNATURE_URL = "https://github.com/rorati/celldroidkit-modules/releases/latest/download/catalog.sig"
         const val CACHE_DIR_NAME = "cdk_catalog"
         const val MAX_MODULE_BYTES: Long = 16L * 1024 * 1024
         const val HTTP_NOT_MODIFIED = 304
         private const val MAX_SIGNATURE_BYTES: Long = SIG_BLOB_SIZE.toLong() * 16
         private const val USER_AGENT = "CellDroidKit"
+        private val GITHUB_LATEST_ASSET_REGEX = Regex(
+            """^https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/releases/latest/download/([^/?#]+)$""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun parseGithubLatestDownloadUrl(url: String): Triple<String, String, String>? {
+            val m = GITHUB_LATEST_ASSET_REGEX.matchEntire(url) ?: return null
+            return Triple(m.groupValues[1], m.groupValues[2], m.groupValues[3])
+        }
 
         internal fun requireHttps(url: String): String {
             if (!url.startsWith("https://", ignoreCase = true)) {
@@ -306,6 +416,30 @@ class GithubReleaseCatalogClient(
         }
 
         internal fun isSafeHeaderValue(value: String): Boolean = value.none { it < ' ' || it == '\u007F' }
+
+        internal fun effectivePort(url: URL): Int = if (url.port != -1) url.port else url.defaultPort
+
+        internal fun isTrustedAuthDestination(
+            targetUrl: String,
+            allowedOrigins: List<String>,
+        ): Boolean {
+            val target = runCatching { URL(targetUrl) }.getOrNull() ?: return false
+            if (!target.protocol.equals("https", ignoreCase = true)) return false
+            val targetHost = target.host ?: return false
+            val targetPort = effectivePort(target)
+            if (targetPort == 443 &&
+                (targetHost.equals("github.com", ignoreCase = true) ||
+                    targetHost.equals("api.github.com", ignoreCase = true))
+            ) {
+                return true
+            }
+            return allowedOrigins.any { origin ->
+                val u = runCatching { URL(origin) }.getOrNull() ?: return@any false
+                u.protocol.equals("https", ignoreCase = true) &&
+                    u.host.equals(targetHost, ignoreCase = true) &&
+                    effectivePort(u) == targetPort
+            }
+        }
 
         private fun hexToBytes(hex: String): ByteArray {
             val out = ByteArray(hex.length / 2)
@@ -331,6 +465,7 @@ class HttpUrlConnectionTransport(
     override fun execute(request: CdkHttpRequest): CdkHttpResponse {
         var url = URL(request.url)
         val originalHost = url.host
+        val originalPort = GithubReleaseCatalogClient.effectivePort(url)
         var headers = request.headers
         repeat(maxRedirects + 1) {
             if (!url.protocol.equals("https", ignoreCase = true)) {
@@ -354,7 +489,9 @@ class HttpUrlConnectionTransport(
                 connection.disconnect()
                 if (location.isNullOrBlank()) throw IOException("Redirecionamento sem destino")
                 url = URL(url, location)
-                if (!url.host.equals(originalHost, ignoreCase = true)) {
+                if (!url.host.equals(originalHost, ignoreCase = true) ||
+                    GithubReleaseCatalogClient.effectivePort(url) != originalPort
+                ) {
                     headers = headers.filterKeys { !it.equals("Authorization", ignoreCase = true) }
                 }
                 return@repeat

@@ -341,6 +341,51 @@ class CdkModuleRuntimeTest {
     }
 
     @Test
+    fun reinstallRepairsCorruptedDexJarWithPositiveLength() {
+        val installer = newInstaller()
+        val cdkFile = writeCdk(buildCdk(version = "1.0.0", versionCode = 1))
+        val initial = installer.installFromFile(cdkFile)
+        val dexJar = File(initial.dexJarPath)
+
+        // Case 1: non-ZIP garbage with positive length
+        dexJar.setWritable(true)
+        dexJar.writeBytes("corrupted-non-empty-bytes".toByteArray())
+        assertTrue(dexJar.length() > 0L)
+
+        val repairedFromGarbage = installer.installFromFile(cdkFile)
+        val repairedJar1 = File(repairedFromGarbage.dexJarPath)
+        assertFalse(repairedJar1.canWrite())
+        ZipFile(repairedJar1).use { zip ->
+            assertArrayEquals("dex-v1".toByteArray(), zip.getInputStream(zip.getEntry("classes.dex")).readBytes())
+        }
+
+        // Case 2: valid ZIP with exact same uncompressed classes.dex byte length, 1-byte flip (SHA-256 mismatch only)
+        val expectedDex = "dex-v1".toByteArray()
+        val sameLengthTamperedDex = expectedDex.copyOf().also { buf ->
+            buf[buf.lastIndex] = (buf[buf.lastIndex].toInt() xor 0x01).toByte()
+        }
+        assertEquals(expectedDex.size, sameLengthTamperedDex.size)
+        repairedJar1.setWritable(true)
+        ZipOutputStream(repairedJar1.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("classes.dex"))
+            zip.write(sameLengthTamperedDex)
+            zip.closeEntry()
+        }
+        assertTrue(repairedJar1.length() > 0L)
+
+        val repairedFromTamperedDex = installer.installFromFile(cdkFile)
+        val repairedJar2 = File(repairedFromTamperedDex.dexJarPath)
+        assertFalse(repairedJar2.canWrite())
+        ZipFile(repairedJar2).use { zip ->
+            assertArrayEquals(expectedDex, zip.getInputStream(zip.getEntry("classes.dex")).readBytes())
+        }
+        assertEquals(
+            "fixture-module",
+            newRegistry(installer, FactoryProbe(javaClass.classLoader!!, fixtureClassNames)).loadModule("fixture-module").id,
+        )
+    }
+
+    @Test
     fun tamperedOrOversizedArchivesAreRejectedWithoutLeftovers() {
         val installer = newInstaller()
         try {
@@ -665,5 +710,151 @@ class CdkModuleRuntimeTest {
             fail("Módulo acima de 16 MiB aceito")
         } catch (_: CdkSecurityException) {
         }
+    }
+
+    @Test
+    fun privateGithubLatestDownloadFallsBackToAuthenticatedApiAssets() {
+        val moduleBytes = buildCdk()
+        val base = "https://github.com/rorati/celldroidkit-modules/releases/latest/download"
+        val doc = CdkCatalogDocument(
+            generatedAtEpochSec = 1_700_000_000L,
+            modules = listOf(
+                CdkCatalogEntry(
+                    id = "fixture-module",
+                    version = "1.0.0",
+                    versionCode = 1,
+                    minApiVersion = 1,
+                    maxApiVersion = 1,
+                    displayNameKey = "module.name",
+                    descriptionKey = "module.description",
+                    downloadUrl = "$base/fixture-module-1.0.0.cdk",
+                    sha256 = sha256Hex(moduleBytes),
+                    sizeBytes = moduleBytes.size.toLong(),
+                ),
+            ),
+        )
+        val catalogBytes = json.encodeToString(CdkCatalogDocument.serializer(), doc).toByteArray()
+        val sigBytes = encodeSignatureBlob(computeKeyId(publicKey), sign(catalogBytes))
+        val releaseMeta = """
+            {
+              "assets": [
+                {"name": "catalog.json", "url": "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/1"},
+                {"name": "catalog.sig", "url": "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/2"},
+                {"name": "fixture-module-1.0.0.cdk", "url": "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/3"}
+              ]
+            }
+        """.trimIndent().toByteArray()
+
+        val transport = FakeTransport()
+        transport.handler = { req ->
+            when (req.url) {
+                "https://api.github.com/repos/rorati/celldroidkit-modules/releases/latest" -> ok(releaseMeta)
+                "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/1" -> ok(catalogBytes)
+                "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/2" -> ok(sigBytes)
+                "https://api.github.com/repos/rorati/celldroidkit-modules/releases/assets/3" -> ok(moduleBytes)
+                else -> CdkHttpResponse(404)
+            }
+        }
+        val client = GithubReleaseCatalogClient(
+            verifier = verifier,
+            cacheDir = File(tmp.root, "private_cache"),
+            catalogUrl = "$base/catalog.json",
+            signatureUrl = "$base/catalog.sig",
+            transport = transport,
+        )
+        val fetched = client.fetchCatalog(bearerToken = "priv-token")
+        assertFalse(fetched.fromCache)
+        val entry = fetched.document.modules.single()
+        val out = File(tmp.root, "private_dl/fixture.cdk")
+        client.downloadModule(entry, bearerToken = "priv-token", targetFile = out)
+        assertArrayEquals(moduleBytes, out.readBytes())
+        assertTrue(GithubReleaseCatalogClient.DEFAULT_CATALOG_URL.contains("rorati/celldroidkit-modules"))
+        assertTrue(GithubReleaseCatalogClient.DEFAULT_SIGNATURE_URL.contains("rorati/celldroidkit-modules"))
+    }
+
+    @Test
+    fun bearerTokenIsScopedToTrustedOriginsAndInstalledManifestValidatesEntryClassAndSignatureRepair() {
+        val moduleBytes = buildCdk()
+        val thirdPartyUrl = "https://cdn.thirdparty.invalid/fixture.cdk"
+        val portMismatchUrl = "https://example.invalid:8443/fixture.cdk"
+        val transport = FakeTransport()
+        transport.handler = { req ->
+            when (req.url) {
+                thirdPartyUrl, portMismatchUrl -> ok(moduleBytes)
+                else -> CdkHttpResponse(404)
+            }
+        }
+        val client = newClient(transport)
+        val baseEntry = CdkCatalogEntry(
+            id = "fixture-module",
+            version = "1.0.0",
+            versionCode = 1,
+            minApiVersion = 1,
+            maxApiVersion = 1,
+            displayNameKey = "module.name",
+            descriptionKey = "module.description",
+            downloadUrl = thirdPartyUrl,
+            sha256 = sha256Hex(moduleBytes),
+            sizeBytes = moduleBytes.size.toLong(),
+        )
+
+        client.downloadModule(
+            entry = baseEntry,
+            bearerToken = "secret-tok",
+            targetFile = File(tmp.root, "dl_thirdparty/fixture.cdk"),
+        )
+        assertNull(transport.requests.last().headers["Authorization"])
+
+        client.downloadModule(
+            entry = baseEntry.copy(downloadUrl = portMismatchUrl),
+            bearerToken = "secret-tok",
+            targetFile = File(tmp.root, "dl_portmismatch/fixture.cdk"),
+        )
+        assertNull(transport.requests.last().headers["Authorization"])
+
+        assertTrue(
+            GithubReleaseCatalogClient.isTrustedAuthDestination(
+                "https://github.com/rorati/CellDroidKit/releases/download/v1.0.0/app.apk",
+                listOf(catalogUrl),
+            ),
+        )
+        assertFalse(
+            GithubReleaseCatalogClient.isTrustedAuthDestination(
+                "https://github.com:8443/rorati/CellDroidKit/releases/download/v1.0.0/app.apk",
+                listOf(catalogUrl),
+            ),
+        )
+
+        // verifyInstalledManifest must reject malformed entryClass even if signed
+        val badManifest = ModuleManifest(
+            id = "fixture-module",
+            version = "1.0.0",
+            versionCode = 1,
+            minApiVersion = CELLDROID_MODULE_API_VERSION,
+            maxApiVersion = CELLDROID_MODULE_API_VERSION,
+            entryClass = "../BadEntryClass",
+            displayNameKey = "module.name",
+            descriptionKey = "module.description",
+            files = emptyMap(),
+        )
+        val badManifestBytes = json.encodeToString(ModuleManifest.serializer(), badManifest).toByteArray()
+        val badSigBytes = encodeSignatureBlob(computeKeyId(publicKey), sign(badManifestBytes))
+        try {
+            verifier.verifyInstalledManifest(badManifestBytes, badSigBytes, "fixture-module")
+            fail("Deveria rejeitar entryClass inválido em verifyInstalledManifest")
+        } catch (_: CdkSecurityException) {
+            // esperado
+        }
+
+        // Corrupted/missing manifest.sig must be repaired on reinstall (not skipped by isIdenticalInstall)
+        val installer = newInstaller()
+        val cdkFile = writeCdk(moduleBytes)
+        val firstInstall = installer.installFromFile(cdkFile)
+        val sigFile = File(firstInstall.installDirPath, CdkModuleInstaller.SIGNATURE_FILE)
+        assertTrue(sigFile.isFile)
+        sigFile.writeBytes(ByteArray(10) { 0x7F })
+        val repairedInstall = installer.installFromFile(cdkFile)
+        val repairedSig = File(repairedInstall.installDirPath, CdkModuleInstaller.SIGNATURE_FILE)
+        assertTrue(repairedSig.isFile && repairedSig.length() > 10L)
     }
 }

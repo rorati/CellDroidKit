@@ -270,10 +270,15 @@ class HostServicesImpl(
                         connection.connectTimeout = 10_000
                         connection.readTimeout = 20_000
                         connection.useCaches = false
-                        connection.setRequestProperty("Connection", "close")
                         headers.forEach { (k, v) ->
-                            if (k.none { it < ' ' } && v.none { it < ' ' }) connection.setRequestProperty(k, v)
+                            if (k.isNotBlank() &&
+                                k.none { it < ' ' || it == '\u007F' } &&
+                                v.none { it < ' ' || it == '\u007F' }
+                            ) {
+                                connection.setRequestProperty(k, v)
+                            }
                         }
+                        connection.setRequestProperty("Connection", "close")
                         val code = connection.responseCode
                         val stream = if (code >= 400) connection.errorStream else connection.inputStream
                         val body = stream?.use { readLimited(it, maxBytes.coerceIn(0, MAX_HTTP_BYTES).toLong()) } ?: ByteArray(0)
