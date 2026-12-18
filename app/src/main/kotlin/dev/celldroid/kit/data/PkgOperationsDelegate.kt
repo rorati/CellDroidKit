@@ -1,0 +1,902 @@
+package dev.celldroid.kit.data
+
+import android.content.Intent
+import android.net.Uri
+import dev.celldroid.kit.model.PkgIntegrityState
+import dev.celldroid.kit.model.PkgOutputMode
+import dev.celldroid.kit.model.PkgPackProfile
+import dev.celldroid.kit.model.PkgSummaryUi
+import dev.celldroid.kit.storage.FileDescriptorByteSource
+import dev.celldroid.kit.storage.SafExtractionTarget
+import dev.celldroid.kit.storage.SafFat32SplitOutputSink
+import dev.celldroid.kit.storage.SafOutputSink
+import dev.celldroid.kit.storage.SafSourceOpener
+import dev.celldroid.kit.storage.SafSplitStyle
+import dev.celldroid.core.crypto.FileDigestResult
+import dev.celldroid.core.crypto.FileHashCalculator
+import dev.celldroid.core.crypto.PkgCryptoConstants
+import dev.celldroid.core.io.CompositeByteSource
+import dev.celldroid.core.io.ChunkedOutputSink
+import dev.celldroid.core.io.Fat32Splitter
+import dev.celldroid.core.io.FileByteSource
+import dev.celldroid.core.io.MultiPartPkgSource
+import dev.celldroid.core.io.SeekableByteSource
+import dev.celldroid.core.project.FolderProfile
+import dev.celldroid.core.project.FolderValidationResult
+import dev.celldroid.core.project.FolderValidator
+import dev.celldroid.core.project.RepackManifest
+import dev.celldroid.core.self.SelfInspector
+import dev.celldroid.core.service.MergeOptions
+import dev.celldroid.core.service.PackOptions
+import dev.celldroid.core.service.PackResult
+import dev.celldroid.core.service.PkgArchive
+import dev.celldroid.core.service.PkgBatchListener
+import dev.celldroid.core.service.PkgBatchProcessor
+import dev.celldroid.core.service.PkgBatchReport
+import dev.celldroid.core.service.PkgBatchResignTask
+import dev.celldroid.core.service.PkgBatchVerifyTask
+import dev.celldroid.core.service.PkgCompatibilityAudit
+import dev.celldroid.core.service.PkgCompatibilityAuditor
+import dev.celldroid.core.service.PkgDiff
+import dev.celldroid.core.service.PkgDiffReport
+import dev.celldroid.core.service.PkgExecutionProfile
+import dev.celldroid.core.service.PkgInspection
+import dev.celldroid.core.service.PkgInspector
+import dev.celldroid.core.service.PkgMergePlan
+import dev.celldroid.core.service.PkgMergeResult
+import dev.celldroid.core.service.PkgMerger
+import dev.celldroid.core.service.PkgPackPlan
+import dev.celldroid.core.service.PkgPackPlanner
+import dev.celldroid.core.service.PkgPacker
+import dev.celldroid.core.service.PkgPatcher
+import dev.celldroid.core.service.PkgResigner
+import dev.celldroid.core.service.PkgUnpacker
+import dev.celldroid.core.service.PkgVerificationReport
+import dev.celldroid.core.service.PkgVerifier
+import dev.celldroid.core.service.PkgVirtualEntry
+import dev.celldroid.core.service.PkgWorkloadStats
+import dev.celldroid.core.service.ResignResult
+import dev.celldroid.core.service.TargetUnpackResult
+import dev.celldroid.core.service.TaskProgress
+import dev.celldroid.core.service.TaskProgressListener
+import dev.celldroid.core.service.TaskStage
+import dev.celldroid.core.service.UnpackResult
+import dev.celldroid.core.sfo.SfoCatalog
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.util.Locale
+
+/** O núcleo valida a origem antes da primeira reserva ou escrita. Uma falha anterior não toca no destino. */
+internal class DeferredOutputSink(sinkFactory: () -> ChunkedOutputSink) : ChunkedOutputSink {
+    private val pending = lazy(sinkFactory)
+    private val sink get() = pending.value
+    private val opened get() = if (pending.isInitialized()) sink else null
+    override val bytesWritten get() = opened?.bytesWritten ?: 0L
+    override val writtenFiles get() = opened?.writtenFiles.orEmpty()
+    override val writtenLabels get() = opened?.writtenLabels.orEmpty()
+    override val outputDescription get() = opened?.outputDescription.orEmpty()
+    override fun preallocate(expectedBytes: Long) = sink.preallocate(expectedBytes)
+    override fun write(data: ByteArray, offset: Int, length: Int) = sink.write(data, offset, length)
+    override fun writeDirect(buffer: ByteBuffer) = sink.writeDirect(buffer)
+    override fun seekAndPatch(offset: Long, data: ByteArray) = sink.seekAndPatch(offset, data)
+    override fun close() { opened?.close() }
+    override fun deleteAllOutputs() { opened?.deleteAllOutputs() }
+}
+
+internal inline fun <T> openAllSourcesSafely(
+    parts: List<T>,
+    open: (T) -> Pair<String, SeekableByteSource>,
+): List<Pair<String, SeekableByteSource>> {
+    val sources = ArrayList<Pair<String, SeekableByteSource>>(parts.size)
+    try {
+        for (part in parts) sources.add(open(part))
+        return sources
+    } catch (t: Throwable) {
+        sources.forEach { runCatching { it.second.close() } }
+        throw t
+    }
+}
+
+internal class PkgOperationsDelegate(
+    private val runtime: WorkspaceRuntime,
+    private val sdkLanDelegate: SdkAndLanDelegate,
+) {
+    private val _inspection = MutableStateFlow<RealPkgInspectionState?>(null)
+    val inspection: StateFlow<RealPkgInspectionState?> = _inspection.asStateFlow()
+
+    private val _packageAudit = MutableStateFlow<PkgCompatibilityAudit?>(null)
+    val packageAudit: StateFlow<PkgCompatibilityAudit?> = _packageAudit.asStateFlow()
+
+    private val _packageHashes = MutableStateFlow<FileDigestResult?>(null)
+    val packageHashes: StateFlow<FileDigestResult?> = _packageHashes.asStateFlow()
+
+    private val _hashesByPath = MutableStateFlow<Map<String, FileDigestResult>>(emptyMap())
+    val hashesByPath: StateFlow<Map<String, FileDigestResult>> = _hashesByPath.asStateFlow()
+
+    private val _integrityStates = MutableStateFlow<Map<String, PkgIntegrityState>>(emptyMap())
+    val integrityStates: StateFlow<Map<String, PkgIntegrityState>> = _integrityStates.asStateFlow()
+
+    private val _lastVerification = MutableStateFlow<PkgVerificationReport?>(null)
+    val lastVerification: StateFlow<PkgVerificationReport?> = _lastVerification.asStateFlow()
+
+    private val _verificationsByPath = MutableStateFlow<Map<String, PkgVerificationReport>>(emptyMap())
+    val verificationsByPath: StateFlow<Map<String, PkgVerificationReport>> = _verificationsByPath.asStateFlow()
+
+    private val _folderDraft = MutableStateFlow<PkgFolderDraft?>(null)
+    val folderDraft: StateFlow<PkgFolderDraft?> = _folderDraft.asStateFlow()
+
+    // ------------------------------------------------------------------ Inspeção
+
+    suspend fun inspectPackage(file: File): RealPkgInspectionState = withContext(runtime.ioDispatcher) {
+        if (!file.exists() && MultiPartPkgSource.discoverParts(file).isEmpty()) {
+            throw IOException("Arquivo não encontrado: ${file.name}")
+        }
+        val (state, audit) = MultiPartPkgSource.openAuto(file).use { source ->
+            val built = buildInspectionState(source, file.name, file.absolutePath)
+            val audited = buildAuditForSource(built.inspection, source)
+            built to audited
+        }
+        coroutineContext.ensureActive()
+        _packageHashes.value = null
+        _lastVerification.value = null
+        _packageAudit.value = audit
+        _inspection.value = state
+        recordRecentIfDurable(file.absolutePath)
+        state
+    }
+
+    suspend fun inspectPackage(
+        source: SeekableByteSource,
+        displayName: String,
+        displayPath: String,
+    ): RealPkgInspectionState = withContext(runtime.ioDispatcher) {
+        val state = buildInspectionState(source, displayName, displayPath)
+        val audited = buildAuditForSource(state.inspection, source)
+        coroutineContext.ensureActive()
+        _packageHashes.value = null
+        _lastVerification.value = null
+        _packageAudit.value = audited
+        _inspection.value = state
+        recordRecentIfDurable(displayPath)
+        state
+    }
+
+    private suspend fun recordRecentIfDurable(path: String) {
+        val local = File(path)
+        val durable = if (path.startsWith("content://")) {
+            runtime.appContext != null && runtime.storageAccessManager.isUriPersistedForRead(Uri.parse(path))
+        } else local.isAbsolute && local.isFile
+        if (durable) runtime.preferencesStore.recordRecentPackage(path)
+    }
+
+    fun clearInspection() {
+        _inspection.value = null
+        _packageAudit.value = null
+        _packageHashes.value = null
+        _lastVerification.value = null
+    }
+
+    private fun buildAuditForSource(inspection: PkgInspection, source: SeekableByteSource): PkgCompatibilityAudit {
+        val ebootInspection = runCatching {
+            val ebootItem = inspection.items.firstOrNull {
+                !it.isDirectory && it.path.equals("USRDIR/EBOOT.BIN", ignoreCase = true)
+            } ?: return@runCatching null
+            PkgArchive.open(source, runtime.engine(), ownsSource = false).use { archive ->
+                val prefix = archive.readItemPrefix(ebootItem, SelfInspector.DEFAULT_PREFIX_BYTES)
+                SelfInspector.inspect(prefix, ebootItem.size)
+            }
+        }.getOrNull()
+        return PkgCompatibilityAuditor.audit(inspection, ebootInspection)
+    }
+
+    private fun buildInspectionState(source: SeekableByteSource, displayName: String, displayPath: String): RealPkgInspectionState {
+        val inspection = PkgInspector(runtime.engine()).inspect(source)
+        val partCount = when (source) {
+            is MultiPartPkgSource -> source.parts.size
+            is CompositeByteSource -> source.parts.size
+            else -> inspection.partCount
+        }
+        return RealPkgInspectionState(
+            summary = mapSummaryImpl(inspection, displayName, displayPath, partCount),
+            icon0Bytes = inspection.icon0,
+            pic1Bytes = inspection.pic1,
+            sfo = inspection.sfo,
+            inspection = inspection,
+            sourcePath = displayPath,
+            engineLabel = runtime.cryptoProvider.activeEngineLabel(runtime.threads),
+        )
+    }
+
+    suspend fun auditCurrentPackage(): PkgCompatibilityAudit? = withContext(runtime.ioDispatcher) {
+        val state = _inspection.value ?: return@withContext null
+        val path = state.sourcePath
+        val ebootItem = state.inspection.items.firstOrNull {
+            !it.isDirectory && it.path.equals("USRDIR/EBOOT.BIN", ignoreCase = true)
+        }
+        val ebootInspection = if (ebootItem == null) {
+            null
+        } else {
+            runCatching {
+                val isLocal = File(path).isAbsolute
+                if (isLocal) {
+                    sdkLanDelegate.inspectPkgBinaryEntry(File(path), ebootItem.path)
+                } else {
+                    val src = openInspectedSource(state)
+                    src.use { sdkLanDelegate.inspectPkgBinaryEntry(it, ebootItem.path) }
+                }
+            }.getOrNull()
+        }
+        PkgCompatibilityAuditor.audit(state.inspection, ebootInspection).also { _packageAudit.value = it }
+    }
+
+    private fun openInspectedSource(state: RealPkgInspectionState): SeekableByteSource {
+        val path = state.sourcePath
+        if (File(path).isAbsolute) return MultiPartPkgSource.openAuto(File(path))
+        val context = runtime.requireContext()
+        val uri = Uri.parse(path)
+        val sourceTreeUri = SafSourceOpener.sourceTreeUri(context, uri)
+        return SafSourceOpener.openSingleOrSplitSource(context, uri, sourceTreeUri, state.summary.fileName).first
+    }
+
+    suspend fun computeCurrentPackageHashes(): FileDigestResult {
+        val state = _inspection.value ?: throw IOException("Nenhum pacote aberto para calcular hash.")
+        val srcPath = state.sourcePath
+        return runtime.runGovernedTask(
+            title = "Calcular SHA-256 / SHA-1",
+            detail = state.summary.fileName,
+            stage = TaskStage.VERIFYING,
+            totalBytes = state.summary.totalSizeBytes,
+            outputPath = srcPath,
+        ) { listener, token ->
+            openInspectedSource(state).use { source ->
+                val result = FileHashCalculator.compute(source, runtime.engine(), token, listener, state.summary.fileName)
+                _hashesByPath.update { it + (srcPath to result) }
+                if (_inspection.value?.sourcePath == srcPath) _packageHashes.value = result
+                result
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ Verificação
+
+    suspend fun verifyPackage(file: File, verifyHanSignature: Boolean = true): PkgVerificationReport {
+        val key = file.absolutePath
+        _integrityStates.update { it + (key to PkgIntegrityState.CHECKING) }
+        return try {
+            val totalSize = withContext(runtime.ioDispatcher) { runtime.packageSize(file) }
+            val report = runtime.runGovernedTask(
+                title = "Verificar integridade",
+                detail = file.name,
+                stage = TaskStage.VERIFYING,
+                totalBytes = totalSize,
+                outputPath = key,
+            ) { listener, token ->
+                PkgVerifier(runtime.engine(), governor = runtime.configuredGovernor()).verify(
+                    file, verifyHanSignature, listener, token,
+                )
+            }
+            _verificationsByPath.update { it + (key to report) }
+            if (_inspection.value?.sourcePath == key) {
+                _lastVerification.value = report
+            }
+            _integrityStates.update {
+                it + (key to if (report.isValid) PkgIntegrityState.VALID else PkgIntegrityState.INVALID)
+            }
+            report
+        } catch (t: Throwable) {
+            _integrityStates.update { it + (key to PkgIntegrityState.UNCHECKED) }
+            throw t
+        }
+    }
+
+    suspend fun verifyPackageUri(
+        docUri: Uri,
+        displayName: String,
+        treeUri: Uri? = null,
+        verifyHanSignature: Boolean = true,
+    ): PkgVerificationReport {
+        val key = docUri.toString()
+        _integrityStates.update { it + (key to PkgIntegrityState.CHECKING) }
+        return try {
+            val ctx = runtime.requireContext()
+            val report = runtime.runGovernedTask(
+                title = "Verificar integridade (SAF)",
+                detail = displayName,
+                stage = TaskStage.VERIFYING,
+                outputPath = key,
+            ) { listener, token ->
+                SafSourceOpener.openSingleOrSplitSource(ctx, docUri, treeUri, displayName).first.use { source ->
+                    PkgVerifier(runtime.engine(), governor = runtime.configuredGovernor()).verify(
+                        source, verifyHanSignature, listener, token,
+                    )
+                }
+            }
+            _verificationsByPath.update { it + (key to report) }
+            if (_inspection.value?.sourcePath == key) {
+                _lastVerification.value = report
+            }
+            _integrityStates.update {
+                it + (key to if (report.isValid) PkgIntegrityState.VALID else PkgIntegrityState.INVALID)
+            }
+            report
+        } catch (t: Throwable) {
+            _integrityStates.update { it + (key to PkgIntegrityState.UNCHECKED) }
+            throw t
+        }
+    }
+
+    // ------------------------------------------------------------------ Extração
+
+    suspend fun unpackPackage(
+        pkgFile: File,
+        outDir: File,
+        selectedPaths: Set<String>? = null,
+    ): UnpackResult {
+        val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
+        return runtime.runGovernedTask(
+            title = if (selectedPaths == null) "Extrair pacote" else "Extrair seleção",
+            detail = pkgFile.name,
+            stage = TaskStage.UNPACKING,
+            outputPath = outDir.absolutePath,
+        ) { listener, token ->
+            PkgArchive.open(pkgFile, runtime.engine()).use { archive ->
+                val required = archive.items
+                    .filter { !it.isDirectory }
+                    .filter { item -> selectedPaths == null || selectedPaths.any { s -> matchesSelection(item.path, item.rawName, s) } }
+                    .sumOf { it.size }
+                runtime.ensureFreeSpace(outDir, required)
+                PkgUnpacker(runtime.engine(), governor = runtime.configuredGovernor()).unpack(
+                    archive, outDir, selectedPaths, writeManifest, listener, token,
+                )
+            }
+        }
+    }
+
+    suspend fun unpackPackageFileToSafTree(
+        pkgFile: File,
+        targetTreeUri: Uri,
+        folderName: String,
+        selectedPaths: Set<String>? = null,
+    ): TargetUnpackResult {
+        val ctx = runtime.requireContext()
+        val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
+        return runtime.runGovernedTask(
+            title = "Extrair pacote para SAF",
+            detail = pkgFile.name,
+            stage = TaskStage.UNPACKING,
+            outputPath = folderName,
+        ) { listener, token ->
+            PkgArchive.open(pkgFile, runtime.engine()).use { archive ->
+                val target = SafExtractionTarget(ctx, targetTreeUri, folderName)
+                PkgUnpacker(runtime.engine(), governor = runtime.configuredGovernor()).unpackToTarget(
+                    archive, target, selectedPaths, writeManifest, listener, token,
+                )
+            }
+        }
+    }
+
+    suspend fun unpackPackageUriToSafTree(
+        docUri: Uri,
+        displayName: String,
+        targetTreeUri: Uri,
+        folderName: String,
+        selectedPaths: Set<String>? = null,
+        sourceTreeUri: Uri? = null,
+    ): TargetUnpackResult {
+        val ctx = runtime.requireContext()
+        val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
+        return runtime.runGovernedTask(
+            title = "Extrair pacote SAF",
+            detail = displayName,
+            stage = TaskStage.UNPACKING,
+            outputPath = folderName,
+        ) { listener, token ->
+            SafSourceOpener.openSingleOrSplitSource(ctx, docUri, sourceTreeUri, displayName).first.use { source ->
+                PkgArchive.open(source, runtime.engine(), ownsSource = false).use { archive ->
+                    val target = SafExtractionTarget(ctx, targetTreeUri, folderName)
+                    PkgUnpacker(runtime.engine(), governor = runtime.configuredGovernor()).unpackToTarget(
+                        archive, target, selectedPaths, writeManifest, listener, token,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun matchesSelection(path: String, rawName: String, selection: String): Boolean {
+        val s = selection.trim('/')
+        return rawName == selection || path == s || path.startsWith("$s/")
+    }
+
+    // ------------------------------------------------------------------ Empacotamento e Conversão
+
+    suspend fun loadFolderDraft(sourceDir: File): PkgFolderDraft = withContext(runtime.ioDispatcher) {
+        val manifest = RepackManifest.readFrom(sourceDir)
+        val profile = if (manifest?.isCustomPath == true) FolderProfile.CUSTOM_PATH else FolderValidator.detectProfile(sourceDir)
+        val validation = FolderValidator.validate(sourceDir, profile)
+        val sfo = validation.sfo
+        val isCustom = profile == FolderProfile.CUSTOM_PATH
+        val contentId = manifest?.contentId?.takeIf { it.isNotBlank() }
+            ?: sfo?.getString("CONTENT_ID")?.takeIf { it.isNotBlank() }
+            ?: if (isCustom) dev.celldroid.kit.model.ContentIdValidator.CUSTOM_PATH_DEFAULT_CONTENT_ID else null
+        val titleId = sfo?.titleId?.takeIf { it.isNotBlank() } ?: contentId?.let(::titleIdFromContentIdImpl).orEmpty()
+        runtime.loadTelemetry()
+        var workload: PkgWorkloadStats? = null
+        val plan = PkgPackPlanner.planFolder(sourceDir, PackOptions(
+            contentId = contentId, profile = profile, validation = validation,
+        )) { workload = it }
+        val draft = PkgFolderDraft(
+            sourceDir = sourceDir,
+            folderProfile = profile,
+            packProfile = if (isCustom) PkgPackProfile.CUSTOM_HDD_PATH else PkgPackProfile.STANDARD_APP,
+            validation = validation,
+            manifest = manifest,
+            sfo = sfo,
+            suggestedContentId = contentId,
+            title = sfo?.title?.takeIf { it.isNotBlank() } ?: sourceDir.name,
+            titleId = titleId,
+            appVersion = sfo?.appVer ?: sfo?.version ?: "",
+            categoryLabel = if (isCustom) PkgPackProfile.CUSTOM_HDD_PATH.title else SfoCatalog.categoryLabel(sfo?.category),
+            suggestedOutputMode = if (manifest?.isFinalized == true) PkgOutputMode.FINALIZED_HAN else PkgOutputMode.DEBUG_STANDARD,
+            hasIcon0 = File(sourceDir, "ICON0.PNG").isFile,
+            plan = plan,
+            workload = workload,
+            executionProfile = workload?.let { previewProfile(it, runtime.preferencesStore.preferences.value.defaultOutputDir) },
+        )
+        _folderDraft.value = draft
+        draft
+    }
+
+    private fun previewProfile(stats: PkgWorkloadStats, outputDir: String): PkgExecutionProfile {
+        val shared = stats.isSharedStorage || PkgWorkloadStats.isSharedStoragePath(File(outputDir))
+        return runtime.configuredGovernor().preview(stats.copy(isSharedStorage = shared), runtime.engine())
+    }
+
+    suspend fun previewPack(
+        draft: PkgFolderDraft,
+        profile: PkgPackProfile,
+        mode: PkgOutputMode,
+        outputDir: String,
+        splitFat32: Boolean,
+    ): Pair<PkgPackPlan?, PkgExecutionProfile?> = withContext(runtime.ioDispatcher) {
+        val finalized = mode == PkgOutputMode.FINALIZED_HAN
+        var workload = draft.workload
+        val plan = if (profile == draft.packProfile) draft.plan else {
+            val folderProfile = if (profile == PkgPackProfile.CUSTOM_HDD_PATH) FolderProfile.CUSTOM_PATH else FolderProfile.STANDARD
+            workload = null
+            PkgPackPlanner.planFolder(draft.sourceDir, PackOptions(
+                profile = folderProfile, finalized = finalized, contentId = draft.suggestedContentId,
+            )) { workload = it }
+        }
+        plan?.copy(finalized = finalized) to workload?.let {
+            previewProfile(it.copy(finalized = finalized, splitFat32 = splitFat32), outputDir)
+        }
+    }
+
+    suspend fun packFolder(
+        sourceDir: File,
+        outputFile: File,
+        request: PkgPackRequest = PkgPackRequest(),
+    ): PackResult {
+        val options = toPackOptions(request)
+        return runtime.runGovernedTask(
+            title = if (options.finalized == true) "Empacotar (Modo Finalizado)" else "Empacotar (Modo Padrão)",
+            detail = sourceDir.name,
+            stage = TaskStage.PACKING,
+            outputPath = outputFile.absolutePath,
+        ) { listener, token ->
+            val validation = validationForPack(sourceDir, options)
+            runtime.ensureFreeSpace(
+                outputFile.absoluteFile.parentFile ?: outputFile.absoluteFile,
+                validation.totalBytes + PACK_OVERHEAD_BYTES,
+            )
+            PkgPacker(runtime.engine(), governor = runtime.configuredGovernor()).pack(
+                sourceDir, outputFile, options.copy(validation = validation), listener, token,
+            )
+        }
+    }
+
+    suspend fun packFolderToSafTree(
+        sourceDir: File,
+        outputTreeUri: Uri,
+        outputName: String,
+        request: PkgPackRequest = PkgPackRequest(),
+    ): PackResult {
+        val ctx = runtime.requireContext()
+        val options = toPackOptions(request)
+        return runtime.runGovernedTask(
+            title = if (options.finalized == true) "Empacotar Finalizado (SAF)" else "Empacotar Padrão (SAF)",
+            detail = sourceDir.name,
+            stage = TaskStage.PACKING,
+            outputPath = outputName,
+        ) { listener, token ->
+            val validation = validationForPack(sourceDir, options)
+            val sink = createSafPkgSink(ctx, outputTreeUri, outputName, request.splitFat32, request.maxPartBytes)
+            PkgPacker(runtime.engine(), governor = runtime.configuredGovernor()).packToSink(
+                sourceDir, sink, options.copy(validation = validation), listener, token,
+            )
+        }
+    }
+
+    private fun validationForPack(sourceDir: File, options: PackOptions): FolderValidationResult {
+        val manifest = if (options.useManifest) RepackManifest.readFrom(sourceDir) else null
+        val profile = options.profile
+            ?: if (manifest?.isCustomPath == true) FolderProfile.CUSTOM_PATH else FolderValidator.detectProfile(sourceDir)
+        // O conteúdo pode ter sido editado após a prévia, inclusive sem alterar o tamanho.
+        return FolderValidator.validate(sourceDir, profile)
+    }
+
+    suspend fun resignPackage(
+        sourceFile: File,
+        outputFile: File,
+        targetMode: PkgOutputMode,
+        splitFat32: Boolean = false,
+        maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+    ): ResignResult {
+        val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
+        val size = withContext(runtime.ioDispatcher) { runtime.packageSize(sourceFile) }
+        return runtime.runGovernedTask(
+            title = if (finalized) "Converter para Modo Finalizado" else "Converter para Modo Padrão",
+            detail = sourceFile.name,
+            stage = TaskStage.SIGNING,
+            totalBytes = size,
+            outputPath = outputFile.absolutePath,
+        ) { listener, token ->
+            runtime.ensureFreeSpace(
+                outputFile.absoluteFile.parentFile ?: outputFile.absoluteFile,
+                size + PACK_OVERHEAD_BYTES,
+            )
+            PkgResigner(runtime.engine(), governor = runtime.configuredGovernor()).resign(
+                sourceFile = sourceFile,
+                outputFile = outputFile,
+                finalized = finalized,
+                splitFat32 = splitFat32,
+                maxPartBytes = maxPartBytes,
+                listener = listener,
+                cancellation = token,
+            )
+        }
+    }
+
+    suspend fun resignPackageFileToSafTree(
+        sourceFile: File,
+        outputTreeUri: Uri,
+        outputName: String,
+        targetMode: PkgOutputMode,
+        splitFat32: Boolean = false,
+        maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+    ): ResignResult {
+        val ctx = runtime.requireContext()
+        val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
+        val size = withContext(runtime.ioDispatcher) { runtime.packageSize(sourceFile) }
+        return runtime.runGovernedTask(
+            title = if (finalized) "Converter para Finalizado (SAF)" else "Converter para Padrão (SAF)",
+            detail = sourceFile.name,
+            stage = TaskStage.SIGNING,
+            totalBytes = size,
+            outputPath = outputName,
+        ) { listener, token ->
+            PkgArchive.open(sourceFile, runtime.engine()).use { archive ->
+                val sink = createSafPkgSink(ctx, outputTreeUri, outputName, splitFat32, maxPartBytes)
+                PkgResigner(runtime.engine(), governor = runtime.configuredGovernor()).resign(
+                    archive, sink, finalized, splitFat32, isSharedStorage = true, listener = listener, cancellation = token,
+                )
+            }
+        }
+    }
+
+    suspend fun resignPackageUriToSafTree(
+        docUri: Uri,
+        displayName: String,
+        outputTreeUri: Uri,
+        outputName: String,
+        targetMode: PkgOutputMode,
+        splitFat32: Boolean = false,
+        sourceTreeUri: Uri? = null,
+        maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+    ): ResignResult {
+        val ctx = runtime.requireContext()
+        val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
+        return runtime.runGovernedTask(
+            title = if (finalized) "Converter para Finalizado (SAF)" else "Converter para Padrão (SAF)",
+            detail = displayName,
+            stage = TaskStage.SIGNING,
+            outputPath = outputName,
+        ) { listener, token ->
+            SafSourceOpener.openSingleOrSplitSource(ctx, docUri, sourceTreeUri, displayName).first.use { source ->
+                PkgArchive.open(source, runtime.engine(), ownsSource = false).use { archive ->
+                    val sink = createSafPkgSink(ctx, outputTreeUri, outputName, splitFat32, maxPartBytes)
+                    PkgResigner(runtime.engine(), governor = runtime.configuredGovernor()).resign(
+                        archive, sink, finalized, splitFat32, isSharedStorage = true, listener = listener, cancellation = token,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun createSafPkgSink(
+        context: android.content.Context,
+        outputTreeUri: Uri,
+        outputName: String,
+        splitFat32: Boolean,
+        maxPartBytes: Long,
+    ): ChunkedOutputSink = DeferredOutputSink {
+        if (splitFat32) {
+            SafFat32SplitOutputSink(context, outputTreeUri, outputName, maxPartBytes, SafSplitStyle.PKG_666XX)
+        } else {
+            SafOutputSink(context, outputTreeUri, outputName)
+        }
+    }
+
+    suspend fun patchPackage(
+        sourceFile: File,
+        outputFile: File,
+        replacements: List<PkgVirtualEntry> = emptyList(),
+        removals: Set<String> = emptySet(),
+    ): PackResult = runtime.runGovernedTask(
+        title = "Aplicar alterações ao PKG", detail = sourceFile.name,
+        stage = TaskStage.PACKING, outputPath = outputFile.absolutePath,
+    ) { listener, token ->
+        require(replacements.isNotEmpty() || removals.isNotEmpty()) { "Escolha uma alteração para aplicar." }
+        require(sourceFile.canonicalFile != outputFile.canonicalFile) { "Escolha um destino diferente da origem." }
+        requireNewOutput(outputFile)
+        val patcher = PkgPatcher(runtime.engine(), governor = runtime.configuredGovernor())
+        patcher.checkOutputSize = { bytes -> runtime.ensureFreeSpace(outputFile.absoluteFile.parentFile!!, bytes) }
+        patcher.patch(sourceFile, outputFile, replacements, removals, listener = listener, cancellation = token)
+    }
+
+    private fun requireNewOutput(output: File) {
+        require(Files.notExists(output.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+            "O destino já existe ou está inacessível. Escolha outro nome para ${output.name}."
+        }
+    }
+
+    suspend fun comparePackages(pkgA: File, pkgB: File): PkgDiffReport = withContext(runtime.ioDispatcher) {
+        PkgDiff.compare(pkgA, pkgB, runtime.engine())
+    }
+
+    suspend fun planMergePackages(
+        sourcePackages: List<File>,
+        options: MergeOptions = MergeOptions(),
+    ): PkgMergePlan = withContext(runtime.ioDispatcher) {
+        PkgMerger(runtime.engine(), governor = runtime.configuredGovernor()).planMerge(sourcePackages, options)
+    }
+
+    suspend fun mergePackages(
+        sourcePackages: List<File>,
+        outputFile: File,
+        options: MergeOptions = MergeOptions(),
+    ): PkgMergeResult {
+        val totalInputBytes = withContext(runtime.ioDispatcher) {
+            sourcePackages.sumOf { runtime.packageSize(it) }
+        }
+        return runtime.runGovernedTask(
+            title = if (options.finalized) "Mesclar pacotes (Modo Finalizado)" else "Mesclar pacotes (Modo Padrão)",
+            detail = "${sourcePackages.size} pacotes → ${outputFile.name}",
+            stage = TaskStage.PACKING,
+            totalBytes = totalInputBytes,
+            outputPath = outputFile.absolutePath,
+        ) { listener, token ->
+            val merger = PkgMerger(runtime.engine(), governor = runtime.configuredGovernor())
+            val plan = merger.planMerge(sourcePackages, options)
+            runtime.ensureFreeSpace(
+                outputFile.absoluteFile.parentFile ?: outputFile.absoluteFile,
+                plan.estimatedTotalSize + PACK_OVERHEAD_BYTES,
+            )
+            merger.merge(
+                sourcePackages = sourcePackages,
+                outputFile = outputFile,
+                options = options,
+                listener = listener,
+                cancellation = token,
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ Lote
+
+    private fun packagesIn(dir: File): List<File> {
+        val files = dir.listFiles { file -> file.extension.equals("pkg", ignoreCase = true) && file.isFile }
+            ?: throw IOException("Não foi possível listar a pasta de origem.")
+        require(files.isNotEmpty()) { "Nenhum arquivo .pkg nesta pasta." }
+        return files.sortedBy { it.name }
+    }
+
+    private fun batchProgress(files: List<File>, stage: TaskStage, listener: TaskProgressListener): PkgBatchListener {
+        val offsets = LongArray(files.size + 1)
+        files.forEachIndexed { index, file -> offsets[index + 1] = offsets[index] + file.length() }
+        return PkgBatchListener { progress ->
+            val done = progress.completedTasks + progress.failedTasks
+            val label = if (done == files.size) "" else "${done + 1}/${files.size} · ${progress.currentLabel}"
+            val bytes = offsets[done] + if (done == files.size) 0L else {
+                val size = offsets[done + 1] - offsets[done]
+                (size * (progress.task?.fraction?.toDouble() ?: 0.0)).toLong()
+            }
+            listener.onProgress(TaskProgress(stage, bytes, offsets.last(), label, done, files.size))
+        }
+    }
+
+    suspend fun batchVerifyFolder(dir: File): PkgBatchReport<PkgVerificationReport> = runtime.runGovernedTask(
+        title = "Verificar lote", detail = dir.name, stage = TaskStage.VERIFYING,
+    ) { listener, token ->
+        val files = packagesIn(dir)
+        PkgBatchProcessor(runtime.engine(), governor = runtime.configuredGovernor()).batchVerify(
+            files.map { PkgBatchVerifyTask(it) },
+            listener = batchProgress(files, TaskStage.VERIFYING, listener), cancellation = token,
+        )
+    }
+
+    suspend fun batchResignFolder(
+        dir: File,
+        outputDir: File,
+        targetMode: PkgOutputMode,
+    ): PkgBatchReport<ResignResult> = runtime.runGovernedTask(
+        title = "Converter lote para Modo ${targetMode.badge}", detail = dir.name,
+        stage = TaskStage.SIGNING, outputPath = outputDir.absolutePath,
+    ) { listener, token ->
+        require(dir.canonicalFile != outputDir.canonicalFile) { "Escolha outra pasta para a saída." }
+        val files = packagesIn(dir)
+        val names = HashSet<String>()
+        val tasks = files.map { file ->
+            require(names.add(file.name.lowercase(Locale.ROOT))) {
+                "Há nomes que diferem apenas por maiúsculas e minúsculas. Renomeie ${file.name} antes da conversão."
+            }
+            token.throwIfCancelled()
+            val output = File(outputDir, file.name)
+            requireNewOutput(output)
+            PkgBatchResignTask(file, output, targetMode == PkgOutputMode.FINALIZED_HAN)
+        }
+        runtime.ensureFreeSpace(outputDir, files.sumOf { it.length() } + PACK_OVERHEAD_BYTES)
+        PkgBatchProcessor(runtime.engine(), governor = runtime.configuredGovernor()).batchResign(
+            tasks, listener = batchProgress(files, TaskStage.SIGNING, listener), cancellation = token,
+        )
+    }
+
+    // ------------------------------------------------------------------ FAT32 PKG e compartilhamento
+
+    suspend fun splitFat32(
+        source: File,
+        outputBase: File = source,
+        maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+        deleteSourceAfter: Boolean = false,
+    ): List<File> {
+        val total = withContext(runtime.ioDispatcher) { source.length() }
+        return runtime.taskCoordinator.run(
+            title = "Dividir para FAT32",
+            detail = source.name,
+            stage = TaskStage.SPLITTING,
+            totalBytes = total,
+            outputPath = outputBase.absolutePath,
+        ) { listener, token ->
+            runtime.ensureFreeSpace(outputBase.absoluteFile.parentFile ?: outputBase.absoluteFile, total)
+            val parts = Fat32Splitter.splitFile(source, outputBase, maxPartBytes, listener, token)
+            if (deleteSourceAfter && parts.none { it.absoluteFile == source.absoluteFile }) source.delete()
+            parts
+        }
+    }
+
+    suspend fun joinFat32(
+        firstPart: File,
+        destination: File = defaultJoinDestinationImpl(firstPart),
+    ): File {
+        val (parts, total) = withContext(runtime.ioDispatcher) {
+            val found = MultiPartPkgSource.discoverParts(firstPart)
+            if (found.isEmpty()) throw IOException("Nenhuma parte .66600 encontrada para ${firstPart.name}")
+            found to found.sumOf { it.length() }
+        }
+        return runtime.taskCoordinator.run(
+            title = "Juntar partes FAT32",
+            detail = "${parts.size} partes",
+            stage = TaskStage.JOINING,
+            totalBytes = total,
+            outputPath = destination.absolutePath,
+        ) { listener, token ->
+            runtime.ensureFreeSpace(destination.absoluteFile.parentFile ?: destination.absoluteFile, total)
+            Fat32Splitter.joinParts(parts, destination, listener, token)
+        }
+    }
+
+    suspend fun splitPkgToSafTree(
+        sourceFile: File?,
+        sourceUri: Uri?,
+        sourceName: String,
+        outputTreeUri: Uri,
+        maxPartBytes: Long = PkgCryptoConstants.FAT32_SAFE_SPLIT_SIZE,
+    ): List<String> {
+        val ctx = runtime.requireContext()
+        return runtime.runGovernedTask(
+            title = "Dividir para FAT32 (SAF)",
+            detail = sourceName,
+            stage = TaskStage.SPLITTING,
+            outputPath = sourceName,
+        ) { listener, token ->
+            val source = when {
+                sourceFile != null -> FileByteSource(sourceFile)
+                sourceUri != null -> FileDescriptorByteSource.openFromUri(ctx.contentResolver, sourceUri)
+                else -> throw IOException("Selecione um arquivo de origem.")
+            }
+            source.use {
+                val sink = SafFat32SplitOutputSink(ctx, outputTreeUri, sourceName, maxPartBytes, SafSplitStyle.PKG_666XX)
+                Fat32Splitter.splitSource(it, sourceName, sink, listener, token)
+                sink.writtenLabels
+            }
+        }
+    }
+
+    suspend fun joinSafPkgPartsToTree(
+        partTreeUri: Uri,
+        firstPartName: String,
+        outputTreeUri: Uri,
+        outputFileName: String,
+    ): String {
+        val ctx = runtime.requireContext()
+        return runtime.runGovernedTask(
+            title = "Juntar partes FAT32 (SAF)",
+            detail = firstPartName,
+            stage = TaskStage.JOINING,
+            outputPath = outputFileName,
+        ) { listener, token ->
+            val tree = androidx.documentfile.provider.DocumentFile.fromTreeUri(ctx, partTreeUri)
+                ?: throw IOException("Pasta SAF de origem inválida.")
+            val docs = SafSourceOpener.collectSequentialParts(tree, firstPartName, SafSplitStyle.PKG_666XX)
+            if (docs.isEmpty()) throw IOException("Nenhuma parte .66600 encontrada em SAF para '$firstPartName'.")
+            require(partTreeUri != outputTreeUri || docs.none { it.name.equals(outputFileName, true) }) {
+                "Escolha um destino diferente das partes de origem."
+            }
+            val parts = openAllSourcesSafely(docs) { doc ->
+                token.throwIfCancelled()
+                (doc.name ?: "parte") to FileDescriptorByteSource.openFromUri(ctx.contentResolver, doc.uri)
+            }
+            try {
+                val sink = DeferredOutputSink { SafOutputSink(ctx, outputTreeUri, outputFileName) }
+                Fat32Splitter.joinSources(parts, sink, listener, token)
+                sink.outputDescription
+            } finally {
+                parts.forEach { runCatching { it.second.close() } }
+            }
+        }
+    }
+
+    fun buildShareOrInstallIntent(
+        pkgFile: File,
+        contentId: String,
+        titleId: String,
+        isFat32Split: Boolean = false,
+        partsCount: Int = 1,
+    ): Intent {
+        val bridge = runtime.webmanBridge ?: throw IllegalStateException("Integração de envio indisponível")
+        return bridge.buildInstallOrShareIntent(pkgFile, contentId, titleId, isFat32Split, partsCount)
+    }
+
+    fun buildShareOrInstallIntent(summary: PkgSummaryUi): Intent {
+        if (!summary.filePath.startsWith("content://")) {
+            return buildShareOrInstallIntent(
+                File(summary.filePath), summary.contentId, summary.titleId,
+                summary.isMultiPartFat32, summary.fat32PartsCount,
+            )
+        }
+        val bridge = runtime.webmanBridge ?: throw IllegalStateException("Integração de envio indisponível")
+        val ctx = runtime.requireContext()
+        val uri = Uri.parse(summary.filePath)
+        val uris = if (summary.isMultiPartFat32) {
+            val tree = SafSourceOpener.sourceTreeUri(ctx, uri)
+                ?: throw IOException("Selecione a pasta de origem para enviar todas as partes.")
+            SafSourceOpener.siblingPartUris(ctx, uri, tree, summary.fileName).also {
+                if (it.size != summary.fat32PartsCount) throw IOException("O conjunto de partes mudou.")
+            }
+        } else listOf(uri)
+        return bridge.buildInstallOrShareIntentFromUris(
+            uris, summary.fileName, summary.filePath, summary.contentId, summary.titleId,
+            summary.isMultiPartFat32, summary.fat32PartsCount,
+        )
+    }
+}

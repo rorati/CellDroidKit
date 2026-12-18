@@ -1,0 +1,519 @@
+package dev.celldroid.kit.console
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import dev.celldroid.core.net.ConsoleProbeResult
+import dev.celldroid.core.net.ConsoleWebmanClient
+import dev.celldroid.core.net.ConsoleWebmanException
+import dev.celldroid.kit.model.ConsoleProfile
+import dev.celldroid.kit.model.connectionKey
+import dev.celldroid.kit.model.defaultConsoleNameForHost
+import java.io.IOException
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+sealed interface ConsoleConnectionState {
+    data object Disconnected : ConsoleConnectionState
+    data object Scanning : ConsoleConnectionState
+    data class Connecting(
+        val host: String,
+        val name: String = host,
+    ) : ConsoleConnectionState
+    data class Connected(
+        val profileId: String,
+        val name: String,
+        val host: String,
+        val port: Int,
+        val webmanVersion: String?,
+        val cpuTempC: Int?,
+        val rsxTempC: Int?,
+        val isLiteEdition: Boolean = false,
+        val autoDetected: Boolean = false,
+    ) : ConsoleConnectionState
+    data class Offline(
+        val host: String,
+        val message: String,
+    ) : ConsoleConnectionState
+}
+
+enum class ConnectTestStage {
+    CONNECTING,
+    READING_NAME,
+    LOADING_STATUS,
+}
+
+data class ConnectProfileOutcome(
+    val profile: ConsoleProfile,
+    val status: ConsoleProbeResult?,
+)
+
+data class DiscoveredConsole(
+    val host: String,
+    val port: Int,
+    val name: String,
+    val webmanVersion: String?,
+    val cpuTempC: Int?,
+    val rsxTempC: Int?,
+    val isLiteEdition: Boolean = false,
+)
+
+data class NetworkScanProgress(
+    val scanned: Int,
+    val total: Int,
+    val subnetPrefix: String?,
+)
+
+sealed interface NetworkScanOutcome {
+    data class Completed(
+        val consoles: List<DiscoveredConsole>,
+        val subnetPrefix: String,
+    ) : NetworkScanOutcome
+
+    data object WifiRequired : NetworkScanOutcome
+}
+
+/**
+ * Gerencia a conexão multi-console com o servidor local webMAN MOD **exclusivamente com o app aberto**,
+ * replicando o fluxo do wMANdroid (ping -> leitura de nome xRegistry -> status -> notificação TV -> polling).
+ * Em segundo plano ([suspendForBackground]), toda varredura, socket e polling são encerrados imediatamente.
+ */
+class ConsoleConnectionManager(
+    private val context: Context?,
+    private val scope: CoroutineScope,
+    private val pingFn: suspend (String, Int) -> Result<Unit> = { host, port ->
+        ConsoleWebmanClient.ping(host, port)
+    },
+    private val probeFn: suspend (String, Int) -> Result<ConsoleProbeResult> = { host, port ->
+        ConsoleWebmanClient.getStatus(host, port)
+    },
+    private val deviceNameFn: suspend (String, Int, String) -> String? = { host, port, pwd ->
+        ConsoleWebmanClient.getDeviceName(host, port, pwd)
+    },
+    private val notifyConnectFn: suspend (String, Int, String) -> Result<Unit> = { host, port, msg ->
+        ConsoleWebmanClient.sendConnectNotification(host, port, msg)
+    },
+    private val discoverFn: suspend (Int) -> ConsoleProbeResult? = { port ->
+        discoverWifiConsole(context, port)
+    },
+    private val scanFn: suspend (
+        port: Int,
+        onProgress: (NetworkScanProgress) -> Unit,
+        onFound: suspend (ConsoleProbeResult) -> Unit,
+    ) -> Pair<String, List<ConsoleProbeResult>>? = { port, onProgress, onFound ->
+        scanWifiSubnet(context, port, onProgress, onFound)
+    },
+    private val pollIntervalMs: Long = DEFAULT_POLL_INTERVAL_MS,
+) {
+    private val _state = MutableStateFlow<ConsoleConnectionState>(ConsoleConnectionState.Disconnected)
+    val state: StateFlow<ConsoleConnectionState> = _state.asStateFlow()
+
+    private val _connectedEvents = MutableSharedFlow<ConsoleConnectionState.Connected>(extraBufferCapacity = 4)
+    val connectedEvents: SharedFlow<ConsoleConnectionState.Connected> = _connectedEvents.asSharedFlow()
+
+    @Volatile
+    private var isInForeground = false
+
+    @Volatile
+    private var manualDisconnected = false
+
+    @Volatile
+    private var activeProfileKey: String? = null
+
+    private var activeJob: Job? = null
+
+    fun onForeground(
+        activeProfile: ConsoleProfile?,
+        wmanInstalled: Boolean,
+        onAutoDiscoveredConsole: (ConsoleProfile) -> Unit,
+    ) {
+        isInForeground = true
+        if (manualDisconnected) return
+
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            var resolvedProfile = activeProfile
+            var connectedResult: ConsoleProbeResult? = null
+            var lastError: Throwable? = null
+            var autoDetected = false
+
+            if (activeProfile != null) {
+                activeProfileKey = activeProfile.connectionKey()
+                _state.value = ConsoleConnectionState.Connecting(activeProfile.host, activeProfile.name)
+                val probe = probeFn(activeProfile.host, activeProfile.port)
+                connectedResult = probe.getOrNull()
+                lastError = probe.exceptionOrNull()
+            }
+
+            if (connectedResult == null && isInForeground) {
+                _state.value = ConsoleConnectionState.Scanning
+                val found = discoverFn(activeProfile?.port ?: ConsoleWebmanClient.DEFAULT_PORT)
+                if (found != null && isInForeground) {
+                    val discoveredProfile = if (
+                        activeProfile != null &&
+                        activeProfile.host == found.host &&
+                        activeProfile.port == found.port
+                    ) {
+                        activeProfile.copy(isActive = true)
+                    } else {
+                        val discoveredName = deviceNameFn(found.host, found.port, activeProfile?.adminPassword.orEmpty())
+                            ?.trim()
+                            ?.takeIf { it.isNotBlank() }
+                            ?: defaultConsoleNameForHost(found.host)
+                        ConsoleProfile(
+                            id = "wifi-${found.host}:${found.port}",
+                            name = discoveredName,
+                            host = found.host,
+                            port = found.port,
+                            adminPassword = activeProfile?.adminPassword.orEmpty(),
+                            isActive = true,
+                        )
+                    }
+                    resolvedProfile = discoveredProfile
+                    connectedResult = found
+                    autoDetected = true
+                    activeProfileKey = discoveredProfile.connectionKey()
+                    onAutoDiscoveredConsole(discoveredProfile)
+                }
+            }
+
+            if (!isInForeground) {
+                _state.value = ConsoleConnectionState.Disconnected
+                return@launch
+            }
+
+            if (connectedResult == null || resolvedProfile == null) {
+                _state.value = if (activeProfile != null) {
+                    ConsoleConnectionState.Offline(
+                        host = activeProfile.host,
+                        message = friendlyConnectionError(lastError),
+                    )
+                } else {
+                    ConsoleConnectionState.Disconnected
+                }
+                return@launch
+            }
+
+            val connectedState = connectedResult.toConnectedState(resolvedProfile, autoDetected)
+            _state.value = connectedState
+            _connectedEvents.tryEmit(connectedState)
+            runForegroundPollLoop(resolvedProfile, autoDetected)
+        }
+    }
+
+    /**
+     * Fluxo completo do `ConnectViewModel.testAndConnect()` do wMANdroid:
+     * ping -> leitura opcional de nome via xRegistry -> persistência e ativação -> status completo ->
+     * popup opcional na TV -> estado Conectado + polling em foreground.
+     */
+    suspend fun testAndConnectProfile(
+        initialProfile: ConsoleProfile,
+        readDeviceNameWhenBlank: Boolean,
+        notifyMessage: String,
+        onStageChange: (ConnectTestStage) -> Unit,
+        onPersistConsole: suspend (ConsoleProfile) -> Unit,
+    ): Result<ConnectProfileOutcome> {
+        isInForeground = true
+        manualDisconnected = false
+
+        onStageChange(ConnectTestStage.CONNECTING)
+        val pingResult = pingFn(initialProfile.host, initialProfile.port)
+        if (pingResult.isFailure) {
+            return Result.failure(
+                pingResult.exceptionOrNull() ?: IOException(friendlyConnectionError(null)),
+            )
+        }
+
+        val resolvedProfile = if (readDeviceNameWhenBlank) {
+            onStageChange(ConnectTestStage.READING_NAME)
+            val deviceName = runCatching {
+                deviceNameFn(initialProfile.host, initialProfile.port, initialProfile.adminPassword)
+            }.getOrNull()
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val finalName = deviceName ?: defaultConsoleNameForHost(initialProfile.host)
+            initialProfile.copy(name = finalName)
+        } else {
+            initialProfile
+        }
+
+        onStageChange(ConnectTestStage.LOADING_STATUS)
+        onPersistConsole(resolvedProfile)
+        activeProfileKey = resolvedProfile.connectionKey()
+
+        val status = probeFn(resolvedProfile.host, resolvedProfile.port).getOrNull()
+        if (status != null && !status.isLiteEdition && notifyMessage.isNotBlank()) {
+            scope.launch {
+                runCatching { notifyConnectFn(resolvedProfile.host, resolvedProfile.port, notifyMessage) }
+            }
+        }
+
+        val connectedState = (status ?: ConsoleProbeResult(
+            host = resolvedProfile.host,
+            port = resolvedProfile.port,
+            webmanVersion = null,
+            cpuTempC = null,
+            rsxTempC = null,
+        )).toConnectedState(resolvedProfile, autoDetected = false)
+
+        activeJob?.cancel()
+        _state.value = connectedState
+        _connectedEvents.tryEmit(connectedState)
+        if (isInForeground) {
+            activeJob = scope.launch {
+                runForegroundPollLoop(resolvedProfile, autoDetected = false)
+            }
+        }
+        return Result.success(ConnectProfileOutcome(resolvedProfile, status))
+    }
+
+    fun selectProfile(profile: ConsoleProfile) {
+        manualDisconnected = false
+        isInForeground = true
+        activeProfileKey = profile.connectionKey()
+        activeJob?.cancel()
+        activeJob = scope.launch {
+            _state.value = ConsoleConnectionState.Connecting(profile.host, profile.name)
+            val probe = probeFn(profile.host, profile.port)
+            val result = probe.getOrNull()
+            if (!isInForeground) {
+                _state.value = ConsoleConnectionState.Disconnected
+                return@launch
+            }
+            if (result == null) {
+                _state.value = ConsoleConnectionState.Offline(
+                    host = profile.host,
+                    message = friendlyConnectionError(probe.exceptionOrNull()),
+                )
+                return@launch
+            }
+            val connectedState = result.toConnectedState(profile, autoDetected = false)
+            _state.value = connectedState
+            _connectedEvents.tryEmit(connectedState)
+            runForegroundPollLoop(profile, autoDetected = false)
+        }
+    }
+
+    fun onConsoleRemoved(remainingActive: ConsoleProfile?) {
+        if (remainingActive == null) {
+            activeJob?.cancel()
+            activeJob = null
+            activeProfileKey = null
+            _state.value = ConsoleConnectionState.Disconnected
+        } else if (activeProfileKey != remainingActive.connectionKey()) {
+            if (isInForeground) {
+                selectProfile(remainingActive)
+            } else {
+                activeProfileKey = remainingActive.connectionKey()
+            }
+        }
+    }
+
+    /** Interrompe imediatamente conexões e varreduras quando o aplicativo vai para segundo plano. */
+    fun suspendForBackground() {
+        isInForeground = false
+        activeJob?.cancel()
+        activeJob = null
+        _state.value = ConsoleConnectionState.Disconnected
+    }
+
+    suspend fun scanLocalNetwork(
+        port: Int = ConsoleWebmanClient.DEFAULT_PORT,
+        onProgress: (NetworkScanProgress) -> Unit = {},
+        onFound: suspend (DiscoveredConsole) -> Unit = {},
+    ): NetworkScanOutcome {
+        val discovered = CopyOnWriteArrayList<DiscoveredConsole>()
+        val seenKeys = ConcurrentHashMap.newKeySet<String>()
+
+        suspend fun resolveDiscovered(probe: ConsoleProbeResult): DiscoveredConsole {
+            val resolvedName = try {
+                deviceNameFn(probe.host, probe.port, "")
+                    ?.trim()
+                    ?.takeIf { it.isNotBlank() }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            } ?: defaultConsoleNameForHost(probe.host)
+            return DiscoveredConsole(
+                host = probe.host,
+                port = probe.port,
+                name = resolvedName,
+                webmanVersion = probe.webmanVersion,
+                cpuTempC = probe.cpuTempC,
+                rsxTempC = probe.rsxTempC,
+                isLiteEdition = probe.isLiteEdition,
+            )
+        }
+
+        val (prefix, results) = scanFn(port, onProgress) { probe ->
+            val item = resolveDiscovered(probe)
+            if (seenKeys.add("${item.host}:${item.port}")) {
+                discovered += item
+                onFound(item)
+            }
+        } ?: return NetworkScanOutcome.WifiRequired
+
+        for (probe in results) {
+            val key = "${probe.host}:${probe.port}"
+            if (seenKeys.add(key)) {
+                val item = resolveDiscovered(probe)
+                discovered += item
+                onFound(item)
+            }
+        }
+
+        return NetworkScanOutcome.Completed(
+            consoles = discovered.sortedBy { it.host.substringAfterLast('.').toIntOrNull() ?: 0 },
+            subnetPrefix = prefix,
+        )
+    }
+
+    private suspend fun runForegroundPollLoop(
+        profile: ConsoleProfile,
+        autoDetected: Boolean,
+    ) {
+        try {
+            while (isInForeground && scope.isActive) {
+                delay(pollIntervalMs)
+                if (!isInForeground) break
+                val refresh = probeFn(profile.host, profile.port)
+                val result = refresh.getOrNull()
+                if (result == null) {
+                    _state.value = ConsoleConnectionState.Offline(
+                        host = profile.host,
+                        message = friendlyConnectionError(refresh.exceptionOrNull()),
+                    )
+                    break
+                }
+                if (isInForeground) {
+                    _state.value = result.toConnectedState(profile, autoDetected)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        }
+    }
+
+    private fun ConsoleProbeResult.toConnectedState(
+        profile: ConsoleProfile,
+        autoDetected: Boolean,
+    ) = ConsoleConnectionState.Connected(
+        profileId = profile.id,
+        name = profile.name.ifBlank { profile.host },
+        host = profile.host,
+        port = profile.port,
+        webmanVersion = webmanVersion,
+        cpuTempC = cpuTempC,
+        rsxTempC = rsxTempC,
+        isLiteEdition = isLiteEdition,
+        autoDetected = autoDetected,
+    )
+
+    companion object {
+        const val DEFAULT_POLL_INTERVAL_MS = 15_000L
+
+        fun friendlyConnectionError(error: Throwable?): String {
+            val isPt = Locale.getDefault().language.equals("pt", ignoreCase = true)
+            return when (error) {
+                is ConsoleWebmanException -> error.message ?: fallbackMessage(isPt)
+                is SocketTimeoutException -> if (isPt) {
+                    "Tempo esgotado. Verifique se o console está ligado, na mesma rede Wi-Fi e se o IP está correto."
+                } else {
+                    "Timeout. Check if the console is on, on the same Wi-Fi network, and if the IP is correct."
+                }
+                is UnknownHostException -> if (isPt) {
+                    "Endereço não encontrado. Confira se digitou o IP do console corretamente."
+                } else {
+                    "Address not found. Check if you entered the console IP correctly."
+                }
+                is IOException -> if (isPt) {
+                    "Não foi possível alcançar o console. Confira se ele está ligado na mesma rede Wi-Fi e com o webMAN MOD ativo."
+                } else {
+                    "Could not reach the console. Check if it's on the same Wi-Fi network with webMAN MOD active."
+                }
+                else -> error?.message?.takeIf { it.isNotBlank() } ?: fallbackMessage(isPt)
+            }
+        }
+
+        private fun fallbackMessage(isPt: Boolean): String = if (isPt) {
+            "Não foi possível conectar ao console. Verifique o IP e a rede Wi-Fi."
+        } else {
+            "Could not connect to the console. Check the IP and Wi-Fi network."
+        }
+
+        internal suspend fun discoverWifiConsole(context: Context?, port: Int): ConsoleProbeResult? {
+            if (context != null && !isOnLocalWifiOrLan(context)) return null
+            val localIp = findLocalPrivateIpv4() ?: return null
+            val prefix = localIp.substringBeforeLast('.')
+            if (prefix.count { it == '.' } != 2) return null
+            return ConsoleWebmanClient.discoverOnSubnet(prefix, localIp, port)
+        }
+
+        internal suspend fun scanWifiSubnet(
+            context: Context?,
+            port: Int,
+            onProgress: (NetworkScanProgress) -> Unit,
+            onFound: suspend (ConsoleProbeResult) -> Unit,
+        ): Pair<String, List<ConsoleProbeResult>>? {
+            if (context != null && !isOnLocalWifiOrLan(context)) return null
+            val localIp = findLocalPrivateIpv4() ?: return null
+            val prefix = localIp.substringBeforeLast('.')
+            if (prefix.count { it == '.' } != 2) return null
+            onProgress(NetworkScanProgress(0, 253, prefix))
+            val found = ConsoleWebmanClient.scanSubnet(
+                subnetPrefix = prefix,
+                localIp = localIp,
+                port = port,
+                onProgress = { scanned, total ->
+                    onProgress(NetworkScanProgress(scanned, total, prefix))
+                },
+                onFound = onFound,
+            )
+            return prefix to found
+        }
+
+        private fun isOnLocalWifiOrLan(context: Context): Boolean = runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val net = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        }.getOrDefault(true)
+
+        private fun findLocalPrivateIpv4(): String? = runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val name = iface.name.lowercase()
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("tun")) continue
+                val priority = if (name.startsWith("wlan") || name.startsWith("eth") || name.startsWith("ap")) 0 else 1
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        candidates += priority to ip
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        }.getOrNull()
+    }
+}

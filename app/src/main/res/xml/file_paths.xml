@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="external_files" path="." />
+    <external-media-path name="external_media" path="." />
+    <root-path name="removable_storage" path="storage" />
+    <cache-path name="cache_files" path="." />
+    <files-path name="internal_files" path="." />
+</paths>

@@ -1,0 +1,29 @@
+# AGENTS.md — CellDroidKit (`pkg-studio-android`)
+
+## 1. Visão Geral
+
+Aplicativo Android modular **CellDroidKit** (`dev.celldroid.kit`) construído em **Kotlin + Jetpack Compose + Material 3 Expressive**, com núcleo de manipulação de pacotes/imagens e sistema de módulos opcionais assinados.
+
+- **Idioma e fluxo de trabalho:** responda sempre em **português (pt-BR)**; mantenha strings sincronizadas em inglês (`values/strings.xml`) e português (`values-pt-rBR/strings.xml`). Toda edição, compilação, teste e depuração via ADB é feita pela IA via CLI/Gradle.
+
+## 2. Regras Obrigatórias
+
+1. **Navegação horizontal obrigatória entre abas (padrão wMANdroid):**
+   - Toda navegação principal com abas neste app (e em futuros sub-apps embutidos com abas) **DEVE** usar `HorizontalPager` com deslize horizontal 1:1 acompanhando o dedo, seguindo o padrão de referência do `wMANdroid`.
+   - Pré-componha páginas adjacentes (`beyondViewportPageCount = 2` para 3 abas principais) para evitar atraso ao trocar de aba.
+   - Use amortecimento crítico sem balanço (`Spring.DampingRatioNoBouncy`) no `HorizontalPager` e na sincronização da barra inferior (`CellDroidFloatingPillBar`), sem `expressivePressScale` nos itens da barra inferior. Use a transição literal Shared Axis Z do Morphe para abertura e saída de telas detalhadas.
+   - Sincronize indicadores (`CellDroidFloatingPillBar`) na fase de layout via `pageOffsetProvider` sem disparar recomposição por frame, use `animateScrollToPage` sem overshoot (ou `scrollToPage` com `reducedMotion`), e adicione `BackHandler` retornando à primeira aba. **Nunca** use `AnimatedContent` para abas principais.
+2. **Zero marcas registradas visíveis ao usuário:**
+   - **NUNCA** exiba nomes ou marcas registradas de fabricante/console em telas, strings, diálogos, erros ou comentários auditados (`TrademarkSafetyTest`). Use apenas **CellDroidKit**, **webMAN MOD**, **wMANdroid** e **Console**.
+3. **Material 3 Expressive obrigatório:**
+   - Use `androidx.compose.material3:material3:1.5.0-alpha18` (ou compatível), `MaterialExpressiveTheme`, `MotionScheme.expressive()`, indicadores Expressive, *shape morphing* e `PkgStudioShapes` / `PkgStudioExpressiveShapes`.
+4. **Compatibilidade de Regex com Android ICU:**
+   - Escape `{`, `}` e `]` literais fora de quantificadores, evite `\x{...}`, e valide todas as regexes em `RegexIcuCompatibilityTest`.
+5. **Builds Release, assinatura e proibições:**
+   - Builds **Release** são assinadas com `$HOME/.local/share/celldroidkit/signing/release.p12` (não incluir chaves nem `SHA256SUMS.txt` / checksums no repositório ou releases).
+   - Oculte detalhes técnicos de depuração e hardware atrás de `BuildConfig.DEBUG`.
+
+## 3. Roadmap Registrado
+
+- **Integração PKG Studio ↔ Desempenho:** Ao implementar/embutir o PKG Studio no CellDroidKit, ligar a tela **Configurações > Desempenho** (escolha entre **potência** e **leveza** e threads) diretamente ao motor de PKG.
+- **Servir PKGs para o Console:** A função de servir PKGs locais para o Console pela rede local será adicionada em uma etapa posterior (mantendo serviço ativo em segundo plano somente enquanto estiver servindo).

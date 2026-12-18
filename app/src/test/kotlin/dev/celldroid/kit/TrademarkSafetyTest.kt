@@ -1,0 +1,148 @@
+package dev.celldroid.kit
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
+
+class TrademarkSafetyTest {
+    // O sublinhado também delimita termos em nomes de chaves e caminhos.
+    private val forbiddenTrademarkRegex = Regex(
+        """(?<![A-Za-z0-9])(sony|playstation|ps[1-5x]|psn|psp|psvita|vita|dualshock|sixaxis)(?![A-Za-z0-9])""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val backend = setOf(
+        "core-pkg", "core-runtime", "iso-kit", "pkg-kit", "plugin-kit", "native-crypto", "cdk-smoke-module",
+    )
+
+    // Somente identificadores de formato. Nunca autorizar a linha inteira ou um texto explicativo.
+    private val systemKeys = setOf("PS3_SYSTEM_VER", "PSP_SYSTEM_VER")
+    private val discPaths = mapOf(
+        "DISC_ROOT_DIR" to "PS3_GAME",
+        "DISC_SFO_PATH" to "PS3_GAME/PARAM.SFO",
+        "DISC_ICON_PATH" to "PS3_GAME/ICON0.PNG",
+        "DISC_PIC1_PATH" to "PS3_GAME/PIC1.PNG",
+        "DISC_EBOOT_PATH" to "PS3_GAME/USRDIR/EBOOT.BIN",
+        "DISC_SFB_PATH" to "PS3_DISC.SFB",
+    )
+
+    private fun isProtocolLiteral(file: String, value: String, before: String, after: String): Boolean {
+        return when (file) {
+            "SfoTemplateFactory.kt" -> value in systemKeys && before.endsWith("SfoEntry.string(")
+            "Sfo.kt" -> value in systemKeys &&
+                (before.endsWith("getString(") || (before.isBlank() && after.startsWith(" to ")))
+            "SfoXml.kt" -> value in systemKeys && before.endsWith("key == ")
+            "PkgCompatibilityAuditor.kt" -> value in systemKeys && before.endsWith("sfo?.getString(")
+            "IsoExtractorAndMaintenance.kt" -> value in systemKeys && before.trim() == "private const val TARGET_SFO_KEY ="
+            "IsoFormatModels.kt" -> discPaths.any { (name, path) ->
+                value == path && before.trim() == "internal const val $name ="
+            }
+            "TitleUpdateChecker.kt" -> when (value) {
+                "ps3_system_ver" -> before.endsWith("pkgEl.getAttribute(")
+                "playstation" -> before.trim() == "private const val UPDATE_HOST_PREFIX = \"https://a0.ww.np.dl.\" +" &&
+                    after.trim() == "+ \".net/tpl/np\""
+                else -> false
+            }
+            "ConsoleWebmanClient.kt" -> mapOf(
+                "PING_ENDPOINT" to "/cpursx_ps3",
+                "STATUS_ENDPOINT" to "/cpursx.ps3",
+                "XREGISTRY_NICKNAME_ENDPOINT" to "/xmb.ps3\$xregistry(/setting/system/nickname)",
+                "ADMIN_ENABLE_PREFIX" to "/admin.ps3?enable&pwd=",
+                "POPUP_PREFIX" to "/popup.ps3?",
+            ).any { (name, expected) ->
+                value == expected && before.trim() == "private const val $name ="
+            }
+            else -> false
+        }
+    }
+
+    @Test
+    fun protocolExceptionsCannotBeUsedAsMessages() {
+        assertTrue(isProtocolLiteral("SfoTemplateFactory.kt", "PS3_SYSTEM_VER", "SfoEntry.string(", ","))
+        assertFalse(isProtocolLiteral("SfoTemplateFactory.kt", "PS3_SYSTEM_VER", "error(", ")"))
+        assertFalse(isProtocolLiteral("IsoFormatModels.kt", "PS3_GAME", "val title = ", ""))
+        assertFalse(isProtocolLiteral("TitleUpdateChecker.kt", "playstation", "throw Exception(", ")"))
+        assertTrue(forbiddenTrademarkRegex.containsMatchIn("Código PS3_GAME inválido"))
+    }
+
+    @Test
+    fun uiAndResourcesContainNoForbiddenTrademarks() {
+        val violations = mutableListOf<String>()
+        val audited = mutableSetOf<String>()
+        fun checkText(file: File, text: String, line: Int) {
+            val match = forbiddenTrademarkRegex.find(text) ?: return
+            violations += "$file:$line: " + match.value
+        }
+
+        for (module in ProjectSources.modules) {
+            // Inclui variantes e recursos de módulos Kotlin sem pasta res.
+            module.walkTopDown().onEnter { it.name !in setOf("build", ".gradle", ".git") }.filter { file ->
+                file.isFile && ((file.name == "strings.xml" && file.parentFile?.name?.startsWith("values") == true) ||
+                    (file.extension == "json" && "/resources/i18n/" in file.invariantSeparatorsPath))
+            }.forEach { file ->
+                file.readLines().forEachIndexed { i, line -> checkText(file, line, i + 1) }
+            }
+
+            for (file in ProjectSources.kotlinFiles(module)) {
+                audited += file.name
+                val source = file.readText()
+                // Inclui o app inteiro (ui, model, data, bench, storage, media, integration,
+                // service e module) e todo o module-api, sem exceções de protocolo.
+                if (module.name !in backend) {
+                    source.lineSequence().forEachIndexed { i, line ->
+                        if (!line.trimStart().startsWith("//") && !line.trimStart().startsWith('*')) {
+                            checkText(file, line, i + 1)
+                        }
+                    }
+                }
+                // No backend, identificadores como GPKG_KEY_PSP e enums não são texto.
+                // Abrange mensagens, títulos, subtítulos e exceções, inclusive multilinha.
+                for (literal in KotlinStrings.literals(source)) {
+                    val value = KotlinStrings.decode(literal.value)
+                    if (!forbiddenTrademarkRegex.containsMatchIn(value)) continue
+                    val start = literal.range.first
+                    val before = source.substring(source.lastIndexOf('\n', start) + 1, start)
+                    val after = source.substring(literal.range.last + 1).substringBefore('\n')
+                    if (module.name in backend && isProtocolLiteral(file.name, value, before, after)) continue
+                    checkText(file, value, 1 + source.take(start).count { it == '\n' })
+                }
+            }
+        }
+
+        val requiredFiles = setOf(
+            "PackageActions.kt", "PkgDiffSheet.kt", "InspectorScreen.kt", "PkgStudioNavGraph.kt",
+            "SdkToolsScreen.kt", "MediaAndFormatsScreen.kt", "LibraryAndToolsScreen.kt",
+            "SafStorageSupport.kt", "PackageMediaGenerator.kt", "SfoTemplateFactory.kt", "PkgSigning.kt",
+            "TitleUpdateChecker.kt", "IsoInspector.kt", "LibraryScanner.kt",
+        )
+        assertTrue("Arquivos ausentes da auditoria: " + (requiredFiles - audited), audited.containsAll(requiredFiles))
+        assertTrue("Marcas proibidas:\n" + violations.joinToString("\n"), violations.isEmpty())
+    }
+
+    @Test
+    fun localizedResourcesHaveTheSameKeysAndPlaceholders() {
+        val res = ProjectSources.root.resolve("app/src/main/res")
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        val placeholder = Regex("""%\d+\$[-+0-9.]*[a-zA-Z]""")
+        fun read(folder: String): Map<String, List<String>> {
+            val strings = parser.parse(res.resolve("$folder/strings.xml")).getElementsByTagName("string")
+            val formats = mutableMapOf<String, List<String>>()
+            for (index in 0 until strings.length) {
+                val node = strings.item(index)
+                val key = node.attributes.getNamedItem("name").nodeValue
+                assertFalse("Chave duplicada: $key", key in formats)
+                if (key == "app_name") assertEquals("CellDroidKit", node.textContent)
+                assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
+                formats[key] = placeholder.findAll(node.textContent).map { it.value }.sorted().toList()
+            }
+            assertTrue("app_name" in formats)
+            return formats
+        }
+        assertEquals(read("values"), read("values-pt-rBR"))
+        val locales = parser.parse(res.resolve("xml/locales_config.xml")).getElementsByTagName("locale")
+        val tags = (0 until locales.length).map { locales.item(it).attributes.getNamedItem("android:name").nodeValue }
+        assertEquals(setOf("en", "pt-BR"), tags.toSet())
+    }
+}

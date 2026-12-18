@@ -1,0 +1,249 @@
+package dev.celldroid.kit.di
+
+import android.content.Context
+import dev.celldroid.core.service.PkgRuntimeMemory
+import dev.celldroid.kit.bench.AndroidBenchmarkCoordinator
+import dev.celldroid.kit.console.ConsoleConnectionManager
+import dev.celldroid.kit.data.AndroidHardwareStateProvider
+import dev.celldroid.kit.data.DataStorePkgPreferencesStore
+import dev.celldroid.kit.data.PkgCryptoProvider
+import dev.celldroid.kit.data.PkgPreferencesStore
+import dev.celldroid.kit.data.RealPkgWorkspaceRepository
+import dev.celldroid.kit.integration.WebmanBridge
+import dev.celldroid.kit.module.CdkModuleInstaller
+import dev.celldroid.kit.module.CdkModuleRegistry
+import dev.celldroid.kit.module.CdkSignatureVerifier
+import dev.celldroid.kit.module.CdkTrustStore
+import dev.celldroid.kit.module.GithubReleaseCatalogClient
+import dev.celldroid.kit.module.HostServicesImpl
+import dev.celldroid.kit.service.CompactNotificationManager
+import dev.celldroid.kit.service.PkgTaskCoordinator
+import dev.celldroid.kit.service.PkgTaskService
+import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
+import dev.celldroid.kit.storage.StorageAccessManager
+import dev.celldroid.kit.ui.i18n.CellDroidLocale
+import dev.celldroid.kit.update.AppUpdateClient
+import dev.celldroid.isokit.IsoKit
+import dev.celldroid.isokit.IsoKitConfig
+import java.io.File
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+class AppContainer(
+    private val context: Context,
+) {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var foregroundStartJob: Job? = null
+
+    @Volatile
+    var hasPlayedLaunchSplash: Boolean = false
+
+    // ------------------------------------------------------------------ Backend real
+
+    val preferencesStore: PkgPreferencesStore by lazy {
+        DataStorePkgPreferencesStore(context.applicationContext, appScope)
+    }
+
+    val storageAccessManager: StorageAccessManager by lazy {
+        StorageAccessManager(context.applicationContext)
+    }
+
+    val cryptoProvider: PkgCryptoProvider by lazy { PkgCryptoProvider() }
+
+    val hardwareStateProvider: AndroidHardwareStateProvider by lazy {
+        AndroidHardwareStateProvider(context.applicationContext)
+    }
+
+    val webmanBridge: WebmanBridge by lazy { WebmanBridge(context.applicationContext) }
+
+    val compactNotificationManager: CompactNotificationManager by lazy {
+        CompactNotificationManager(context.applicationContext)
+    }
+
+    val appUpdateClient: AppUpdateClient by lazy {
+        AppUpdateClient(context.applicationContext)
+    }
+
+    val consoleConnectionManager: ConsoleConnectionManager by lazy {
+        ConsoleConnectionManager(context.applicationContext, appScope)
+    }
+
+    private val bootPrefs by lazy {
+        context.applicationContext.getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    val initialOnboardingCompleted: Boolean
+        get() = bootPrefs.getBoolean(KEY_ONBOARDING_COMPLETED, false)
+
+    fun markOnboardingCompleted() {
+        bootPrefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).commit()
+        appScope.launch {
+            preferencesStore.updatePreferences { it.copy(onboardingCompleted = true) }
+        }
+    }
+
+    fun syncOnboardingFromPreferences(completed: Boolean) {
+        if (completed && !initialOnboardingCompleted) {
+            bootPrefs.edit().putBoolean(KEY_ONBOARDING_COMPLETED, true).apply()
+        }
+    }
+
+    fun hasActiveBackgroundWork(): Boolean =
+        taskCoordinator.activeTask.value != null ||
+            taskCoordinator.queuedCount.value > 0 ||
+            realRepository.lanCatalogState.value.isRunning
+
+    fun onAppForegrounded() {
+        foregroundStartJob?.cancel()
+        foregroundStartJob = appScope.launch {
+            val prefs = preferencesStore.awaitLoadedPreferences()
+            val wmanInstalled = webmanBridge.isWmanInstalled()
+            if (storageAccessManager.hasAllFilesAccess()) {
+                withContext(Dispatchers.IO) {
+                    CellDroidWorkspaceDirs.ensureWorkspaceStructure(File(prefs.defaultOutputDir))
+                }
+            }
+            consoleConnectionManager.onForeground(
+                activeProfile = prefs.activeConsole,
+                wmanInstalled = wmanInstalled,
+                onAutoDiscoveredConsole = { discoveredProfile ->
+                    appScope.launch {
+                        preferencesStore.upsertConsole(discoveredProfile)
+                        preferencesStore.setActiveConsole(discoveredProfile.id)
+                    }
+                },
+            )
+        }
+    }
+
+    fun onAppBackgrounded() {
+        foregroundStartJob?.cancel()
+        foregroundStartJob = null
+        consoleConnectionManager.suspendForBackground()
+        if (!hasActiveBackgroundWork()) {
+            realRepository.stopLanLogReceiver()
+            PkgRuntimeMemory.releaseIdleBuffers()
+        }
+    }
+
+    val taskCoordinator: PkgTaskCoordinator by lazy {
+        PkgTaskCoordinator(scope = appScope, preferencesStore = preferencesStore).also { coordinator ->
+            val activeId = AtomicReference<String?>(null)
+            coordinator.onActiveTaskChanged = { task ->
+                val previous = activeId.getAndSet(task?.id)
+                if (task != null && (previous != task.id || !PkgTaskService.isRunning.get())) {
+                    PkgTaskService.ensureStarted(context.applicationContext)
+                }
+            }
+        }
+    }
+
+    val benchmarkCoordinator: AndroidBenchmarkCoordinator by lazy {
+        AndroidBenchmarkCoordinator(context.applicationContext, appScope, taskCoordinator, cryptoProvider, hardwareStateProvider)
+    }
+
+    val isoKit: IsoKit
+        get() = realRepository.isoKit()
+
+    val realRepository: RealPkgWorkspaceRepository by lazy {
+        RealPkgWorkspaceRepository(
+            preferencesStore = preferencesStore,
+            storageAccessManager = storageAccessManager,
+            cryptoProvider = cryptoProvider,
+            taskCoordinator = taskCoordinator,
+            webmanBridge = webmanBridge,
+            hardwareStateProvider = hardwareStateProvider,
+            appContext = context.applicationContext,
+        )
+    }
+
+    // ------------------------------------------------------------------ Infraestrutura de módulos .cdk
+
+    private val _localeTag = MutableStateFlow(resolveCurrentLocaleTag())
+    val localeTag: StateFlow<String> = _localeTag.asStateFlow()
+
+    val cdkTrustStore: CdkTrustStore by lazy { CdkTrustStore() }
+
+    val cdkSignatureVerifier: CdkSignatureVerifier by lazy {
+        CdkSignatureVerifier(cdkTrustStore)
+    }
+
+    val cdkModuleInstaller: CdkModuleInstaller by lazy {
+        CdkModuleInstaller(context.applicationContext, cdkSignatureVerifier)
+    }
+
+    val cdkModuleRegistry: CdkModuleRegistry by lazy {
+        CdkModuleRegistry(context.applicationContext, cdkModuleInstaller, cdkSignatureVerifier)
+    }
+
+    val cdkCatalogClient: GithubReleaseCatalogClient by lazy {
+        GithubReleaseCatalogClient(context.applicationContext, cdkSignatureVerifier)
+    }
+
+    private val catalogPrefs by lazy {
+        context.applicationContext.getSharedPreferences(CATALOG_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    fun syncLocaleTag(overrideTag: String? = null) {
+        _localeTag.value = overrideTag?.takeIf { it.isNotBlank() } ?: resolveCurrentLocaleTag()
+    }
+
+    fun readCatalogToken(): String? =
+        catalogPrefs.getString(KEY_CATALOG_TOKEN, null)?.takeIf { it.isNotBlank() }
+
+    fun saveCatalogToken(token: String) {
+        val clean = token.trim()
+        catalogPrefs.edit().apply {
+            if (clean.isEmpty()) remove(KEY_CATALOG_TOKEN) else putString(KEY_CATALOG_TOKEN, clean)
+        }.apply()
+    }
+
+    fun createModuleHostServices(moduleId: String): HostServicesImpl {
+        syncLocaleTag()
+        return HostServicesImpl(
+            context = context.applicationContext,
+            moduleId = moduleId,
+            cryptoProvider = cryptoProvider,
+            storageAccessManager = storageAccessManager,
+            taskCoordinator = taskCoordinator,
+            signatureVerifier = cdkSignatureVerifier,
+            scope = appScope,
+            localeTag = localeTag,
+            stringsLoader = { tag -> cdkModuleRegistry.readModuleStrings(moduleId, tag) },
+            outputDirPath = CellDroidWorkspaceDirs.moduleOutputDir(
+                File(preferencesStore.preferences.value.defaultOutputDir),
+                moduleId,
+            ).absolutePath,
+        )
+    }
+
+    private fun resolveCurrentLocaleTag(): String {
+        val persisted = CellDroidLocale.readPersistedLanguage(context)
+        if (persisted != dev.celldroid.kit.model.AppLanguage.SYSTEM) {
+            return CellDroidLocale.resolveLocale(persisted).toLanguageTag()
+        }
+        val locales = context.resources.configuration.locales
+        val configTag = if (!locales.isEmpty) {
+            locales[0]?.toLanguageTag()?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return configTag ?: Locale.getDefault().toLanguageTag().ifBlank { "pt-BR" }
+    }
+
+    private companion object {
+        const val CATALOG_PREFS_NAME = "celldroid_cdk_catalog"
+        const val KEY_CATALOG_TOKEN = "private_bearer_token"
+        const val BOOT_PREFS_NAME = "celldroid_ui_boot"
+        const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+    }
+}

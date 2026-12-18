@@ -1,0 +1,1044 @@
+package dev.celldroid.kit.ui.modules
+
+import androidx.annotation.StringRes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.SystemUpdateAlt
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.ToggleButtonDefaults
+import androidx.compose.material3.TonalToggleButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import dev.celldroid.api.ModuleManifest
+import dev.celldroid.kit.BuildConfig
+import dev.celldroid.kit.R
+import dev.celldroid.kit.model.formatByteSize
+import dev.celldroid.kit.ui.components.CellDroidCardTokens
+import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
+import dev.celldroid.kit.ui.components.CellDroidSectionHeader
+import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
+import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
+import dev.celldroid.kit.ui.theme.MdSpacing
+import dev.celldroid.kit.ui.theme.PkgStudioExpressiveShapes
+import dev.celldroid.kit.ui.theme.PkgStudioMotion
+import dev.celldroid.kit.ui.theme.PkgStudioShapes
+import dev.celldroid.kit.ui.theme.expressiveContentSize
+import dev.celldroid.kit.ui.theme.expressiveItemModifier
+import dev.celldroid.kit.ui.theme.expressivePressScale
+import dev.celldroid.kit.ui.theme.rememberReducedMotion
+import dev.celldroid.runtime.CdkCatalogEntry
+import java.util.Locale
+import kotlin.math.roundToInt
+
+enum class ModuleCardStatus {
+    AVAILABLE,
+    INSTALLED,
+    UPDATE_AVAILABLE,
+}
+
+data class ModuleHubItemUi(
+    val id: String,
+    val title: String,
+    val description: String,
+    val iconName: String,
+    val installedVersion: String?,
+    val catalogVersion: String?,
+    val sizeBytes: Long?,
+    val supportedExtensions: List<String>,
+    val status: ModuleCardStatus,
+    val isBusy: Boolean = false,
+    val downloadProgress: Float? = null,
+)
+
+data class ModulesHubUiState(
+    val items: List<ModuleHubItemUi> = emptyList(),
+    val isRefreshingCatalog: Boolean = false,
+    val catalogLastUpdatedLabel: String? = null,
+    val errorMessage: String? = null,
+    val statusMessage: String? = null,
+    val privateTokenConfigured: Boolean = false,
+)
+
+/** Constrói um [ModuleHubItemUi] a partir de uma entrada do catálogo `.cdk` e manifesto instalado opcional. */
+fun CdkCatalogEntry.toModuleHubItemUi(
+    resolvedTitle: String = displayNameKey,
+    resolvedDescription: String = descriptionKey,
+    installedManifest: ModuleManifest? = null,
+    isBusy: Boolean = false,
+    downloadProgress: Float? = null,
+): ModuleHubItemUi {
+    val cardStatus = when {
+        installedManifest == null -> ModuleCardStatus.AVAILABLE
+        versionCode > installedManifest.versionCode -> ModuleCardStatus.UPDATE_AVAILABLE
+        else -> ModuleCardStatus.INSTALLED
+    }
+    return ModuleHubItemUi(
+        id = id,
+        title = resolvedTitle,
+        description = resolvedDescription,
+        iconName = iconName,
+        installedVersion = installedManifest?.version,
+        catalogVersion = version,
+        sizeBytes = sizeBytes,
+        supportedExtensions = supportedExtensions,
+        status = cardStatus,
+        isBusy = isBusy,
+        downloadProgress = downloadProgress,
+    )
+}
+
+private enum class ModulesFilterTab(@StringRes val labelRes: Int) {
+    ALL(R.string.modules_filter_all),
+    INSTALLED(R.string.modules_filter_installed),
+    AVAILABLE(R.string.modules_filter_available),
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+fun ModulesScreen(
+    state: ModulesHubUiState,
+    onRefreshCatalog: () -> Unit,
+    onImportLocalCdk: () -> Unit,
+    onInstallOrUpdate: (String) -> Unit,
+    onOpenModule: (String) -> Unit,
+    onUninstallModule: (String) -> Unit,
+    isWmanInstalled: Boolean = false,
+    wmanShortcutEnabled: Boolean = false,
+    onToggleWmanShortcut: () -> Unit = {},
+    onLaunchWman: () -> Unit = {},
+    showTechnicalDetails: Boolean = BuildConfig.DEBUG,
+    modifier: Modifier = Modifier,
+) {
+    val reducedMotion = rememberReducedMotion()
+    val motionScheme = MaterialTheme.motionScheme
+    val isWide = LocalConfiguration.current.screenWidthDp >= 600
+    var selectedFilter by rememberSaveable { mutableStateOf(ModulesFilterTab.ALL) }
+
+    val filteredItems = remember(state.items, selectedFilter) {
+        when (selectedFilter) {
+            ModulesFilterTab.ALL -> state.items
+            ModulesFilterTab.INSTALLED -> state.items.filter {
+                it.status == ModuleCardStatus.INSTALLED || it.status == ModuleCardStatus.UPDATE_AVAILABLE
+            }
+            ModulesFilterTab.AVAILABLE -> state.items.filter {
+                it.status == ModuleCardStatus.AVAILABLE || it.status == ModuleCardStatus.UPDATE_AVAILABLE
+            }
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        contentColor = MaterialTheme.colorScheme.onBackground,
+        topBar = {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                ),
+                title = {
+                    Column {
+                        Text(
+                            text = stringResource(R.string.modules_title),
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (!state.catalogLastUpdatedLabel.isNullOrBlank()) {
+                            Text(
+                                text = stringResource(
+                                    R.string.modules_catalog_updated_at,
+                                    state.catalogLastUpdatedLabel.orEmpty(),
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(end = 10.dp),
+                    ) {
+                        if (state.isRefreshingCatalog) {
+                            Box(
+                                modifier = Modifier.size(40.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                LoadingIndicator(modifier = Modifier.size(22.dp))
+                            }
+                        } else {
+                            CellDroidHeaderIconButton(
+                                onClick = onRefreshCatalog,
+                                icon = Icons.Rounded.Refresh,
+                                contentDescription = stringResource(R.string.modules_refresh_catalog),
+                            )
+                        }
+                    }
+                },
+            )
+        },
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(
+                start = MdSpacing.md,
+                top = MdSpacing.sm,
+                end = MdSpacing.md,
+                bottom = 112.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
+        ) {
+            if (state.isRefreshingCatalog) {
+                item(key = "catalog_progress", contentType = "progress") {
+                    ExpressiveWavyProgress(
+                        progress = null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+
+            if (!state.errorMessage.isNullOrBlank()) {
+                item(key = "error_banner", contentType = "banner") {
+                    AnimatedVisibility(
+                        visible = !state.errorMessage.isNullOrBlank(),
+                        enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                        exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                    ) {
+                        Surface(
+                            shape = PkgStudioShapes.large,
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(MdSpacing.md),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            ) {
+                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null)
+                                Text(
+                                    text = state.errorMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!state.statusMessage.isNullOrBlank()) {
+                item(key = "status_banner", contentType = "banner") {
+                    AnimatedVisibility(
+                        visible = !state.statusMessage.isNullOrBlank(),
+                        enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                        exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+                    ) {
+                        Surface(
+                            shape = PkgStudioShapes.large,
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(MdSpacing.md),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            ) {
+                                Icon(Icons.Rounded.Info, contentDescription = null)
+                                Text(
+                                    text = state.statusMessage.orEmpty(),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (showTechnicalDetails) {
+                item(key = "security_summary", contentType = "security_header") {
+                    Surface(
+                        shape = PkgStudioShapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            val baseSecurityText = stringResource(R.string.modules_security_active)
+                            Text(
+                                text = if (state.privateTokenConfigured) {
+                                    stringResource(R.string.modules_security_with_token, baseSecurityText)
+                                } else {
+                                    baseSecurityText
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.items.isNotEmpty()) {
+                item(key = "filter_row", contentType = "filter") {
+                    val tabs = ModulesFilterTab.entries
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                    ) {
+                        tabs.forEachIndexed { index, tab ->
+                            val shapes = when (index) {
+                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                tabs.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                            }
+                            TonalToggleButton(
+                                checked = selectedFilter == tab,
+                                onCheckedChange = { if (it) selectedFilter = tab },
+                                shapes = shapes,
+                                colors = ToggleButtonDefaults.tonalToggleButtonColors(),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = stringResource(tab.labelRes),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.items.isEmpty()) {
+                item(key = "empty_hub", contentType = "empty") {
+                    ModulesEmptyStateCard(
+                        isRefreshing = state.isRefreshingCatalog,
+                        onRefreshCatalog = onRefreshCatalog,
+                        onImportLocalCdk = onImportLocalCdk,
+                        modifier = expressiveItemModifier(),
+                    )
+                }
+            } else if (filteredItems.isEmpty()) {
+                item(key = "empty_filtered", contentType = "empty_filtered") {
+                    Card(
+                        shape = PkgStudioShapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                        modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.modules_empty_filtered),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(MdSpacing.lg),
+                        )
+                    }
+                }
+            } else {
+                if (isWide && filteredItems.size > 1) {
+                    val rows = filteredItems.chunked(2)
+                    items(
+                        items = rows,
+                        key = { row -> row.joinToString("|") { it.id } },
+                        contentType = { "module_card_row" },
+                    ) { rowItems ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Max),
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.md),
+                        ) {
+                            rowItems.forEach { item ->
+                                ModuleHubItemCard(
+                                    item = item,
+                                    showTechnicalDetails = showTechnicalDetails,
+                                    onInstallOrUpdate = { onInstallOrUpdate(item.id) },
+                                    onOpenModule = { onOpenModule(item.id) },
+                                    onUninstallModule = { onUninstallModule(item.id) },
+                                    modifier = expressiveItemModifier(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    ),
+                                )
+                            }
+                            if (rowItems.size == 1) {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        items = filteredItems,
+                        key = { it.id },
+                        contentType = { "module_card" },
+                    ) { item ->
+                        ModuleHubItemCard(
+                            item = item,
+                            showTechnicalDetails = showTechnicalDetails,
+                            onInstallOrUpdate = { onInstallOrUpdate(item.id) },
+                            onOpenModule = { onOpenModule(item.id) },
+                            onUninstallModule = { onUninstallModule(item.id) },
+                            modifier = expressiveItemModifier(),
+                        )
+                    }
+                }
+            }
+
+            if (isWmanInstalled && selectedFilter != ModulesFilterTab.AVAILABLE) {
+                item(key = "installed_apps_header", contentType = "section_header") {
+                    CellDroidSectionHeader(
+                        icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                        title = stringResource(R.string.wman_section_installed_apps),
+                    )
+                }
+                item(key = "wman_shortcut_card", contentType = "wman_card") {
+                    WmanInstalledAppCard(
+                        shortcutEnabled = wmanShortcutEnabled,
+                        onToggleShortcut = onToggleWmanShortcut,
+                        onLaunchWman = onLaunchWman,
+                        modifier = expressiveItemModifier(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ModulesEmptyStateCard(
+    isRefreshing: Boolean,
+    onRefreshCatalog: () -> Unit,
+    onImportLocalCdk: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .expressiveContentSize(),
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = CellDroidCardTokens.cardFill(),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+        border = CellDroidCardTokens.cardBorder(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(MdSpacing.lg),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
+        ) {
+            ExpressiveIconContainer(
+                icon = Icons.Rounded.Extension,
+                shape = PkgStudioExpressiveShapes.cookie6Sided(),
+                containerSize = 64.dp,
+                iconSize = 32.dp,
+            )
+            Text(
+                text = stringResource(R.string.modules_empty_title),
+                style = MaterialTheme.typography.titleLarge,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = stringResource(R.string.modules_empty_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                Button(
+                    onClick = onRefreshCatalog,
+                    enabled = !isRefreshing,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_refresh_catalog))
+                }
+                FilledTonalButton(
+                    onClick = onImportLocalCdk,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_import_local_short))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun ModuleHubItemCard(
+    item: ModuleHubItemUi,
+    showTechnicalDetails: Boolean,
+    onInstallOrUpdate: () -> Unit,
+    onOpenModule: () -> Unit,
+    onUninstallModule: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val (badgeLabel, badgeContainer, badgeContent) = when (item.status) {
+        ModuleCardStatus.INSTALLED -> Triple(
+            stringResource(R.string.modules_status_installed),
+            scheme.primaryContainer,
+            scheme.onPrimaryContainer,
+        )
+        ModuleCardStatus.UPDATE_AVAILABLE -> Triple(
+            stringResource(R.string.modules_status_update),
+            scheme.tertiaryContainer,
+            scheme.onTertiaryContainer,
+        )
+        ModuleCardStatus.AVAILABLE -> Triple(
+            stringResource(R.string.modules_status_available),
+            scheme.secondaryContainer,
+            scheme.onSecondaryContainer,
+        )
+    }
+
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .expressiveContentSize(),
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = CellDroidCardTokens.cardFill(),
+            contentColor = scheme.onSurface,
+        ),
+        border = CellDroidCardTokens.cardBorder(accent = item.status == ModuleCardStatus.UPDATE_AVAILABLE),
+    ) {
+        Column(
+            modifier = Modifier.padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+            ) {
+                ExpressiveIconContainer(
+                    icon = resolveModuleIcon(item.iconName),
+                    shape = if (item.status == ModuleCardStatus.INSTALLED) {
+                        PkgStudioExpressiveShapes.cookie6Sided()
+                    } else {
+                        PkgStudioExpressiveShapes.slanted()
+                    },
+                    containerSize = 48.dp,
+                    iconSize = 24.dp,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.title,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    val metaText = when (item.status) {
+                        ModuleCardStatus.UPDATE_AVAILABLE -> {
+                            val from = item.installedVersion.orEmpty()
+                            val to = item.catalogVersion.orEmpty()
+                            val size = item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) }.orEmpty()
+                            if (showTechnicalDetails) {
+                                listOfNotNull(
+                                    from.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    to.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_catalog, it) },
+                                    size.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            } else {
+                                stringResource(R.string.modules_version_range, from, to, size.ifBlank { "-" })
+                            }
+                        }
+                        ModuleCardStatus.INSTALLED -> {
+                            val ver = item.installedVersion.orEmpty()
+                            if (showTechnicalDetails) {
+                                listOfNotNull(
+                                    ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) },
+                                ).joinToString(" · ")
+                            } else {
+                                ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) }.orEmpty()
+                            }
+                        }
+                        ModuleCardStatus.AVAILABLE -> {
+                            val ver = item.catalogVersion.orEmpty()
+                            val size = item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) }.orEmpty()
+                            if (ver.isNotBlank() && size.isNotBlank()) {
+                                stringResource(R.string.modules_version_available_size, ver, size)
+                            } else {
+                                listOfNotNull(
+                                    ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    size.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            }
+                        }
+                    }
+                    if (metaText.isNotBlank()) {
+                        Text(
+                            text = metaText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Surface(
+                    shape = PkgStudioShapes.small,
+                    color = badgeContainer,
+                    contentColor = badgeContent,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = MdSpacing.sm, vertical = MdSpacing.xs),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (item.status == ModuleCardStatus.INSTALLED) {
+                            Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(14.dp))
+                        }
+                        Text(
+                            text = badgeLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+
+            if (item.description.isNotBlank()) {
+                Text(
+                    text = item.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                )
+            }
+
+            if (showTechnicalDetails && item.supportedExtensions.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                    verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                ) {
+                    item.supportedExtensions.forEach { ext ->
+                        val cleanExt = if (ext.startsWith(".")) ext else ".$ext"
+                        Surface(
+                            shape = PkgStudioShapes.small,
+                            color = scheme.surfaceContainerHighest,
+                            contentColor = scheme.onSurface,
+                            border = BorderStroke(1.dp, scheme.outlineVariant),
+                        ) {
+                            Text(
+                                text = cleanExt.lowercase(Locale.ROOT),
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (item.isBusy) {
+                Surface(
+                    shape = PkgStudioShapes.medium,
+                    color = scheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(MdSpacing.sm),
+                        verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                        ) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(20.dp))
+                            val pctText = item.downloadProgress?.let {
+                                val pct = (it.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
+                                stringResource(R.string.modules_downloading_pct, pct)
+                            } ?: stringResource(R.string.modules_verifying_installing)
+                            Text(
+                                text = pctText,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = scheme.onSurfaceVariant,
+                            )
+                        }
+                        ExpressiveWavyProgress(
+                            progress = item.downloadProgress,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                when (item.status) {
+                    ModuleCardStatus.AVAILABLE -> {
+                        val installInteraction = remember { MutableInteractionSource() }
+                        Button(
+                            onClick = onInstallOrUpdate,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            interactionSource = installInteraction,
+                            modifier = Modifier.expressivePressScale(installInteraction, enabled = !item.isBusy),
+                        ) {
+                            Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_install))
+                        }
+                    }
+
+                    ModuleCardStatus.INSTALLED -> {
+                        val openInteraction = remember { MutableInteractionSource() }
+                        Button(
+                            onClick = onOpenModule,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            interactionSource = openInteraction,
+                            modifier = Modifier.expressivePressScale(openInteraction, enabled = !item.isBusy),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_open))
+                        }
+                        OutlinedButton(
+                            onClick = onUninstallModule,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_uninstall))
+                        }
+                    }
+
+                    ModuleCardStatus.UPDATE_AVAILABLE -> {
+                        val openInteraction = remember { MutableInteractionSource() }
+                        Button(
+                            onClick = onOpenModule,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            interactionSource = openInteraction,
+                            modifier = Modifier.expressivePressScale(openInteraction, enabled = !item.isBusy),
+                        ) {
+                            Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_open))
+                        }
+                        FilledTonalButton(
+                            onClick = onInstallOrUpdate,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                        ) {
+                            Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_update))
+                        }
+                        OutlinedButton(
+                            onClick = onUninstallModule,
+                            enabled = !item.isBusy,
+                            shapes = ButtonDefaults.shapes(),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
+                        ) {
+                            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.xs))
+                            Text(stringResource(R.string.modules_action_uninstall))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun WmanInstalledAppCard(
+    shortcutEnabled: Boolean,
+    onToggleShortcut: () -> Unit,
+    onLaunchWman: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .expressiveContentSize(),
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = CellDroidCardTokens.cardFill(),
+            contentColor = scheme.onSurface,
+        ),
+        border = CellDroidCardTokens.cardBorder(),
+    ) {
+        Column(
+            modifier = Modifier.padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+            ) {
+                val isDark = CellDroidCardTokens.isDarkSurface()
+                Surface(
+                    shape = PkgStudioExpressiveShapes.slanted(),
+                    color = scheme.surfaceContainerHighest,
+                    border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.55f)),
+                    modifier = Modifier.size(48.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Image(
+                            painter = painterResource(
+                                if (isDark) R.drawable.ic_wmandroid_symbol_dark else R.drawable.ic_wmandroid_symbol_light,
+                            ),
+                            contentDescription = null,
+                            modifier = Modifier.size(30.dp),
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.wman_shortcut_title),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                        text = stringResource(R.string.wman_card_meta),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
+                Surface(
+                    shape = PkgStudioShapes.small,
+                    color = if (shortcutEnabled) scheme.primaryContainer else scheme.secondaryContainer,
+                    contentColor = if (shortcutEnabled) scheme.onPrimaryContainer else scheme.onSecondaryContainer,
+                ) {
+                    Text(
+                        text = if (shortcutEnabled) {
+                            stringResource(R.string.wman_badge_on_home)
+                        } else {
+                            stringResource(R.string.wman_badge_detected)
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = MdSpacing.sm, vertical = MdSpacing.xs),
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.wman_card_desc),
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                if (!shortcutEnabled) {
+                    Button(
+                        onClick = onToggleShortcut,
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(MdSpacing.xs))
+                        Text(stringResource(R.string.wman_action_add_home))
+                    }
+                } else {
+                    Button(
+                        onClick = onLaunchWman,
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(MdSpacing.xs))
+                        Text(stringResource(R.string.modules_action_open))
+                    }
+                    OutlinedButton(
+                        onClick = onToggleShortcut,
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(MdSpacing.xs))
+                        Text(stringResource(R.string.wman_action_remove_shortcut))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun PrivateCatalogTokenDialog(
+    hasConfiguredToken: Boolean,
+    onDismiss: () -> Unit,
+    onSaveToken: (String) -> Unit,
+) {
+    var tokenText by rememberSaveable { mutableStateOf("") }
+    var showRawToken by rememberSaveable { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.modules_private_token)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                Text(
+                    text = stringResource(R.string.modules_token_dialog_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (hasConfiguredToken) {
+                    Text(
+                        text = stringResource(R.string.modules_token_already_saved),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                OutlinedTextField(
+                    value = tokenText,
+                    onValueChange = { tokenText = it },
+                    singleLine = true,
+                    label = { Text(stringResource(R.string.modules_token_label)) },
+                    visualTransformation = if (showRawToken) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showRawToken = !showRawToken }) {
+                            Icon(
+                                imageVector = if (showRawToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showRawToken) {
+                                    stringResource(R.string.modules_token_hide)
+                                } else {
+                                    stringResource(R.string.modules_token_show)
+                                },
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (hasConfiguredToken) {
+                    Spacer(Modifier.height(2.dp))
+                    OutlinedButton(
+                        onClick = { onSaveToken("") },
+                        shapes = ButtonDefaults.shapes(),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) {
+                        Text(stringResource(R.string.modules_token_remove))
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSaveToken(tokenText.trim()) },
+                enabled = tokenText.isNotBlank(),
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_save))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}

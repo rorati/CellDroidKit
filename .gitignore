@@ -1,0 +1,44 @@
+# Saídas de compilação e caches
+.gradle/
+.kotlin/
+/build/
+/*/build/
+/buildSrc/build/
+*.apk
+*.aab
+.externalNativeBuild/
+.cxx/
+
+# Configuração local do Android e do IDE
+local.properties
+.idea/
+*.iml
+/captures/
+.DS_Store
+
+# Credenciais e arquivos temporários
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.key
+*.pem
+*.pk8
+*.pass
+keystore.properties
+signing.properties
+secrets.properties
+credentials.json
+credentials/
+secrets/
+tokens/
+token.json
+token.txt
+*.log
+*.swp
+*.tmp
+*.bak
+*~
