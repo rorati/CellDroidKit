@@ -20,6 +20,8 @@ data class IsoFolderEntry(
     val file: File,
     val isDirectory: Boolean,
     val size: Long,
+    val parts: List<File> = emptyList(),
+    val generated: ByteArray? = null,
 )
 
 data class IsoFolderValidation(
@@ -35,6 +37,7 @@ data class IsoFolderValidation(
 /** Validador de estrutura de pasta para criação de imagem ISO em passagem única. */
 object IsoFolderValidator {
     fun validate(folder: File): IsoFolderValidation {
+        checkSafePath(folder)
         if (!folder.isDirectory) {
             return IsoFolderValidation(
                 isValid = false,
@@ -61,7 +64,9 @@ object IsoFolderValidator {
                 if (p == basePath) continue
                 val rel = basePath.relativize(p).toString().replace('\\', '/')
                 if (rel.isEmpty()) continue
-                val attrs = Files.readAttributes(p, BasicFileAttributes::class.java)
+                val attrs = Files.readAttributes(p, BasicFileAttributes::class.java, java.nio.file.LinkOption.NOFOLLOW_LINKS)
+                require(attrs.isRegularFile || attrs.isDirectory)
+                require(p.fileName.toString().none { it == 92.toChar() })
                 val isDir = attrs.isDirectory
                 val size = if (isDir) 0L else attrs.size()
                 collected += IsoFolderEntry(rel, p.toFile(), isDir, size)
@@ -77,19 +82,22 @@ object IsoFolderValidator {
             ?: sorted.firstOrNull { !it.isDirectory && it.relPath.equals("PARAM.SFO", ignoreCase = true) }
 
         val parsedSfo = if (sfoEntry == null) {
-            errors += "Arquivo PARAM.SFO obrigatório ausente (esperado em $DISC_SFO_PATH)."
+            errors += "Arquivo PARAM.SFO obrigatório ausente."
             null
         } else {
-            runCatching { SfoParser.parse(sfoEntry.file.readBytes()) }
+            runCatching {
+                require(sfoEntry.size <= IsoInspector.MAX_SFO_BYTES)
+                SfoParser.parse(sfoEntry.file.readBytes())
+            }
                 .onFailure { errors += "PARAM.SFO inválido: ${it.message}" }
                 .getOrNull()
         }
 
         if (sorted.none { !it.isDirectory && it.relPath.equals(DISC_SFB_PATH, ignoreCase = true) }) {
-            warnings += "Metadado $DISC_SFB_PATH não encontrado na raiz (opcional para aplicativos caseiros)."
+            warnings += "Metadado DISC.SFB não encontrado na raiz (opcional para aplicativos caseiros)."
         }
         if (sorted.none { !it.isDirectory && it.relPath.equals(DISC_EBOOT_PATH, ignoreCase = true) }) {
-            warnings += "Executável principal $DISC_EBOOT_PATH não encontrado."
+            warnings += "Executável principal USRDIR/EBOOT.BIN não encontrado."
         }
         if (fileCount == 0) {
             errors += "Nenhum arquivo encontrado na pasta de origem."
@@ -135,6 +143,12 @@ data class IsoInspection(
     val icon0: ByteArray?,
     val pic1: ByteArray?,
     val entries: List<IsoEntry>,
+    val sfbInfo: SfbInfo? = null,
+    val systemCnfSerial: String? = null,
+    val isoPlatformHint: IsoPlatformHint = IsoPlatformHint.UNKNOWN,
+    val hasSfb: Boolean = entries.any { !it.isDirectory && it.path.equals(DISC_SFB_PATH, true) },
+    val hasLicDat: Boolean = entries.any { !it.isDirectory && (it.path.equals(LIC_PATH, true) || it.path.equals(GAME_LIC_PATH, true)) },
+    val hasUpdateDir: Boolean = entries.any { it.isDirectory && it.path.equals(UPDATE_DIR, true) },
 ) {
     val fileCount: Int get() = entries.count { !it.isDirectory }
     val directoryCount: Int get() = entries.count { it.isDirectory }

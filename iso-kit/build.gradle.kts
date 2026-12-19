@@ -30,6 +30,7 @@ dependencies {
     api(project(":core-pkg"))
     implementation(project(":native-crypto"))
     implementation(libs.kotlinx.coroutines.core)
+    implementation(libs.tukaani.xz)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

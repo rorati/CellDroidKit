@@ -1,7 +1,6 @@
 package dev.celldroid.isokit
 
 import dev.celldroid.core.io.ChunkedOutputSink
-import dev.celldroid.core.io.SingleFileOutputSink
 import dev.celldroid.core.service.CancellationToken
 import dev.celldroid.core.service.TaskProgress
 import dev.celldroid.core.service.TaskProgressListener
@@ -44,9 +43,9 @@ object IsoTreeBuilder {
         inputs = inputs,
         sinkFactory = {
             if (splitFat32) {
-                IsoSplitOutputSink(outputFile, maxPartBytes)
+                NewPartsSink(outputFile, maxPartBytes)
             } else {
-                SingleFileOutputSink(outputFile)
+                newSink(outputFile)
             }
         },
         volumeIdOverride = volumeIdOverride,
@@ -101,6 +100,7 @@ object IsoTreeBuilder {
             byPath[clean] = when (input) {
                 is IsoTreeInput.Directory -> IsoTreeInput.Directory(clean)
                 is IsoTreeInput.FromFile -> {
+                    checkSafePath(input.file)
                     if (!input.file.isFile) throw IOException("Arquivo não encontrado para ISO: ${input.file.name}")
                     IsoTreeInput.FromFile(clean, input.file)
                 }

@@ -1,7 +1,6 @@
 package dev.celldroid.isokit
 
 import dev.celldroid.core.io.ChunkedOutputSink
-import dev.celldroid.core.io.SingleFileOutputSink
 import dev.celldroid.core.service.CancellationToken
 import dev.celldroid.core.service.DirectBufferPool
 import dev.celldroid.core.service.TaskProgress
@@ -89,6 +88,8 @@ object BinCueConverter {
     private val INDEX_LINE = Regex("^INDEX\\s+(\\d+)\\s+(\\d+):(\\d+):(\\d+)$", RegexOption.IGNORE_CASE)
 
     fun parseCue(cueFile: File): CueSheet {
+        checkSafePath(cueFile)
+        require(cueFile.length() <= 4L * 1024 * 1024)
         if (!cueFile.isFile) throw IOException("Arquivo .cue não encontrado: ${cueFile.name}")
         return parseCueText(cueFile.readText(Charsets.UTF_8), cueFile)
     }
@@ -183,9 +184,9 @@ object BinCueConverter {
         cueFile = cueFile,
         sinkFactory = {
             if (splitFat32) {
-                IsoSplitOutputSink(outputFile, maxPartBytes)
+                NewPartsSink(outputFile, maxPartBytes)
             } else {
-                SingleFileOutputSink(outputFile)
+                newSink(outputFile)
             }
         },
         listener = listener,
@@ -232,6 +233,7 @@ object BinCueConverter {
 
         val baseDir = cueFile.absoluteFile.parentFile?.canonicalFile
             ?: throw IOException("Pasta base inválida para ${cueFile.name}")
+        checkSafePath(File(baseDir, fileEntry.binFileName))
         val binFile = File(baseDir, fileEntry.binFileName).canonicalFile
         if (!binFile.path.startsWith(baseDir.path + File.separator) || !binFile.isFile) {
             throw IOException("Arquivo .bin não encontrado ou inválido: ${fileEntry.binFileName}")
@@ -369,8 +371,7 @@ object BinCueConverter {
         require(clean.isNotEmpty() && '\u0000' !in clean) { "Referência de arquivo inválida no .cue: $raw" }
         val leaf = clean.substringAfterLast('/')
         require(leaf.isNotEmpty() && leaf != "." && leaf != "..") { "Nome de arquivo .bin inválido no .cue: $raw" }
-        return clean.trimStart('/').also {
-            require(!it.split('/').any { seg -> seg == ".." }) { "Caminho .cue inseguro: $raw" }
-        }
+        clean.split('/').forEach(::checkLeaf)
+        return clean
     }
 }

@@ -1,7 +1,6 @@
 package dev.celldroid.isokit
 
 import dev.celldroid.core.io.ChunkedOutputSink
-import dev.celldroid.core.io.SingleFileOutputSink
 import dev.celldroid.core.service.CancellationToken
 import dev.celldroid.core.service.DirectBufferPool
 import dev.celldroid.core.service.TaskProgress
@@ -9,7 +8,6 @@ import dev.celldroid.core.service.TaskProgressListener
 import dev.celldroid.core.service.TaskStage
 import dev.celldroid.core.sfo.SfoDocument
 import java.io.File
-import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -33,6 +31,7 @@ object IsoBuilder {
         volumeIdOverride: String? = null,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
+        options: IsoBuildOptions = IsoBuildOptions(),
     ): IsoBuildResult {
         listener?.onProgress(TaskProgress(TaskStage.PREPARING, 0, 0, "validando pasta"))
         val validation = IsoFolderValidator.validate(sourceDir)
@@ -40,16 +39,17 @@ object IsoBuilder {
             throw IllegalArgumentException("Pasta inválida para ISO: ${validation.errors.joinToString("; ")}")
         }
         cancellation.throwIfCancelled()
+        val prepared = prepareEntries(validation, options)
         val sink: ChunkedOutputSink = if (splitFat32) {
-            IsoSplitOutputSink(outputFile, maxPartBytes)
+            NewPartsSink(outputFile, maxPartBytes)
         } else {
-            SingleFileOutputSink(outputFile)
+            newSink(outputFile)
         }
         return buildEntriesToSink(
-            entries = validation.entries,
+            entries = prepared,
             sfo = validation.sfo,
             outputSink = sink,
-            volumeIdOverride = volumeIdOverride,
+            volumeIdOverride = options.volumeIdOverride ?: volumeIdOverride,
             listener = listener,
             cancellation = cancellation,
         )
@@ -61,6 +61,7 @@ object IsoBuilder {
         volumeIdOverride: String? = null,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
+        options: IsoBuildOptions = IsoBuildOptions(),
     ): IsoBuildResult {
         try {
             listener?.onProgress(TaskProgress(TaskStage.PREPARING, 0, 0, "validando pasta"))
@@ -70,10 +71,10 @@ object IsoBuilder {
             }
             cancellation.throwIfCancelled()
             return buildEntriesToSink(
-                entries = validation.entries,
+                entries = prepareEntries(validation, options),
                 sfo = validation.sfo,
                 outputSink = outputSink,
-                volumeIdOverride = volumeIdOverride,
+                volumeIdOverride = options.volumeIdOverride ?: volumeIdOverride,
                 listener = listener,
                 cancellation = cancellation,
             )
@@ -83,6 +84,41 @@ object IsoBuilder {
         }
     }
 
+    private fun prepareEntries(validation: IsoFolderValidation, options: IsoBuildOptions): List<IsoFolderEntry> {
+        val result = mutableListOf<IsoFolderEntry>()
+        val paths = hashSetOf<String>()
+        fun add(e: IsoFolderEntry) {
+            require(paths.add(e.relPath)) { "Duplicate logical path" }
+            result += e
+        }
+        val groups = validation.entries.filter { options.joinSplit666Files && !it.isDirectory && bigPart(it.relPath) }
+            .groupBy { it.relPath.dropLast(6) }
+        for (e in validation.entries) {
+            if (options.omitUpdateDir && e.relPath.substringBefore('/').equals(UPDATE_DIR, true)) continue
+            if (options.joinSplit666Files && !e.isDirectory && bigPart(e.relPath)) {
+                val base = e.relPath.dropLast(6)
+                val group = groups.getValue(base)
+                if (e !== group.first()) continue
+                val parts = validatePartSequence(group.map { it.file })
+                add(e.copy(relPath = base, size = parts.sumOf { it.length() }, parts = parts))
+            } else add(e)
+        }
+        val presence = IsoSfbAndLicTools.presence(result.map { it.relPath to it.isDirectory })
+        fun generate(path: String, bytes: ByteArray) {
+            add(IsoFolderEntry(path, File(path), false, bytes.size.toLong(), generated = bytes))
+        }
+        val id = validation.sfo?.titleId.orEmpty()
+        if (options.generateMinimalSfbIfMissing && !presence.hasSfb) {
+            generate(DISC_SFB_PATH, IsoSfbAndLicTools.generateMinimalSfb(id, if (presence.hasUpdateDir) "gu" else "g"))
+        }
+        if (options.generateLicDatIfMissing && !presence.hasLicDat) {
+            val path = if (paths.any { it.equals(DISC_ROOT_DIR, true) }) GAME_LIC_PATH else LIC_PATH
+            require(result.none { !it.isDirectory && path.startsWith(it.relPath + "/", true) })
+            generate(path, IsoSfbAndLicTools.generateLicDat(id))
+        }
+        return result.sortedBy { it.relPath }
+    }
+
     internal fun buildEntriesToSink(
         entries: List<IsoFolderEntry>,
         sfo: SfoDocument?,
@@ -90,6 +126,7 @@ object IsoBuilder {
         volumeIdOverride: String? = null,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
+        sourceProvider: ((IsoFolderEntry) -> dev.celldroid.core.io.SeekableByteSource)? = null,
         memoryBytesProvider: ((IsoFolderEntry) -> ByteArray?)? = null,
     ): IsoBuildResult {
         val rawTitleId = sfo?.titleId?.trim().orEmpty().ifEmpty { "HOMEBREW0" }
@@ -193,7 +230,7 @@ object IsoBuilder {
             for ((idx, f) in allFiles.withIndex()) {
                 cancellation.throwIfCancelled()
                 if (f.size == 0L) continue
-                val inMemory = f.sourceEntry?.let { memoryBytesProvider?.invoke(it) }
+                val inMemory = f.sourceEntry?.let { it.generated ?: memoryBytesProvider?.invoke(it) }
                 if (inMemory != null) {
                     var offset = 0
                     while (offset < inMemory.size) {
@@ -208,14 +245,19 @@ object IsoBuilder {
                     }
                 } else {
                     var writtenFileBytes = 0L
-                    FileInputStream(f.file).use { fis ->
-                        val ch = fis.channel
+                    val entry = requireNotNull(f.sourceEntry)
+                    val input = sourceProvider?.invoke(entry) ?: if (entry.parts.isEmpty()) {
+                        checkSafePath(f.file)
+                        dev.celldroid.core.io.FileByteSource(f.file)
+                    } else MultiPartIsoSource(entry.parts)
+                    input.use { ch ->
+                        require(ch.size == f.size)
                         while (writtenFileBytes < f.size) {
                             cancellation.throwIfCancelled()
                             val want = minOf(direct.capacity().toLong(), f.size - writtenFileBytes).toInt()
                             direct.clear()
                             direct.limit(want)
-                            val got = ch.read(direct)
+                            val got = ch.readDirectAt(writtenFileBytes, direct, want)
                             if (got <= 0) throw IOException("Leitura interrompida ao empacotar ${f.relPath}")
                             direct.flip()
                             outputSink.writeDirect(direct)

@@ -42,3 +42,26 @@ sealed class IsoKitEvent<out T> {
     data class Completed<T>(val result: T) : IsoKitEvent<T>()
     data class Failed(val error: Throwable) : IsoKitEvent<Nothing>()
 }
+
+data class IsoBuildOptions(
+    val omitUpdateDir: Boolean = false,
+    val joinSplit666Files: Boolean = true,
+    val generateMinimalSfbIfMissing: Boolean = false,
+    val generateLicDatIfMissing: Boolean = false,
+    val volumeIdOverride: String? = null,
+)
+
+data class IsoExtractOptions(
+    val splitFat32BigFiles: Boolean = false,
+    val maxBigFilePartBytes: Long = FAT32_ISO_SPLIT_SIZE,
+) {
+    init { require(maxBigFilePartBytes in 1..0xffffffffL) }
+}
+
+data class IsoOperationSummary(
+    val sourceFiles: Int,
+    val sourceBytes: Long,
+    val outputFiles: Int,
+    val outputBytes: Long,
+    val elapsedMs: Long,
+)

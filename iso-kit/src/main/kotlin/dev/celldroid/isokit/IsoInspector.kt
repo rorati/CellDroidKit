@@ -98,7 +98,26 @@ class IsoInspector(private val engine: PkgCryptoEngine = JvmPkgCryptoEngine()) {
         val partCount = partCountOverride ?: (source as? MultiPartIsoSource)?.parts?.size ?: 1
         listener?.onProgress(TaskProgress(TaskStage.INSPECTING, 4, 4, "concluído"))
 
+        fun metadata(path: String): ByteArray? {
+            val e = findEntry(entries, path) ?: return null
+            if (e.size !in 1L..65536 || !canReadEntry(e, regionTable, key16)) return null
+            return runCatching { readEntryBytes(source, e, regionTable, key16, 65536) }.getOrNull()
+        }
+        val boot = metadata("SYSTEM.CNF")?.decodeToString()?.lineSequence()?.firstOrNull {
+            it.substringBefore('=').trim().uppercase() in setOf("BOOT", "BOOT2") && '=' in it
+        }
+        val serial = boot?.substringAfter('=')?.substringAfterLast(':')?.substringAfterLast(92.toChar())
+            ?.substringAfterLast('/')?.substringBefore(';')?.trim()?.uppercase()
+            ?.replace("_", "")?.replace(".", "")?.takeIf { it.length == 9 && it.all(Char::isLetterOrDigit) }
         return IsoInspection(
+            systemCnfSerial = serial,
+            isoPlatformHint = when {
+                boot != null && boot.trimStart().startsWith("BOOT2", true) -> IsoPlatformHint.CLASSIC_2
+                boot != null -> IsoPlatformHint.CLASSIC_1
+                sfoEntry != null || findEntry(entries, DISC_SFB_PATH) != null -> IsoPlatformHint.NATIVE
+                else -> IsoPlatformHint.UNKNOWN
+            },
+            sfbInfo = metadata(DISC_SFB_PATH)?.let { runCatching { IsoSfbAndLicTools.parseSfb(it) }.getOrNull() },
             volumeId = volumeId,
             discId = discId,
             totalSize = totalSize,

@@ -5,6 +5,7 @@ import dev.celldroid.core.crypto.PkgCryptoEngine
 import dev.celldroid.core.io.ChunkedOutputSink
 import dev.celldroid.core.io.DirectoryExtractionTarget
 import dev.celldroid.core.io.ExtractionTarget
+import dev.celldroid.core.io.ExtractionFileHandle
 import dev.celldroid.core.io.Fat32Splitter
 import dev.celldroid.core.io.FileByteSource
 import dev.celldroid.core.io.SeekableByteSource
@@ -20,7 +21,6 @@ import dev.celldroid.core.sfo.SfoParser
 import dev.celldroid.core.sfo.SfoWriter
 import java.io.File
 import java.io.IOException
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -36,12 +36,14 @@ class IsoExtractor(
         selectedPaths: Set<String>? = null,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
+        options: IsoExtractOptions = IsoExtractOptions(),
     ): IsoExtractResult {
+        checkSafePath(outDir)
         if (!outDir.exists() && !outDir.mkdirs()) throw IOException("Não foi possível criar a pasta de destino")
         if (!outDir.isDirectory) throw IOException("Destino não é uma pasta")
         val target = DirectoryExtractionTarget(outDir)
         return IsoSplitFiles.openAuto(isoFile).use { source ->
-            extractToTarget(source, target, key16, selectedPaths, listener, cancellation)
+            extractToTarget(source, target, key16, selectedPaths, listener, cancellation, options)
         }
     }
 
@@ -52,6 +54,7 @@ class IsoExtractor(
         selectedPaths: Set<String>? = null,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
+        options: IsoExtractOptions = IsoExtractOptions(),
     ): IsoExtractResult {
         listener?.onProgress(TaskProgress(TaskStage.PREPARING, 0, 0, "lendo índice ISO"))
         cancellation.throwIfCancelled()
@@ -65,7 +68,18 @@ class IsoExtractor(
             }
         }
 
-        target.prepare(chosen.map { it.path to it.isDirectory }, includeManifest = false)
+        val destination = if (target is DirectoryExtractionTarget) ExclusiveTarget(target) else target
+        fun outputs(e: IsoEntry): List<Pair<String, Long>> {
+            if (!options.splitFat32BigFiles || e.size <= options.maxBigFilePartBytes || e.isDirectory)
+                return listOf(e.path to e.size)
+            val limit = options.maxBigFilePartBytes
+            val count = (e.size - 1) / limit + 1
+            require(count <= 100)
+            return List(count.toInt()) { i -> part666(e.path, i) to minOf(limit, e.size - limit * i) }
+        }
+        val planned = chosen.flatMap { e -> outputs(e).map { it.first to e.isDirectory } }
+        require(planned.distinctBy { it.first }.size == planned.size)
+        destination.prepare(planned, includeManifest = false)
         val table = IsoRegionTable.parse(source.readBytesAt(0L, ISO_SECTOR_SIZE), inspection.sectorCount)
         if (table.isEncryptedImage && key16 == null) {
             val needsKey = chosen.any { e ->
@@ -90,11 +104,12 @@ class IsoExtractor(
             for ((idx, entry) in chosen.withIndex()) {
                 cancellation.throwIfCancelled()
                 if (entry.isDirectory) {
-                    target.ensureDirectory(entry.path)
+                    destination.ensureDirectory(entry.path)
                     createdDirs++
                     continue
                 }
-                target.openFile(entry.path, entry.size).use { handle ->
+                val files = outputs(entry)
+                PartWriter(destination, files).use { handle ->
                     for (ext in entry.extents) {
                         var extDone = 0L
                         while (extDone < ext.byteLength) {
@@ -131,7 +146,7 @@ class IsoExtractor(
                         }
                     }
                 }
-                extractedFiles++
+                extractedFiles += files.size
             }
             cancellation.throwIfCancelled()
             listener?.onProgress(TaskProgress(TaskStage.FINALIZING, writtenBytes, totalBytes, "", chosen.size, chosen.size))
@@ -142,7 +157,7 @@ class IsoExtractor(
                 decrypted = table.isEncryptedImage && key16 != null,
             )
         } catch (t: Throwable) {
-            target.cleanupPartial()
+            destination.cleanupPartial()
             throw t
         } finally {
             DirectBufferPool.release(direct)
@@ -159,8 +174,9 @@ object IsoSplitter {
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
     ): List<File> {
+        checkSafePath(source)
         if (!source.isFile) throw IOException("Imagem ISO não encontrada: ${source.name}")
-        val sink = IsoSplitOutputSink(outputBase, maxPartBytes)
+        val sink = NewPartsSink(outputBase, maxPartBytes)
         FileByteSource(source).use { src ->
             Fat32Splitter.splitSource(src, source.name, sink, listener, cancellation)
         }
@@ -180,7 +196,13 @@ object IsoSplitter {
         destination: File,
         listener: TaskProgressListener? = null,
         cancellation: CancellationToken = CancellationToken.NONE,
-    ): File = Fat32Splitter.joinParts(parts, destination, listener, cancellation)
+    ): File {
+        validatePartSequence(parts)
+        MultiPartIsoSource(parts).use {
+            Fat32Splitter.splitSource(it, destination.name, newSink(destination), listener, cancellation)
+        }
+        return destination
+    }
 
     fun joinSources(
         parts: List<Pair<String, SeekableByteSource>>,
@@ -192,6 +214,50 @@ object IsoSplitter {
 
 /** Patch da versão mínima de sistema (`PS3_SYSTEM_VER`) no `PARAM.SFO` dentro de imagens ISO. */
 object IsoSfoPatcher {
+    private fun documentEntry(inspection: IsoInspection, bytes: ByteArray): IsoEntry {
+        require(!inspection.isEncrypted && bytes.size <= IsoInspector.MAX_SFO_BYTES)
+        SfoParser.parse(bytes)
+        val inspector = IsoInspector()
+        return requireNotNull(inspector.findEntry(inspection.entries, DISC_SFO_PATH)
+            ?: inspector.findEntry(inspection.entries, "PARAM.SFO"))
+    }
+
+    fun patchSfoDocument(isoFile: File, newSfoBytes: ByteArray): IsoPatchResult {
+        val parts = if (IsoSplitFiles.isPartName(isoFile.name) || !isoFile.exists())
+            IsoSplitFiles.discoverParts(isoFile) else listOf(isoFile)
+        val keys = parts.map(::identity)
+        val inspection = IsoInspector().inspect(isoFile)
+        val entry = documentEntry(inspection, newSfoBytes)
+        require(entry.extents.size == 1 && entry.size in newSfoBytes.size.toLong()..IsoInspector.MAX_SFO_BYTES.toLong())
+        val offset = entry.startLba * ISO_SECTOR_SIZE
+        require(offset >= 0 && offset <= inspection.totalSize - entry.size && keys == parts.map(::identity))
+        val labels = writeAcrossPartsInPlace(parts, offset, newSfoBytes.copyOf(entry.size.toInt()))
+        return IsoPatchResult(inspection.sfo?.systemVer, SfoParser.parse(newSfoBytes).systemVer.orEmpty(),
+            offset, inspection.totalSize, true, labels)
+    }
+
+    /** Rebuilds the logical tree so both directory trees and all moved extents remain consistent. */
+    fun patchSfoDocumentToSink(source: SeekableByteSource, sink: ChunkedOutputSink, newSfoBytes: ByteArray,
+                               listener: TaskProgressListener? = null, cancellation: CancellationToken = CancellationToken.NONE): IsoBuildResult {
+        try {
+            cancellation.throwIfCancelled()
+            val inspection = IsoInspector().inspect(source)
+            val sfo = documentEntry(inspection, newSfoBytes)
+            val byPath = inspection.entries.associateBy { it.path }
+            require(byPath.size == inspection.entries.size)
+            val entries = inspection.entries.map { e ->
+                val bytes = if (e === sfo) newSfoBytes else null
+                IsoFolderEntry(e.path, File(e.path), e.isDirectory, bytes?.size?.toLong() ?: e.size, generated = bytes)
+            }
+            return IsoBuilder.buildEntriesToSink(entries, SfoParser.parse(newSfoBytes), sink, inspection.volumeId,
+                listener, cancellation, sourceProvider = { IsoEntryView(source, byPath.getValue(it.relPath)) })
+        } catch (t: Throwable) {
+            sink.deleteAllOutputs()
+            throw t
+        }
+    }
+
+
     private val VERSION_PATTERN = Regex("^[0-9]{2}\\.[0-9]{4}$")
     private const val STREAM_CHUNK_BYTES = 2 * 1024 * 1024
     private const val SFO_MAGIC_LE = 0x46535000 // "\0PSF"
@@ -211,6 +277,7 @@ object IsoSfoPatcher {
         targetVersion: String,
         listener: TaskProgressListener? = null,
     ): IsoPatchResult {
+        checkSafePath(isoFile)
         val version = validateVersion(targetVersion)
         val parts: List<File> = if (!IsoSplitFiles.isPartName(isoFile.name) && isoFile.isFile) {
             listOf(isoFile)
@@ -320,9 +387,12 @@ object IsoSfoPatcher {
             if (targetGlobal >= partBaseOffset && targetGlobal < partEnd) {
                 val localOffset = targetGlobal - partBaseOffset
                 val chunk = minOf(remaining.toLong(), partEnd - targetGlobal).toInt()
-                RandomAccessFile(part, "rw").use { raf ->
-                    raf.seek(localOffset)
-                    raf.write(data, srcPos, chunk)
+                checkSafePath(part)
+                java.nio.channels.FileChannel.open(part.toPath(), java.nio.file.StandardOpenOption.WRITE,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS).use { channel ->
+                    channel.position(localOffset)
+                    val buf = ByteBuffer.wrap(data, srcPos, chunk)
+                    while (buf.hasRemaining()) check(channel.write(buf) > 0)
                 }
                 touched += part.name
                 targetGlobal += chunk.toLong()
@@ -434,4 +504,74 @@ object IsoSfoPatcher {
         }
         return null
     }
+}
+
+class IsoEntryView(private val source: SeekableByteSource, private val entry: IsoEntry) : SeekableByteSource {
+    override val size = entry.size
+    override fun readAt(position: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+        var local = position
+        for (extent in entry.extents) {
+            if (local < extent.byteLength) return source.readAt(extent.startLba * ISO_SECTOR_SIZE + local,
+                buffer, offset, minOf(length.toLong(), extent.byteLength - local).toInt())
+            local -= extent.byteLength
+        }
+        return -1
+    }
+    override fun close() = Unit
+}
+
+private class ExclusiveTarget(private val delegate: DirectoryExtractionTarget) : ExtractionTarget by delegate {
+    private val outputs = mutableListOf<ChunkedOutputSink>()
+    override fun prepare(items: List<Pair<String, Boolean>>, includeManifest: Boolean) {
+        delegate.prepare(items, includeManifest)
+        items.forEach { (path, dir) ->
+            require(path.split('/').none { it.isEmpty() || it == "." || it == ".." })
+            val file = File(delegate.rootDir, path)
+            checkSafePath(file)
+            require(dir || !file.exists())
+        }
+    }
+
+    override fun ensureDirectory(relativePath: String) {
+        checkSafePath(File(delegate.rootDir, relativePath))
+        delegate.ensureDirectory(relativePath)
+    }
+
+    override fun openFile(relativePath: String, expectedSize: Long): ExtractionFileHandle {
+        val sink = newSink(File(delegate.rootDir, relativePath))
+        outputs += sink
+        return object : ExtractionFileHandle {
+            override fun write(buffer: ByteBuffer): Int {
+                val count = buffer.remaining()
+                sink.writeDirect(buffer)
+                return count
+            }
+            override fun close() = sink.close()
+        }
+    }
+
+    override fun cleanupPartial() = outputs.forEach { it.deleteAllOutputs() }
+}
+
+private class PartWriter(private val target: ExtractionTarget, private val files: List<Pair<String, Long>>) : ExtractionFileHandle {
+    private var index = 0
+    private var remaining = files.first().second
+    private var handle = target.openFile(files.first().first, remaining)
+
+    override fun write(buffer: ByteBuffer): Int {
+        if (remaining == 0L) {
+            handle.close()
+            val next = files[++index]
+            remaining = next.second
+            handle = target.openFile(next.first, remaining)
+        }
+        val slice = buffer.slice()
+        slice.limit(minOf(buffer.remaining().toLong(), remaining).toInt())
+        val n = handle.write(slice)
+        check(n > 0)
+        remaining -= n
+        buffer.position(buffer.position() + n)
+        return n
+    }
+    override fun close() = handle.close()
 }
