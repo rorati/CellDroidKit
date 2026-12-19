@@ -8,7 +8,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionCode = 1
+val appVersionCode = 2
 
 android {
     namespace = "dev.celldroid.kit"
@@ -62,7 +62,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
-        versionName = "1.0.0-alpha.1"
+        versionName = "1.0.0"
         resourceConfigurations += listOf("pt-rBR", "en", "es")
         buildConfigField("String", "CDK_TRUSTED_PUBKEY_HEX", "\"$cdkTrustedPubKeyHex\"")
         vectorDrawables { useSupportLibrary = true }
