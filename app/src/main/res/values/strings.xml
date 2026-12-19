@@ -1451,4 +1451,22 @@
     <string name="pkg_err_saf_pick_parts_folder">Choose the SAF folder containing the .66600+ parts.</string>
     <string name="pkg_err_saf_pick_first_part">Select the first part (.66600).</string>
     <string name="console_status_refresh_failed">Could not refresh Console status.</string>
+
+    <!-- Network scan, Tasks/History panel & Spanish language -->
+    <string name="connect_scan_searching_simple">Searching for Console on the network…</string>
+    <string name="settings_language_es">Español</string>
+    <string name="settings_language_pt_br_short">Português</string>
+    <string name="settings_language_en_us_short">English</string>
+    <string name="onboarding_language_label">Language</string>
+    <string name="tasks_panel_title">Tasks &amp; history</string>
+    <string name="tasks_active_section">In progress</string>
+    <string name="tasks_history_section">History</string>
+    <string name="tasks_empty_active">No tasks running right now.</string>
+    <string name="tasks_empty_history">No completed tasks yet.</string>
+    <string name="tasks_clear_history">Clear history</string>
+    <string name="tasks_open_folder">Open folder</string>
+    <string name="tasks_eta_short">ETA %1$s</string>
+    <string name="tasks_status_completed">Done</string>
+    <string name="tasks_status_cancelled">Cancelled</string>
+    <string name="tasks_status_failed">Error</string>
 </resources>

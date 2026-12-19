@@ -63,7 +63,7 @@ android {
         targetSdk = 35
         versionCode = appVersionCode
         versionName = "1.0.0-alpha.1"
-        resourceConfigurations += listOf("pt-rBR", "en")
+        resourceConfigurations += listOf("pt-rBR", "en", "es")
         buildConfigField("String", "CDK_TRUSTED_PUBKEY_HEX", "\"$cdkTrustedPubKeyHex\"")
         vectorDrawables { useSupportLibrary = true }
     }

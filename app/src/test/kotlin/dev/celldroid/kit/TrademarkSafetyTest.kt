@@ -167,9 +167,10 @@ class TrademarkSafetyTest {
             return formats
         }
         assertEquals(read("values"), read("values-pt-rBR"))
+        assertEquals(read("values"), read("values-es"))
         val locales = parser.parse(res.resolve("xml/locales_config.xml")).getElementsByTagName("locale")
         val tags = (0 until locales.length).map { locales.item(it).attributes.getNamedItem("android:name").nodeValue }
-        assertEquals(setOf("en", "pt-BR"), tags.toSet())
+        assertEquals(setOf("en", "pt-BR", "es"), tags.toSet())
     }
 
     @Test
@@ -193,10 +194,10 @@ class TrademarkSafetyTest {
     fun noForbiddenEmbutidoAndNoIsoInPkgStudioUi() {
         val appDir = ProjectSources.modules.first { it.name == "app" }
         val res = appDir.resolve("src/main/res")
-        val embutidoRegex = Regex("""embutid[oa]s?""", RegexOption.IGNORE_CASE)
+        val embutidoRegex = Regex("""embutid[oa]s?|incrustad[oa]s?|embebid[oa]s?""", RegexOption.IGNORE_CASE)
         val isoWordRegex = Regex("""(?<![A-Za-z0-9_])\.?iso(?![A-Za-z0-9_])""", RegexOption.IGNORE_CASE)
         val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-        for (folder in listOf("values", "values-pt-rBR")) {
+        for (folder in listOf("values", "values-pt-rBR", "values-es")) {
             val strings = parser.parse(res.resolve("$folder/strings.xml")).getElementsByTagName("string")
             for (i in 0 until strings.length) {
                 val node = strings.item(i)

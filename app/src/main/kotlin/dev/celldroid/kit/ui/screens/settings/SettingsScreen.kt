@@ -647,6 +647,7 @@ internal fun AppLanguage.labelRes(): Int = when (this) {
     AppLanguage.SYSTEM -> R.string.settings_language_system
     AppLanguage.PT_BR -> R.string.settings_language_pt_br
     AppLanguage.EN_US -> R.string.settings_language_en_us
+    AppLanguage.ES -> R.string.settings_language_es
 }
 
 internal fun ColorPalettePreset.labelRes(): Int = when (this) {

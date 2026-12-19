@@ -179,17 +179,23 @@ fun AboutScreen(
                 border = CellDroidCardTokens.cardBorder(accent = true),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) {
-                        versionTapCount++
-                        if (versionTapCount >= 7) {
-                            versionTapCount = 0
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            showBuildDetailsDialog = true
-                        }
-                    },
+                    .then(
+                        if (BuildConfig.DEBUG) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) {
+                                versionTapCount++
+                                if (versionTapCount >= 7) {
+                                    versionTapCount = 0
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showBuildDetailsDialog = true
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
             ) {
                 Column(
                     modifier = Modifier
@@ -336,16 +342,18 @@ fun AboutScreen(
                         onClick = onReplayOnboarding,
                         modifier = Modifier.weight(1f),
                     )
-                    AboutLinkTile(
-                        icon = Icons.Rounded.ContentCopy,
-                        label = stringResource(R.string.about_tile_copy_diag),
-                        onClick = {
-                            copyDiagnosticsToClipboard(context, buildDetailsText)
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onDiagnosticsCopied()
-                        },
-                        modifier = Modifier.weight(1f),
-                    )
+                    if (BuildConfig.DEBUG) {
+                        AboutLinkTile(
+                            icon = Icons.Rounded.ContentCopy,
+                            label = stringResource(R.string.about_tile_copy_diag),
+                            onClick = {
+                                copyDiagnosticsToClipboard(context, buildDetailsText)
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDiagnosticsCopied()
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
             }
 
@@ -390,25 +398,27 @@ fun AboutScreen(
         }
     }
 
-    CellDroidAnimatedDialog(
-        visible = showBuildDetailsDialog,
-        onDismissRequest = { showBuildDetailsDialog = false },
-        title = { Text(stringResource(R.string.about_build_details_title)) },
-        text = {
-            Text(
-                text = buildDetailsText,
-                style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { showBuildDetailsDialog = false },
-                shapes = ButtonDefaults.shapes(),
-            ) {
-                Text(stringResource(R.string.action_close))
-            }
-        },
-    )
+    if (BuildConfig.DEBUG) {
+        CellDroidAnimatedDialog(
+            visible = showBuildDetailsDialog,
+            onDismissRequest = { showBuildDetailsDialog = false },
+            title = { Text(stringResource(R.string.about_build_details_title)) },
+            text = {
+                Text(
+                    text = buildDetailsText,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showBuildDetailsDialog = false },
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Text(stringResource(R.string.action_close))
+                }
+            },
+        )
+    }
 
     if (showChangelogSheet) {
         ModalBottomSheet(

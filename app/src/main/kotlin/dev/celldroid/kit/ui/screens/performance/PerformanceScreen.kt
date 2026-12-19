@@ -231,7 +231,7 @@ fun PerformanceScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = scheme.onSurfaceVariant,
                             )
-                            if (activeExecutionProfile != null) {
+                            if (BuildConfig.DEBUG && activeExecutionProfile != null) {
                                 Text(
                                     text = stringResource(
                                         R.string.perf_last_profile_inline,

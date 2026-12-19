@@ -1451,4 +1451,22 @@
     <string name="pkg_err_saf_pick_parts_folder">Escolha a pasta SAF com as partes .66600+.</string>
     <string name="pkg_err_saf_pick_first_part">Selecione a primeira parte (.66600).</string>
     <string name="console_status_refresh_failed">Não foi possível atualizar o status do Console.</string>
+
+    <!-- Varredura de rede, painel de Tarefas/Histórico e idioma espanhol -->
+    <string name="connect_scan_searching_simple">Procurando Console na rede…</string>
+    <string name="settings_language_es">Español</string>
+    <string name="settings_language_pt_br_short">Português</string>
+    <string name="settings_language_en_us_short">English</string>
+    <string name="onboarding_language_label">Idioma</string>
+    <string name="tasks_panel_title">Tarefas e histórico</string>
+    <string name="tasks_active_section">Em andamento</string>
+    <string name="tasks_history_section">Histórico</string>
+    <string name="tasks_empty_active">Nenhuma tarefa em andamento.</string>
+    <string name="tasks_empty_history">Nenhuma tarefa concluída ainda.</string>
+    <string name="tasks_clear_history">Limpar histórico</string>
+    <string name="tasks_open_folder">Abrir pasta</string>
+    <string name="tasks_eta_short">restam %1$s</string>
+    <string name="tasks_status_completed">Concluída</string>
+    <string name="tasks_status_cancelled">Cancelada</string>
+    <string name="tasks_status_failed">Erro</string>
 </resources>

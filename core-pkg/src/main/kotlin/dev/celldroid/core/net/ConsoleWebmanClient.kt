@@ -66,8 +66,12 @@ data class ConsoleProbeResult(
     val firmware: String? = null,
 )
 
-private fun trMsg(pt: String, en: String): String =
-    if (Locale.getDefault().language.equals("pt", ignoreCase = true)) pt else en
+private fun trMsg(pt: String, en: String, es: String = en): String =
+    when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+        "pt" -> pt
+        "es" -> es
+        else -> en
+    }
 
 /** Exceções tipadas do cliente HTTP webMAN MOD, espelhando o comportamento do wMANdroid. */
 sealed class ConsoleWebmanException(
@@ -78,17 +82,26 @@ sealed class ConsoleWebmanException(
         trMsg(
             "Console não encontrado na rede. Verifique se ele está ligado, na mesma rede Wi-Fi, e se o IP está correto.",
             "Console not found on the network. Check that it is on, on the same Wi-Fi network, and that the IP address is correct.",
+            "Consola no encontrada en la red. Comprueba que esté encendida, en la misma red Wi-Fi y que la dirección IP sea correcta.",
         ),
         cause,
     )
 
     class Timeout(cause: Throwable? = null) : ConsoleWebmanException(
-        trMsg("O console demorou demais para responder.", "The console took too long to respond."),
+        trMsg(
+            "O console demorou demais para responder.",
+            "The console took too long to respond.",
+            "La consola tardó demasiado en responder.",
+        ),
         cause,
     )
 
     class Network(cause: Throwable? = null) : ConsoleWebmanException(
-        trMsg("A conexão com o console foi interrompida.", "The connection to the console was interrupted."),
+        trMsg(
+            "A conexão com o console foi interrompida.",
+            "The connection to the console was interrupted.",
+            "Se interrumpió la conexión con la consola.",
+        ),
         cause,
     )
 
@@ -96,6 +109,7 @@ sealed class ConsoleWebmanException(
         trMsg(
             "Este comando exige o modo Admin do webMAN MOD. Configure a senha admin nas opções avançadas do console.",
             "This command requires webMAN MOD Admin mode. Set the Admin password in the console's advanced options.",
+            "Este comando requiere el modo Admin de webMAN MOD. Configura la contraseña admin en las opciones avanzadas de la consola.",
         ),
     )
 
@@ -103,6 +117,7 @@ sealed class ConsoleWebmanException(
         trMsg(
             "Senha Admin do webMAN MOD incorreta ou recusada pelo console.",
             "The console rejected the webMAN MOD Admin password.",
+            "La consola rechazó la contraseña Admin de webMAN MOD.",
         ),
     )
 
@@ -110,22 +125,28 @@ sealed class ConsoleWebmanException(
         trMsg(
             "O webMAN MOD bloqueou o acesso deste aparelho (acesso remoto restrito nas configurações do webMAN MOD).",
             "webMAN MOD blocked this device. Check the remote access settings in webMAN MOD.",
+            "webMAN MOD bloqueó este dispositivo. Revisa los ajustes de acceso remoto en webMAN MOD.",
         ),
     )
 
     class Busy : ConsoleWebmanException(
-        trMsg("O webMAN MOD está ocupado.", "webMAN MOD is busy."),
+        trMsg("O webMAN MOD está ocupado.", "webMAN MOD is busy.", "webMAN MOD está ocupado."),
     )
 
     class NotFound(val path: String) : ConsoleWebmanException(
         trMsg(
             "Recurso não encontrado ou comando indisponível nesta versão do webMAN MOD.",
             "The resource was not found or the command is unavailable in this version of webMAN MOD.",
+            "No se encontró el recurso o el comando no está disponible en esta versión de webMAN MOD.",
         ),
     )
 
     class Http(val code: Int) : ConsoleWebmanException(
-        trMsg("O console respondeu com erro HTTP $code.", "The console returned HTTP error $code."),
+        trMsg(
+            "O console respondeu com erro HTTP $code.",
+            "The console returned HTTP error $code.",
+            "La consola devolvió el error HTTP $code.",
+        ),
     )
 
     class BadResponse(
@@ -137,6 +158,7 @@ sealed class ConsoleWebmanException(
         trMsg(
             "Endereço do console inválido (${address.substringBefore('?')}).",
             "Invalid console address (${address.substringBefore('?')}).",
+            "Dirección de consola no válida (${address.substringBefore('?')}).",
         ),
     )
 }
@@ -237,6 +259,7 @@ object ConsoleWebmanClient {
                 trMsg(
                     "O dispositivo respondeu, mas não parece ser um console com webMAN MOD.",
                     "The device responded, but its response did not identify webMAN MOD.",
+                    "El dispositivo respondió, pero no parece ser una consola con webMAN MOD.",
                 ),
             )
         }
@@ -338,7 +361,7 @@ object ConsoleWebmanClient {
     suspend fun sendConnectNotification(
         host: String,
         port: Int = DEFAULT_PORT,
-        message: String = trMsg("CellDroidKit conectado", "CellDroidKit connected"),
+        message: String = trMsg("CellDroidKit conectado", "CellDroidKit connected", "CellDroidKit conectado"),
     ): Result<Unit> = resultOf {
         val trimmed = message.trim()
         if (trimmed.isEmpty()) return@resultOf
@@ -630,7 +653,7 @@ object ConsoleWebmanClient {
     ): ByteArray {
         val cleanHost = sanitizeHost(host)
         if (cleanHost.isEmpty() || port !in 1..65535) {
-            throw ConsoleWebmanException.InvalidAddress(host.ifBlank { trMsg("desconhecido", "unknown") })
+            throw ConsoleWebmanException.InvalidAddress(host.ifBlank { trMsg("desconhecido", "unknown", "desconocido") })
         }
         val authorityHost = if (':' in cleanHost) "[$cleanHost]" else cleanHost
         val normalized = if (pathWithQuery.startsWith("/")) pathWithQuery else "/$pathWithQuery"
@@ -687,7 +710,7 @@ object ConsoleWebmanClient {
                                     if (adminDisabled) throw ConsoleWebmanException.AdminRequired()
                                     if (clean.isNotBlank()) {
                                         throw ConsoleWebmanException.BadResponse(
-                                            trMsg("O console recusou o comando.", "The console rejected the command."),
+                                            trMsg("O console recusou o comando.", "The console rejected the command.", "La consola rechazó el comando."),
                                             serverDetail = clean.take(180),
                                         )
                                     }

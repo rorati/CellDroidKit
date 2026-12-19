@@ -10,7 +10,7 @@ import dev.celldroid.kit.model.AppLanguage
 import java.util.Locale
 
 /**
- * Gerenciador de idioma interno do CellDroidKit (`Sistema`, `Português (Brasil)` e `English`),
+ * Gerenciador de idioma interno do CellDroidKit (`Sistema`, `Português (Brasil)`, `English` e `Español`),
  * aplicando a configuração no `attachBaseContext` e sincronizando com o `LocaleManager` no Android 13+.
  */
 object CellDroidLocale {
@@ -44,12 +44,13 @@ object CellDroidLocale {
     fun resolveLocale(language: AppLanguage): Locale = when (language) {
         AppLanguage.PT_BR -> Locale.forLanguageTag("pt-BR")
         AppLanguage.EN_US -> Locale.US
+        AppLanguage.ES -> Locale.forLanguageTag("es")
         AppLanguage.SYSTEM -> {
             val sys = resolveSystemLocale()
-            if (sys.language.equals("pt", ignoreCase = true)) {
-                Locale.forLanguageTag("pt-BR")
-            } else {
-                Locale.US
+            when {
+                sys.language.equals("pt", ignoreCase = true) -> Locale.forLanguageTag("pt-BR")
+                sys.language.equals("es", ignoreCase = true) -> Locale.forLanguageTag("es")
+                else -> Locale.US
             }
         }
     }
@@ -79,6 +80,7 @@ object CellDroidLocale {
                     AppLanguage.SYSTEM -> LocaleList.getEmptyLocaleList()
                     AppLanguage.PT_BR -> LocaleList.forLanguageTags("pt-BR")
                     AppLanguage.EN_US -> LocaleList.forLanguageTags("en")
+                    AppLanguage.ES -> LocaleList.forLanguageTags("es")
                 }
                 manager?.applicationLocales = list
             }
