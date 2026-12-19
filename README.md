@@ -17,10 +17,10 @@
 </p>
 
 <p align="center">
-  <img alt="Status: In Development" src="https://img.shields.io/badge/Status-In%20Development-5E35B1?style=flat-square">
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.0.0" src="https://img.shields.io/badge/Release-v1.0.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
-  <img alt="Languages: EN / PT-BR" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR-0070D1?style=flat-square">
+  <img alt="Languages: EN / PT-BR / ES" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR%20%2F%20ES-0070D1?style=flat-square">
   <img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square">
 </p>
 
@@ -28,49 +28,68 @@
 
 ## Overview
 
-**CellDroidKit** is a clean, modular Android application designed to bring console utilities, optional add-on modules, and local Console integration together in one unified hub.
+**CellDroidKit** is a clean, modular Android toolkit that brings package and disc-image tools, optional verified modules, and local Console integration together in one unified hub.
 
-Everything runs directly on your device with **Material 3 Expressive** visuals, smooth gesture navigation, and full English and Brazilian Portuguese support — no cloud accounts, no clutter, and no unnecessary background activity.
+Everything runs directly on your device with **Material 3 Expressive** visuals, smooth gesture navigation, and full English, Brazilian Portuguese, and Spanish support — no cloud accounts, no clutter, and no idle background activity.
 
+---
+
+## Download
+
+Get the latest signed APK from **[GitHub Releases](https://github.com/rorati/CellDroidKit/releases/latest)**. Builds are available for `arm64-v8a`, `armeabi-v7a`, `x86_64`, and a `universal` APK.
 
 ---
 
 ## Highlights
 
-- **Tools Hub & Smooth Navigation**
-  - Clean home hub with quick-launch cards for built-in tools, installed modules, the **wMANdroid** companion shortcut, and **More modules**.
-  - Interactive horizontal swipe between **Tools**, **Modules**, and **Settings** synchronized with the bottom navigation bar, plus an animated launch experience and guided first-open welcome screens.
+- **Unified Tools Hub**
+  - Quick-launch cards for **PKG Studio**, **ISO Tools**, installed modules, the **wMANdroid** companion shortcut, and **More modules**.
+  - Interactive horizontal swipe between **Tools**, **Modules**, and **Settings**, adaptive portrait/landscape layouts, Shared Axis transitions, and guided first-open welcome screens.
 
-- **Console Connection & Automatic Wi-Fi Scan**
-  - Automatically scans your local Wi-Fi network when opened to find an active **webMAN MOD** Console.
-  - Connects automatically when **wMANdroid** is already connected on the same device and network.
-  - Supports manual connection by IP address, custom port, optional admin password, automatic Console nickname detection, and saving multiple Console profiles.
+- **PKG Studio (built-in)**
+  - Open any `.pkg` and see a clear summary: icon, title, content type, region, version, minimum firmware, size, and license requirements.
+  - Inspect, verify, and audit packages before installing; extract everything or only selected files.
+  - Create packages from folders, convert package type, patch, merge base + update + DLC, compare packages, and split/join large files for FAT32 drives.
+  - Guided and advanced `PARAM.SFO` editor with automatic backups and report export.
+
+- **ISO Tools (built-in)**
+  - Inspect, audit, compare, and hash disc images, with verification against `.ird`, Redump `.dat`, and `.sfv` files.
+  - Extract, create (from a folder, a custom file tree, IRD rebuild, or in batch), and split/join `.iso.0+` and `.66600+` sets.
+  - Convert and maintain images: CSO, CHD, BIN/CUE merge, PPF patching, ECM/CCD/MDS/PBP, M3U playlists, PSARC, MSELF, and more.
+  - Rename images with **webMAN MOD** tags and export cover/sidecar files.
+
+- **Console Connection & Safe Uploads**
+  - Finds your **webMAN MOD** Console on the local network when the app opens or when you tap **Connect** — never in the background.
+  - Tap the Console chip to see its status and **CPU/RSX temperature**.
+  - Direct, safe FTP upload to the Console (temporary file, size check, and backup with rollback before overwriting).
+
+- **Live Tasks & History**
+  - Progress notifications with percentage and **Cancel**, plus an in-app **Tasks & History** panel showing every running and recent operation.
+  - Swipe to dismiss any alert or finished notification.
 
 - **Optional Verified Modules**
-  - Browse, install, update, or remove extra `.cdk` feature modules on demand.
-  - Every module is verified with digital signature checks before it can be opened.
+  - Browse, install, update, or remove extra `.cdk` modules from the public, signed module catalog — no account or token required.
+  - Every module is verified with a digital signature before it can run.
 
-- **Performance Profiles**
-  - Dedicated **Performance** tab in Settings allowing you to switch between **Power** (maximum processing speed) and **Light** (lower battery usage and less heat), ready to drive the upcoming embedded tools.
+- **Encrypted Local Key Vault**
+  - Functions that need cryptographic keys use **only keys you import yourself**. Keys are stored encrypted on your device and never leave it. **No keys are bundled with the app.**
 
-- **Organized Workspace Folder**
-  - Creates a dedicated `/CellDroidKit` folder directly at the root of your phone's internal storage, automatically organizing files into subfolders per tool.
+- **Performance, Appearance & Language**
+  - **Auto**, **Power**, **Balanced**, and **Light** performance profiles with thread controls.
+  - Light, Dark, and System themes, **Pure Black (AMOLED)** mode, and Dynamic Color on Android 12+.
+  - In-app language switcher: **English**, **Português (Brasil)**, and **Español**.
 
-- **Appearance, Language & Notifications**
-  - Light, Dark, and System themes, **Pure Black (AMOLED)** mode for OLED screens, and Dynamic Color support on Android 12+.
-  - Built-in language switcher (**English** / **Português (Brasil)**) right inside Settings.
-  - Clear, expanded in-app alerts paired with native Android system notifications for completed operations and updates.
-
-- **Zero Idle Background Activity**
-  - Keeps battery impact near zero: when you leave the app, nothing continues running in the background (including the Console connection) unless an active task is in progress.
+- **Organized Workspace & Zero Idle Activity**
+  - A dedicated `/CellDroidKit` folder at the root of internal storage, with one subfolder per tool.
+  - Nothing keeps running in the background unless a task is in progress.
 
 ---
 
 ## Coming Next
 
-- **Embedded PKG Studio**: Full package creation, inspection, and management tools integrated natively into CellDroidKit and linked directly to the **Performance** profiles.
-- **Direct Package Serving**: Send packages directly from your phone to your Console over local Wi-Fi.
-- **First Official Release**: Signed release APKs and module catalog on GitHub Releases once PKG Studio integration is complete.
+- **Save Tools**: a save data manager for backing up, restoring, converting, and editing game saves, with Console backup/restore over Wi-Fi.
+- **Direct Package Serving**: serve packages from your phone straight to your Console over local Wi-Fi.
+- **More optional modules** in the signed module catalog.
 
 ---
 

@@ -17,10 +17,10 @@
 </p>
 
 <p align="center">
-  <img alt="Status: Em Desenvolvimento" src="https://img.shields.io/badge/Status-Em%20Desenvolvimento-5E35B1?style=flat-square">
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.0.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.0.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
-  <img alt="Idiomas: PT-BR / EN" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN-0070D1?style=flat-square">
+  <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
   <img alt="Licença GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square">
 </p>
 
@@ -28,51 +28,68 @@
 
 ## Visão geral
 
-O **CellDroidKit** é um aplicativo Android modular pensado para reunir utilitários de console, módulos extras opcionais e conexão local com o Console em um só lugar.
+O **CellDroidKit** é um kit Android modular que reúne ferramentas de pacotes e de imagens de disco, módulos verificados opcionais e conexão local com o Console em um só lugar.
 
-Tudo roda diretamente no seu aparelho com visual **Material 3 Expressive**, navegação por gestos fluida e suporte completo em português e inglês — sem nuvem, sem excesso de telas e sem processos ocultos consumindo bateria.
+Tudo roda diretamente no seu aparelho com visual **Material 3 Expressive**, navegação por gestos fluida e suporte completo em português, inglês e espanhol — sem nuvem, sem excesso de telas e sem processos ociosos em segundo plano.
 
-> [!NOTE]
-> **Em desenvolvimento ativo — ainda sem lançamento público:** o CellDroidKit ainda está recebendo suas ferramentas principais. O primeiro lançamento oficial (APK assinado no GitHub Releases) será publicado assim que o **PKG Studio** estiver embutido no aplicativo.
+---
+
+## Download
+
+Baixe o APK assinado mais recente em **[GitHub Releases](https://github.com/rorati/CellDroidKit/releases/latest)**. Há versões para `arm64-v8a`, `armeabi-v7a`, `x86_64` e um APK `universal`.
 
 ---
 
 ## Destaques
 
-- **Central de Ferramentas e Navegação Fluida**
-  - Tela inicial com cards de acesso rápido às ferramentas do app, módulos instalados, atalho direto para o **wMANdroid** e **Mais módulos**.
-  - Deslize horizontal interativo entre **Ferramentas**, **Módulos** e **Configurações** sincronizado com a barra inferior, além de abertura animada e guia de boas-vindas no primeiro uso.
+- **Central de ferramentas**
+  - Cards de acesso rápido para o **PKG Studio**, o **ISO Tools**, os módulos instalados, o atalho do **wMANdroid** e **Mais módulos**.
+  - Deslize horizontal entre **Ferramentas**, **Módulos** e **Configurações**, layouts adaptados para retrato e paisagem, transições Shared Axis e telas de boas-vindas na primeira abertura.
 
-- **Conexão com o Console e Varredura Automática no Wi-Fi**
-  - Ao abrir o aplicativo, o CellDroidKit procura automaticamente um Console com **webMAN MOD** ativo na sua rede Wi-Fi.
-  - Se o **wMANdroid** já estiver conectado a um Console, o CellDroidKit detecta e conecta sozinho.
-  - Também permite conexão manual por IP, porta personalizada, senha opcional de administrador, leitura automática do apelido do Console e salvamento de múltiplos perfis.
+- **PKG Studio (incluído no app)**
+  - Abra qualquer `.pkg` e veja um resumo claro: ícone, título, tipo de conteúdo, região, versão, firmware mínimo, tamanho e se precisa de licença.
+  - Inspecione, verifique e audite pacotes antes de instalar; extraia tudo ou só os arquivos escolhidos.
+  - Crie pacotes a partir de pastas, converta o tipo do pacote, aplique patches, mescle base + atualização + DLC, compare pacotes e divida/junte arquivos grandes para pendrives FAT32.
+  - Editor de `PARAM.SFO` guiado e avançado, com backup automático e exportação de relatório.
 
-- **Módulos Opcionais Verificados**
-  - Instale, atualize ou remova módulos adicionais (`.cdk`) sob demanda conforme a sua necessidade.
-  - Todos os módulos passam por verificação de assinatura digital antes de abrir.
+- **ISO Tools (incluído no app)**
+  - Inspecione, audite, compare e calcule hashes de imagens de disco, com verificação contra `.ird`, `.dat` do Redump e `.sfv`.
+  - Extraia, crie (a partir de pasta, árvore personalizada, reconstrução por IRD ou em lote) e divida/junte conjuntos `.iso.0+` e `.66600+`.
+  - Converta e faça manutenção: CSO, CHD, mesclagem de BIN/CUE, patches PPF, ECM/CCD/MDS/PBP, playlists M3U, PSARC, MSELF e mais.
+  - Renomeie imagens com as tags do **webMAN MOD** e exporte capas e arquivos auxiliares.
 
-- **Perfis de Desempenho**
-  - Aba dedicada **Desempenho** nas Configurações para alternar entre **Potência** (máxima velocidade) e **Leveza** (menos bateria e aquecimento), já preparada para as ferramentas embutidas.
+- **Conexão com o Console e envio seguro**
+  - Encontra o Console com **webMAN MOD** na rede local ao abrir o app ou ao tocar em **Conectar** — nunca em segundo plano.
+  - Toque no chip do Console para ver o status e a **temperatura da CPU e do RSX**.
+  - Envio direto e seguro por FTP (arquivo temporário, conferência de tamanho e backup com reversão antes de sobrescrever).
 
-- **Pasta Organizada no Armazenamento**
-  - Cria a pasta `/CellDroidKit` diretamente na raiz do armazenamento interno do celular, separando os arquivos em subpastas automáticas para cada ferramenta.
+- **Tarefas e histórico em tempo real**
+  - Notificações de progresso com percentual e botão **Cancelar**, além do painel **Tarefas e histórico** dentro do app.
+  - Deslize para dispensar avisos e notificações concluídas.
 
-- **Aparência, Idioma e Notificações**
-  - Temas Claro, Escuro e Automático do sistema, modo **Preto puro (AMOLED)** para telas OLED e Cores Dinâmicas no Android 12+.
-  - Troca rápida de idioma (**Português (Brasil)** / **English**) diretamente nas Configurações do app.
-  - Avisos ampliados dentro do app combinados com notificações nativas do sistema Android.
+- **Módulos verificados opcionais**
+  - Explore, instale, atualize ou remova módulos `.cdk` do catálogo público e assinado — sem conta e sem token.
+  - Todo módulo é verificado por assinatura digital antes de ser aberto.
 
-- **Zero Atividade Ociosa em Segundo Plano**
-  - Ao sair do app, nada continua rodando em segundo plano (nem a conexão com o Console), a menos que exista uma tarefa em andamento.
+- **Cofre de chaves local e criptografado**
+  - Funções que exigem chaves criptográficas usam **somente as chaves que você mesmo importa**. Elas ficam criptografadas no seu aparelho e nunca saem dele. **Nenhuma chave vem embutida no app.**
+
+- **Desempenho, aparência e idioma**
+  - Perfis de desempenho **Auto**, **Potência**, **Equilibrado** e **Leveza**, com controle de threads.
+  - Temas Claro, Escuro e do Sistema, modo **Preto puro (AMOLED)** e Cores dinâmicas no Android 12+.
+  - Troca de idioma dentro do app: **Português (Brasil)**, **English** e **Español**.
+
+- **Pasta organizada e zero atividade ociosa**
+  - Pasta `/CellDroidKit` na raiz do armazenamento interno, com uma subpasta para cada ferramenta.
+  - Nada continua rodando em segundo plano sem uma tarefa ativa.
 
 ---
 
 ## Próximos passos
 
-- **PKG Studio Embutido**: suíte completa de criação, inspeção e gerenciamento de pacotes integrada diretamente ao CellDroidKit e conectada à aba **Desempenho**.
-- **Envio Direto para o Console**: servir pacotes do celular diretamente para o Console pela rede Wi-Fi local.
-- **Primeiro Lançamento Oficial**: publicação de APKs assinados de release e catálogo de módulos no GitHub Releases após a integração do PKG Studio.
+- **Save Tools**: gerenciador de saves para fazer backup, restaurar, converter e editar saves de jogos, com backup e restauração no Console pelo Wi-Fi.
+- **Servir pacotes direto do celular**: enviar pacotes do celular para o Console pela rede Wi-Fi local.
+- **Mais módulos opcionais** no catálogo assinado.
 
 ---
 
