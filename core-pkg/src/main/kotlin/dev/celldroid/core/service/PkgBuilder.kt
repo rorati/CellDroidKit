@@ -26,6 +26,12 @@ internal sealed class BuildSource {
         override val size: Long = 0L
     }
 
+    class FromStream(
+        override val size: Long,
+        val openStream: () -> java.io.InputStream,
+        val isSelfOrEdatHint: Boolean = false,
+    ) : BuildSource()
+
     class FromFile(val file: File, override val size: Long = file.length()) : BuildSource()
 
     class FromBytes(val bytes: ByteArray) : BuildSource() {
@@ -448,11 +454,11 @@ internal object PkgBuilder {
             return b
         }
 
-        fun putBytes(bytes: ByteArray, psp: Boolean, label: String, index: Int) {
+        fun putBytes(bytes: ByteArray, psp: Boolean, label: String, index: Int, length: Int = bytes.size) {
             var off = 0
-            while (off < bytes.size) {
+            while (off < length) {
                 val b = room(psp, label, index)
-                val n = minOf(bytes.size - off, b.buffer.capacity() - b.length)
+                val n = minOf(length - off, b.buffer.capacity() - b.length)
                 b.buffer.position(b.length)
                 b.buffer.put(bytes, off, n)
                 b.length += n
@@ -489,6 +495,18 @@ internal object PkgBuilder {
                 val psp = finalized && PkgItemEntry.usesPspKey(e.flags)
                 when (val src = e.source) {
                     is BuildSource.FromBytes -> putBytes(src.bytes, psp, e.label, index)
+                    is BuildSource.FromStream -> java.io.DataInputStream(src.openStream()).use { input ->
+                        var remaining = src.size
+                        val chunk = ByteArray(minOf(remaining, 128L * 1024).toInt())
+                        while (remaining > 0) {
+                            cancellation.throwIfCancelled()
+                            val length = minOf(remaining, chunk.size.toLong()).toInt()
+                            input.readFully(chunk, 0, length)
+                            putBytes(chunk, psp, e.label, index, length)
+                            remaining -= length
+                        }
+                        if (input.read() != -1) throw IOException("Tamanho alterado: ${e.label}")
+                    }
                     is BuildSource.FromFile -> if (e.size > 0L) {
                         if (e.size <= smallFileMaxBytes) {
                             val sizeInt = e.size.toInt()

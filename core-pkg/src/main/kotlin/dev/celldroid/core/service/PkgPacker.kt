@@ -24,6 +24,14 @@ import java.nio.file.Files
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.SecureRandom
 
+/** Each call opens an independent stream positioned at byte zero. */
+data class PkgStreamEntry(
+    val path: String,
+    val size: Long,
+    val flags: Int? = null,
+    val openStream: () -> java.io.InputStream,
+)
+
 /** Opções de empacotamento. Campos nulos usam o manifesto `.pkgstudio.json` (se houver) e depois os padrões do perfil. */
 data class PackOptions(
     val contentId: String? = null,
@@ -147,6 +155,41 @@ class PkgPacker(
     ): PackResult {
         listener?.onProgress(TaskProgress(TaskStage.PREPARING, 0, 0))
         val resolved = PackResolver.resolveEntries(entries, options, detectFlags = true)
+        return write(
+            resolved = resolved,
+            outputFile = File("package.pkg"),
+            options = options,
+            listener = listener,
+            cancellation = cancellation,
+            errorPrefix = "Entradas inválidas: ",
+            sharedSource = true,
+            sinkFactory = { outputSink },
+        )
+    }
+
+    fun packStreamEntriesToSink(
+        entries: List<PkgStreamEntry>,
+        outputSink: ChunkedOutputSink,
+        options: PackOptions = PackOptions(),
+        listener: TaskProgressListener? = null,
+        cancellation: CancellationToken = CancellationToken.NONE,
+    ): PackResult {
+        listener?.onProgress(TaskProgress(TaskStage.PREPARING, 0, 0))
+        // Reuse path validation, implicit directories, SFO validation and flag detection.
+        val streams = entries.associateBy { PkgVirtualEntry.normalizePath(it.path) }
+        require(streams.size == entries.size)
+        val headers = streams.map { (path, entry) ->
+            cancellation.throwIfCancelled()
+            require(entry.size >= 0)
+            val length = if (path == "PARAM.SFO") {
+                require(entry.size <= PkgInspector.MAX_SFO)
+                entry.size.toInt()
+            } else minOf(4L, entry.size).toInt()
+            val bytes = ByteArray(length)
+            entry.openStream().use { java.io.DataInputStream(it).readFully(bytes) }
+            PkgVirtualEntry.FromBytes(path, bytes, entry.flags)
+        }
+        val resolved = PackResolver.resolveEntries(headers, options, detectFlags = true, streams = streams)
         return write(
             resolved = resolved,
             outputFile = File("package.pkg"),
@@ -326,7 +369,12 @@ internal object PackResolver {
         )
     }
 
-    fun resolveEntries(entries: List<PkgVirtualEntry>, options: PackOptions, detectFlags: Boolean): ResolvedPack {
+    fun resolveEntries(
+        entries: List<PkgVirtualEntry>,
+        options: PackOptions,
+        detectFlags: Boolean,
+        streams: Map<String, PkgStreamEntry> = emptyMap(),
+    ): ResolvedPack {
         val issues = ArrayList<ValidationIssue>()
         // ---- Normalização e duplicatas
         val byPath = LinkedHashMap<String, PkgVirtualEntry>()
@@ -426,7 +474,8 @@ internal object PackResolver {
             val source = when (e) {
                 is PkgVirtualEntry.Directory -> BuildSource.Directory
                 is PkgVirtualEntry.FromFile -> if (e.file.isFile) BuildSource.FromFile(e.file) else return@mapNotNull null
-                is PkgVirtualEntry.FromBytes -> BuildSource.FromBytes(e.bytes)
+                is PkgVirtualEntry.FromBytes -> streams[path]?.let { BuildSource.FromStream(it.size, it.openStream) }
+                    ?: BuildSource.FromBytes(e.bytes)
             }
             val flags = e.flags ?: options.itemFlags[path] ?: options.itemFlags[name] ?: when (e) {
                 is PkgVirtualEntry.Directory -> PkgItemEntry.DEFAULT_DIRECTORY_FLAGS

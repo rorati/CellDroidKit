@@ -163,6 +163,9 @@ private class OutputPart(
             backing = target
             committedSize = openSize ?: readMatchingRegularFileSize(backing.toPath(), expectedKey)
         } else if (backing == target && createdFileKey != null) {
+            if (readRegularFileKey(backing.toPath()) != createdFileKey) {
+                throw IOException("A saída foi substituída durante a operação")
+            }
             committedSize = openSize ?: readMatchingRegularFileSize(backing.toPath(), createdFileKey)
         }
     }
