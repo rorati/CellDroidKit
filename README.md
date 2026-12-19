@@ -32,8 +32,6 @@
 
 Everything runs directly on your device with **Material 3 Expressive** visuals, smooth gesture navigation, and full English and Brazilian Portuguese support — no cloud accounts, no clutter, and no unnecessary background activity.
 
-> [!NOTE]
-> **Active Development — No Public Release Yet:** CellDroidKit is currently in active development. Official signed APK releases will be published on GitHub Releases as soon as **PKG Studio** is embedded directly inside the app.
 
 ---
 
