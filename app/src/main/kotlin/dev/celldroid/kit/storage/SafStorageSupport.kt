@@ -120,7 +120,7 @@ object SafSourceOpener {
         return FileDescriptorByteSource.openFromUri(context.contentResolver, documentUri) to 1
     }
 
-    /** A árvore embutida na URI tem precedência sobre outras pastas autorizadas. */
+    /** A árvore da URI tem precedência sobre outras pastas autorizadas. */
     fun sourceTreeUri(context: Context, documentUri: Uri): Uri? {
         val authority = documentUri.authority ?: return null
         if (DocumentsContract.isTreeUri(documentUri)) {

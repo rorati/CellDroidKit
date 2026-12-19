@@ -149,7 +149,16 @@ class StorageAccessManager(context: Context) {
      */
     fun resolveFileFromUriOrNull(uri: Uri): File? {
         return when (uri.scheme) {
-            ContentResolver.SCHEME_FILE -> uri.path?.let(::File)
+            ContentResolver.SCHEME_FILE -> uri.path?.let { rawPath ->
+                val normalized = when {
+                    rawPath == "/sdcard" -> PRIMARY_STORAGE
+                    rawPath.startsWith("/sdcard/") -> "$PRIMARY_STORAGE/${rawPath.removePrefix("/sdcard/")}"
+                    rawPath == "/storage/self/primary" -> PRIMARY_STORAGE
+                    rawPath.startsWith("/storage/self/primary/") -> "$PRIMARY_STORAGE/${rawPath.removePrefix("/storage/self/primary/")}"
+                    else -> rawPath
+                }
+                File(normalized)
+            }
             ContentResolver.SCHEME_CONTENT -> {
                 if (uri.authority != EXTERNAL_STORAGE_AUTHORITY && uri.authority != DOWNLOADS_AUTHORITY) return null
                 val docId = runCatching {

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Build
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Extension
@@ -151,6 +152,9 @@ import dev.celldroid.kit.ui.modules.toModuleHubItemUi
 import dev.celldroid.kit.ui.screens.connect.ConnectConsoleScreen
 import dev.celldroid.kit.ui.screens.hub.HubEmbeddedApp
 import dev.celldroid.kit.ui.screens.hub.HubHomeScreen
+import dev.celldroid.kit.ui.screens.isotools.IsoToolsEvent
+import dev.celldroid.kit.ui.screens.isotools.IsoToolsHostScreen
+import dev.celldroid.kit.ui.screens.isotools.IsoToolsTab
 import dev.celldroid.kit.ui.screens.onboarding.OnboardingScreen
 import dev.celldroid.kit.ui.screens.performance.PerformanceScreen
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgPerformanceScreen
@@ -182,6 +186,7 @@ import kotlinx.coroutines.withContext
 
 private const val ROUTE_MAIN_TABS = "main_tabs"
 private const val ROUTE_PKG_STUDIO = "pkg_studio"
+private const val ROUTE_ISO_TOOLS = "iso_tools"
 private const val ROUTE_MODULE_HOST = "module_host/{moduleId}?nonce={nonce}&uri={uri}"
 private const val ROUTE_SETTINGS_APPEARANCE = "settings_appearance"
 private const val ROUTE_SETTINGS_NOTIFICATIONS = "settings_notifications"
@@ -190,6 +195,7 @@ private const val ROUTE_SETTINGS_KEYS = "settings_keys"
 private const val ROUTE_SETTINGS_ABOUT = "settings_about"
 private const val ROUTE_APP_UPDATE = "app_update"
 private const val PKG_STUDIO_BUILTIN_ID = "builtin-pkg-studio"
+private const val ISO_TOOLS_BUILTIN_ID = "builtin-iso-tools"
 private const val ROUTE_DEBUG_PERFORMANCE = "debug_performance"
 
 private sealed interface ConnectTarget {
@@ -508,6 +514,7 @@ fun PkgStudioNavGraph(
             if (finished == null || finished.id == lastNotifiedTaskId) return@collect
             lastNotifiedTaskId = finished.id
             if (container.pkgStudioController.isTaskHandledByController(finished.id)) return@collect
+            if (container.isoToolsController.isTaskHandledByController(finished.id)) return@collect
             when (finished.state) {
                 PkgTaskState.COMPLETED,
                 PkgTaskState.FAILED,
@@ -559,6 +566,36 @@ fun PkgStudioNavGraph(
         }
     }
 
+    LaunchedEffect(container.isoToolsController) {
+        container.isoToolsController.events.collect { event ->
+            when (event) {
+                is IsoToolsEvent.ShowSnackbar -> showSnackbar(event.message)
+                is IsoToolsEvent.ShowPush -> showCompactPush(
+                    title = event.title,
+                    body = event.body,
+                    actionLabel = if (event.inspectFile != null) {
+                        context.getString(R.string.packer_inspect_result)
+                    } else {
+                        null
+                    },
+                    onAction = event.inspectFile?.let { file ->
+                        {
+                            container.isoToolsController.openLocalIso(file)
+                            navigateSingleTop(ROUTE_ISO_TOOLS)
+                        }
+                    },
+                    notifySystem = false,
+                    category = SystemNotificationCategory.GENERAL,
+                )
+                is IsoToolsEvent.StartIntent -> {
+                    runCatching { context.startActivity(event.intent) }.onFailure { err ->
+                        showSnackbar(err.message ?: context.getString(R.string.error_share))
+                    }
+                }
+            }
+        }
+    }
+
     fun selectTab(tab: TopTab) {
         if (navController.currentBackStackEntry?.destination?.route != ROUTE_MAIN_TABS) {
             navController.popBackStack(ROUTE_MAIN_TABS, inclusive = false)
@@ -591,6 +628,11 @@ fun PkgStudioNavGraph(
         if (moduleId == PKG_STUDIO_BUILTIN_ID) {
             container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
             navigateSingleTop(ROUTE_PKG_STUDIO)
+            return
+        }
+        if (moduleId == ISO_TOOLS_BUILTIN_ID) {
+            container.isoToolsController.selectTab(IsoToolsTab.OPEN)
+            navigateSingleTop(ROUTE_ISO_TOOLS)
             return
         }
         val replacingExisting = navController.currentBackStackEntry?.destination?.route == ROUTE_MODULE_HOST
@@ -1037,6 +1079,11 @@ fun PkgStudioNavGraph(
             } else {
                 importCdkFromUri(uri, displayName.ifBlank { "module.cdk" })
             }
+        } else if (container.isoToolsController.canHandleExternalExtension(ext, displayName)) {
+            container.storageAccessManager.tryPersistDocumentReadPermission(uri)
+            val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
+            container.isoToolsController.openExternalUri(uri, displayName, resolvedFile)
+            navigateSingleTop(ROUTE_ISO_TOOLS)
         } else if (container.pkgStudioController.canHandleExternalExtension(ext, displayName)) {
             container.storageAccessManager.tryPersistDocumentReadPermission(uri)
             val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
@@ -1082,6 +1129,21 @@ fun PkgStudioNavGraph(
                     catalogVersion = null,
                     sizeBytes = null,
                     supportedExtensions = listOf("pkg"),
+                    status = ModuleCardStatus.INCLUDED,
+                    isBusy = false,
+                    downloadProgress = null,
+                ),
+            )
+            add(
+                ModuleHubItemUi(
+                    id = ISO_TOOLS_BUILTIN_ID,
+                    title = context.getString(R.string.hub_iso_tools_title),
+                    description = context.getString(R.string.hub_iso_tools_module_desc),
+                    iconName = "album",
+                    installedVersion = BuildConfig.VERSION_NAME,
+                    catalogVersion = null,
+                    sizeBytes = null,
+                    supportedExtensions = listOf("iso", "ird", "cue"),
                     status = ModuleCardStatus.INCLUDED,
                     isBusy = false,
                     downloadProgress = null,
@@ -1537,6 +1599,31 @@ fun PkgStudioNavGraph(
                 )
             }
 
+            composable(route = ROUTE_ISO_TOOLS) {
+                IsoToolsHostScreen(
+                    controller = container.isoToolsController,
+                    storageAccessManager = container.storageAccessManager,
+                    preferences = liveState.preferences,
+                    activeConsole = liveState.preferences.activeConsole,
+                    consoleState = liveState.consoleState,
+                    wmanInstalled = liveState.isWmanInstalled,
+                    isWideScreen = liveState.isWideScreen,
+                    onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
+                    onOpenPerformance = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
+                    onOpenKeysSettings = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_KEYS) },
+                    onOpenTasksPanel = { liveState.onOpenTasksPanel() },
+                    keyVaultStatus = liveState.keyVaultStatus,
+                    onRequestDirectStorage = { liveState.onRequestDirectStorageAccess() },
+                    onBack = { liveState.onSafePopBackStack() },
+                    onShowSnackbar = { liveState.onShowSnackbar(it) },
+                    onLaunchIntent = { intent ->
+                        runCatching { context.startActivity(intent) }.onFailure { err ->
+                            liveState.onShowSnackbar(err.message ?: context.getString(R.string.error_share))
+                        }
+                    },
+                )
+            }
+
             composable(
                 route = ROUTE_MODULE_HOST,
                 arguments = listOf(
@@ -1759,6 +1846,16 @@ fun PkgStudioNavGraph(
                                                             onOpen = {
                                                                 container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
                                                                 liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
+                                                            },
+                                                        ),
+                                                        HubEmbeddedApp(
+                                                            id = "iso-tools",
+                                                            title = stringResource(R.string.hub_iso_tools_title),
+                                                            subtitle = stringResource(R.string.hub_iso_tools_subtitle),
+                                                            icon = Icons.Rounded.Album,
+                                                            onOpen = {
+                                                                container.isoToolsController.selectTab(IsoToolsTab.OPEN)
+                                                                liveState.onNavigateSingleTop(ROUTE_ISO_TOOLS)
                                                             },
                                                         ),
                                                     ),
@@ -2181,7 +2278,10 @@ private fun AdaptiveSnackbarHost(
     }
 
     val currentRoute = currentRouteState.value
-    val bottomPadding = if (!isWideScreen && (!hasSubScreenState.value || currentRoute == ROUTE_PKG_STUDIO)) {
+    val bottomPadding = if (
+        !isWideScreen &&
+        (!hasSubScreenState.value || currentRoute == ROUTE_PKG_STUDIO || currentRoute == ROUTE_ISO_TOOLS)
+    ) {
         88.dp
     } else {
         MdSpacing.md

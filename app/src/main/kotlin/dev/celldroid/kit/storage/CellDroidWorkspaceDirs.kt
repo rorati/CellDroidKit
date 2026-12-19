@@ -15,6 +15,15 @@ enum class PkgStudioSubdir(val dirName: String) {
     LICENSES("Licenses"),
 }
 
+/** Subpastas dedicadas dentro da pasta do ISO Tools na raiz do armazenamento interno. */
+enum class IsoToolsSubdir(val dirName: String) {
+    ISOS("ISOs"),
+    EXTRACTED("Extracted"),
+    FAT32("FAT32"),
+    CONVERTED("Converted"),
+    SIDECARS("Sidecars"),
+}
+
 /**
  * Estrutura padrão de pastas do CellDroidKit na raiz do armazenamento interno (`/CellDroidKit`),
  * separando subpastas próprias para cada ferramenta incluída no app ou módulo externo.
@@ -23,6 +32,7 @@ object CellDroidWorkspaceDirs {
     const val ROOT_DIR_NAME = "CellDroidKit"
     const val LEGACY_DOWNLOAD_SUBPATH = "/Download/CellDroidKit"
     const val PKG_STUDIO_DIR_NAME = "PKG Studio"
+    const val ISO_TOOLS_DIR_NAME = "ISO Tools"
     const val MODULES_DIR_NAME = "Modules"
 
     private const val FALLBACK_STORAGE_ROOT = "/storage/emulated/0"
@@ -58,6 +68,14 @@ object CellDroidWorkspaceDirs {
     fun ensurePkgStudioSubdir(rootDir: File, subdir: PkgStudioSubdir): File =
         pkgStudioSubdir(rootDir, subdir).apply { mkdirs() }
 
+    fun isoToolsDir(rootDir: File): File = File(rootDir, ISO_TOOLS_DIR_NAME)
+
+    fun isoToolsSubdir(rootDir: File, subdir: IsoToolsSubdir): File =
+        File(isoToolsDir(rootDir), subdir.dirName)
+
+    fun ensureIsoToolsSubdir(rootDir: File, subdir: IsoToolsSubdir): File =
+        isoToolsSubdir(rootDir, subdir).apply { mkdirs() }
+
     fun moduleOutputDir(rootDir: File, moduleId: String): File =
         File(File(rootDir, MODULES_DIR_NAME), sanitizeDirName(moduleId))
 
@@ -67,6 +85,12 @@ object CellDroidWorkspaceDirs {
         if (!studioDir.isDirectory && !studioDir.mkdirs()) return false
         for (subdir in PkgStudioSubdir.entries) {
             val child = pkgStudioSubdir(rootDir, subdir)
+            if (!child.isDirectory && !child.mkdirs()) return false
+        }
+        val isoDir = isoToolsDir(rootDir)
+        if (!isoDir.isDirectory && !isoDir.mkdirs()) return false
+        for (subdir in IsoToolsSubdir.entries) {
+            val child = isoToolsSubdir(rootDir, subdir)
             if (!child.isDirectory && !child.mkdirs()) return false
         }
         val modulesDir = File(rootDir, MODULES_DIR_NAME)

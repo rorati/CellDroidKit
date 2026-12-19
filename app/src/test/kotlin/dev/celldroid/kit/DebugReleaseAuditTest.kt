@@ -25,6 +25,12 @@ class DebugReleaseAuditTest {
             pkgStudioHost.contains("if (BuildConfig.DEBUG) {\n                            \"\${stringResource(preferences.performancePolicy.labelRes)} · \${preferences.nativeThreads}t\""),
         )
 
+        val isoToolsHost = appMain.resolve("ui/screens/isotools/IsoToolsHostScreen.kt").readText()
+        assertTrue(
+            "nativeThreads suffix in IsoToolsHostScreen subtitle must be gated by BuildConfig.DEBUG",
+            isoToolsHost.contains("if (BuildConfig.DEBUG) {\n                                \"\${stringResource(preferences.performancePolicy.labelRes)} · \${preferences.nativeThreads}t\""),
+        )
+
         val about = appMain.resolve("ui/screens/settings/AboutScreen.kt").readText()
         assertTrue(
             "Diagnostics copy tile in AboutScreen must be gated by BuildConfig.DEBUG",

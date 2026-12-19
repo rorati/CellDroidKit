@@ -15,7 +15,15 @@ import dev.celldroid.core.service.PkgAuditCheck
 import dev.celldroid.core.service.PkgCompatibilityAuditor
 import dev.celldroid.core.service.PkgPerformancePolicy
 import dev.celldroid.core.sfo.SfoPresetKind
+import dev.celldroid.isokit.IrdHeaderMode
+import dev.celldroid.isokit.IsoAuditCode
+import dev.celldroid.isokit.IsoHeaderKind
+import dev.celldroid.isokit.IsoInspection
+import dev.celldroid.isokit.IsoPlatformHint
+import dev.celldroid.isokit.PsarcCompression
 import dev.celldroid.kit.R
+import dev.celldroid.kit.data.Cfw2OfwIssue
+import dev.celldroid.kit.data.ClassicImageKind
 import dev.celldroid.kit.media.MediaScaleMode
 import dev.celldroid.kit.media.PackageMediaPreset
 import dev.celldroid.kit.model.PkgIntegrityState
@@ -24,6 +32,7 @@ import dev.celldroid.kit.model.PkgPackProfile
 import dev.celldroid.kit.model.PkgTaskState
 import dev.celldroid.kit.model.SfoValueType
 import dev.celldroid.kit.model.ThemeMode
+import dev.celldroid.kit.net.ConsoleIsoFtpFolder
 
 internal val ThemeMode.labelRes: Int
     get() = when (this) {
@@ -265,3 +274,92 @@ internal fun localizedAuditTitle(check: PkgAuditCheck): String = when (check.cod
 }
 
 internal val PkgSemanticType.isKnown: Boolean get() = this != PkgSemanticType.UNKNOWN
+
+/** Exceção autorizada de marcas somente para exibição no ISO Tools (plataformas reais). */
+internal fun isoPlatformChipLabelRes(hint: IsoPlatformHint): Int? = when (hint) {
+    IsoPlatformHint.NATIVE -> R.string.iso_platform_chip_c3
+    IsoPlatformHint.CLASSIC_2 -> R.string.iso_platform_chip_c2
+    IsoPlatformHint.CLASSIC_1 -> R.string.iso_platform_chip_c1
+    IsoPlatformHint.UNKNOWN -> null
+}
+
+internal fun inferIsoPlatformChipLabelRes(inspection: IsoInspection): Int? =
+    isoPlatformChipLabelRes(inspection.isoPlatformHint)
+        ?: if (inspection.entries.any { it.path.equals("UMD_DATA.BIN", ignoreCase = true) }) {
+            R.string.iso_platform_chip_p
+        } else {
+            null
+        }
+
+internal fun classicImageKindLabelRes(kind: ClassicImageKind): Int = when (kind) {
+    ClassicImageKind.CLASSIC1 -> R.string.iso_platform_chip_c1
+    ClassicImageKind.CLASSIC2 -> R.string.iso_platform_chip_c2
+    ClassicImageKind.PORTABLE -> R.string.iso_platform_chip_p
+    ClassicImageKind.SBI -> R.string.iso_classic_kind_sbi
+}
+
+internal fun isoFtpFolderLabelRes(folder: ConsoleIsoFtpFolder): Int = when (folder) {
+    ConsoleIsoFtpFolder.PS3ISO -> R.string.iso_ftp_folder_c3
+    ConsoleIsoFtpFolder.PS2ISO -> R.string.iso_ftp_folder_c2
+    ConsoleIsoFtpFolder.PSXISO -> R.string.iso_ftp_folder_c1
+    ConsoleIsoFtpFolder.PSPISO -> R.string.iso_ftp_folder_p
+    ConsoleIsoFtpFolder.BDISO -> R.string.iso_ftp_folder_bd
+    ConsoleIsoFtpFolder.DVDISO -> R.string.iso_ftp_folder_dvd
+}
+
+internal fun isoAuditCodeLabelRes(code: IsoAuditCode): Int = when (code) {
+    IsoAuditCode.KEY_REQUIRED -> R.string.iso_audit_key_required
+    IsoAuditCode.MISSING_SFB -> R.string.iso_audit_missing_sfb
+    IsoAuditCode.MISSING_LIC_DAT -> R.string.iso_audit_missing_lic
+    IsoAuditCode.UPDATE_PRESENT -> R.string.iso_audit_update_present
+    IsoAuditCode.INVALID_NAME -> R.string.iso_audit_invalid_name
+    IsoAuditCode.FAT32_LIMIT -> R.string.iso_audit_fat32_limit
+    IsoAuditCode.INVALID_PARTS -> R.string.iso_audit_invalid_parts
+    IsoAuditCode.MULTI_TRACK -> R.string.iso_audit_multi_track
+    IsoAuditCode.MISSING_SBI -> R.string.iso_audit_missing_sbi
+    IsoAuditCode.MISSING_CONFIG -> R.string.iso_audit_missing_config
+}
+
+internal fun irdHeaderModeLabelRes(mode: IrdHeaderMode): Int = when (mode) {
+    IrdHeaderMode.PLAIN -> R.string.iso_ird_header_plain
+    IrdHeaderMode.COBRA -> R.string.iso_ird_header_cobra
+    IrdHeaderMode.THREE_K3Y -> R.string.iso_ird_header_3k3y
+}
+
+internal fun isoHeaderKindLabelRes(kind: IsoHeaderKind): Int = when (kind) {
+    IsoHeaderKind.PLAIN -> R.string.iso_header_kind_plain
+    IsoHeaderKind.THREE_K3Y -> R.string.iso_header_kind_3k3y
+    IsoHeaderKind.COBRA -> R.string.iso_header_kind_cobra
+    IsoHeaderKind.UNKNOWN -> R.string.iso_header_kind_unknown
+}
+
+internal fun psarcCompressionLabelRes(compression: PsarcCompression): Int = when (compression) {
+    PsarcCompression.ZLIB -> R.string.iso_psarc_zlib
+    PsarcCompression.LZMA -> R.string.iso_psarc_lzma
+}
+
+internal fun cfw2OfwIssueLabelRes(issue: Cfw2OfwIssue): Int = when (issue) {
+    Cfw2OfwIssue.MISSING_SFO -> R.string.iso_cfw2ofw_missing_sfo
+    Cfw2OfwIssue.INVALID_TITLE_ID -> R.string.iso_cfw2ofw_invalid_tid
+    Cfw2OfwIssue.MISSING_EBOOT -> R.string.iso_cfw2ofw_missing_eboot
+    Cfw2OfwIssue.MISSING_LICENSE -> R.string.iso_cfw2ofw_missing_lic
+    Cfw2OfwIssue.MISSING_SIGNING_KEY -> R.string.iso_cfw2ofw_missing_sign_key
+    Cfw2OfwIssue.MISSING_EDAT_KEY -> R.string.iso_cfw2ofw_missing_edat_key
+    Cfw2OfwIssue.INVALID_UPDATE -> R.string.iso_cfw2ofw_invalid_update
+    Cfw2OfwIssue.ENCRYPTED_IMAGE -> R.string.iso_cfw2ofw_encrypted
+    Cfw2OfwIssue.NO_UPDATE -> R.string.iso_cfw2ofw_no_update
+}
+
+internal fun inferIsoRegion(rawIdOrSerial: String?): PkgRegion {
+    val clean = rawIdOrSerial?.uppercase()?.filter { it in 'A'..'Z' || it in '0'..'9' }.orEmpty()
+    if (clean.length < 4) return PkgRegion.UNKNOWN
+    return when (clean.take(4)) {
+        "BLUS", "BCUS", "NPUB", "NPUA", "SLUS", "SCUS", "ULUS", "UCUS" -> PkgRegion.US
+        "BLES", "BCES", "NPEB", "NPEA", "SLES", "SCES", "ULES", "UCES" -> PkgRegion.EU
+        "BLJM", "BLJS", "BCJS", "NPJB", "NPJA", "SLPS", "SCPS", "SLPM", "ULJM", "ULJS", "UCJS" -> PkgRegion.JP
+        "BLAS", "BCAS", "NPHB", "NPHA", "ULAS", "UCAS", "SLAJ", "SCAJ" -> PkgRegion.ASIA
+        "BLKS", "BCKS", "SLKA", "SCKA", "ULKS", "UCKS" -> PkgRegion.KOREA
+        "HOME", "BREW", "WMAN", "CELL" -> PkgRegion.FREE_HOMEBREW
+        else -> PkgRegion.UNKNOWN
+    }
+}

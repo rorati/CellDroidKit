@@ -49,6 +49,9 @@ interface PkgPreferencesStore {
     /** Até [MAX_RECENT_PACKAGES] caminhos, mais recente primeiro, sem duplicatas. */
     val recentPackagePaths: StateFlow<List<String>>
 
+    /** Até [MAX_RECENT_ISOS] caminhos de imagens ISO, mais recente primeiro, sem duplicatas. */
+    val recentIsoPaths: StateFlow<List<String>>
+
     /** Até [MAX_TASK_HISTORY] tarefas finalizadas, mais recente primeiro. */
     val taskHistory: StateFlow<List<PkgTaskUi>>
 
@@ -59,6 +62,9 @@ interface PkgPreferencesStore {
     suspend fun setSafTreeUri(uri: String?)
     suspend fun recordRecentPackage(path: String)
     suspend fun removeRecentPackage(path: String)
+    suspend fun addRecentIsoPath(path: String)
+    suspend fun removeRecentIsoPath(path: String)
+    suspend fun clearRecentIsoPaths()
     suspend fun recordTaskHistory(task: PkgTaskUi)
     suspend fun clearTaskHistory()
     suspend fun readTelemetryJson(): String?
@@ -66,6 +72,7 @@ interface PkgPreferencesStore {
 
     companion object {
         const val MAX_RECENT_PACKAGES = 15
+        const val MAX_RECENT_ISOS = 15
         const val MAX_TASK_HISTORY = 30
     }
 }
@@ -76,6 +83,12 @@ object PkgPreferencesRules {
         val clean = path.trim()
         if (clean.isEmpty()) return current
         return (listOf(clean) + current.filter { it != clean }).take(PkgPreferencesStore.MAX_RECENT_PACKAGES)
+    }
+
+    fun addRecentIso(current: List<String>, path: String): List<String> {
+        val clean = path.trim()
+        if (clean.isEmpty()) return current
+        return (listOf(clean) + current.filter { it != clean }).take(PkgPreferencesStore.MAX_RECENT_ISOS)
     }
 
     fun addHistory(current: List<PkgTaskUi>, task: PkgTaskUi): List<PkgTaskUi> =
@@ -291,6 +304,9 @@ class InMemoryPkgPreferencesStore(
     private val _recent = MutableStateFlow<List<String>>(emptyList())
     override val recentPackagePaths: StateFlow<List<String>> = _recent.asStateFlow()
 
+    private val _recentIsos = MutableStateFlow<List<String>>(emptyList())
+    override val recentIsoPaths: StateFlow<List<String>> = _recentIsos.asStateFlow()
+
     private val _history = MutableStateFlow<List<PkgTaskUi>>(emptyList())
     override val taskHistory: StateFlow<List<PkgTaskUi>> = _history.asStateFlow()
 
@@ -327,6 +343,19 @@ class InMemoryPkgPreferencesStore(
 
     override suspend fun removeRecentPackage(path: String) {
         _recent.update { list -> list.filter { it != path } }
+    }
+
+    override suspend fun addRecentIsoPath(path: String) {
+        _recentIsos.update { PkgPreferencesRules.addRecentIso(it, path) }
+    }
+
+    override suspend fun removeRecentIsoPath(path: String) {
+        val clean = path.trim()
+        _recentIsos.update { list -> list.filter { it != path && it != clean } }
+    }
+
+    override suspend fun clearRecentIsoPaths() {
+        _recentIsos.value = emptyList()
     }
 
     override suspend fun recordTaskHistory(task: PkgTaskUi) {
@@ -381,6 +410,7 @@ class DataStorePkgPreferencesStore internal constructor(
         val PURE_BLACK = booleanPreferencesKey("pure_black")
         val SAF_TREE_URI = stringPreferencesKey("saf_tree_uri")
         val RECENT_PATHS = stringPreferencesKey("recent_package_paths")
+        val RECENT_ISO_PATHS = stringPreferencesKey("recent_iso_paths")
         val TELEMETRY = stringPreferencesKey("performance_telemetry")
         val TASK_HISTORY = stringPreferencesKey("task_history_json")
     }
@@ -407,6 +437,12 @@ class DataStorePkgPreferencesStore internal constructor(
 
     override val recentPackagePaths: StateFlow<List<String>> = safeData
         .map { it[Keys.RECENT_PATHS] }
+        .distinctUntilChanged()
+        .map { PkgHistoryCodec.decodeStrings(it) }
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    override val recentIsoPaths: StateFlow<List<String>> = safeData
+        .map { it[Keys.RECENT_ISO_PATHS] }
         .distinctUntilChanged()
         .map { PkgHistoryCodec.decodeStrings(it) }
         .stateIn(scope, SharingStarted.Eagerly, emptyList())
@@ -517,6 +553,25 @@ class DataStorePkgPreferencesStore internal constructor(
             val next = PkgHistoryCodec.decodeStrings(p[Keys.RECENT_PATHS]).filter { it != path }
             p[Keys.RECENT_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
+    }
+
+    override suspend fun addRecentIsoPath(path: String) {
+        dataStore.edit { p ->
+            val next = PkgPreferencesRules.addRecentIso(PkgHistoryCodec.decodeStrings(p[Keys.RECENT_ISO_PATHS]), path)
+            p[Keys.RECENT_ISO_PATHS] = PkgHistoryCodec.encodeStrings(next)
+        }
+    }
+
+    override suspend fun removeRecentIsoPath(path: String) {
+        val clean = path.trim()
+        dataStore.edit { p ->
+            val next = PkgHistoryCodec.decodeStrings(p[Keys.RECENT_ISO_PATHS]).filter { it != path && it != clean }
+            p[Keys.RECENT_ISO_PATHS] = PkgHistoryCodec.encodeStrings(next)
+        }
+    }
+
+    override suspend fun clearRecentIsoPaths() {
+        dataStore.edit { p -> p.remove(Keys.RECENT_ISO_PATHS) }
     }
 
     override suspend fun recordTaskHistory(task: PkgTaskUi) {

@@ -128,6 +128,7 @@ class PkgTaskCoordinator(
     ): Deferred<T> {
         val deferred = CompletableDeferred<T>()
         val task = QueuedTask(UUID.randomUUID().toString(), title, detail, stage, totalBytes, outputPath, block, deferred)
+        taskObserver.get()?.invoke(task.id)
         _queuedCount.update { it + 1 }
         val sent = queue.trySend(task)
         if (sent.isFailure) {
@@ -385,6 +386,7 @@ class PkgTaskCoordinator(
     }
 
     companion object {
+        internal val taskObserver = ThreadLocal<(String) -> Unit>()
         const val DEFAULT_SPEED_WINDOW_MS = 3_000L
         const val DEFAULT_CALLBACK_THROTTLE_MS = 500L
         const val DEFAULT_UI_PROGRESS_THROTTLE_MS = 66L

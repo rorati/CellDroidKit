@@ -20,10 +20,10 @@ class CdkTrustStore(
         listOf(CdkTrustedKey.fromPublicKey(bytes))
     }
 
-    /** Chaves embutidas no build (zero ou uma). */
+    /** Chaves incluídas no build (zero ou uma). */
     fun defaultTrustedKeys(): List<CdkTrustedKey> = embeddedKeys
 
-    /** Chaves embutidas mais as injetadas, sem `keyId` duplicado (a embutida tem precedência). */
+    /** Chaves do build e injetadas, sem repetir `keyId`. As do build têm precedência. */
     fun trustedKeys(): List<CdkTrustedKey> = (embeddedKeys + additionalKeys).distinctBy { it.keyId }
 
     /** `true` quando existe ao menos uma chave para validar módulos. */

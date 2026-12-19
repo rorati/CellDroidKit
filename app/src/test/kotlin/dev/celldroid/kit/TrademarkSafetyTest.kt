@@ -31,6 +31,17 @@ class TrademarkSafetyTest {
         "pkg_platform_chip_c1",
         "pkg_platform_chip_p",
     )
+    private val isoToolsPlatformStringKeys = setOf(
+        "iso_platform_chip_c3",
+        "iso_platform_chip_c2",
+        "iso_platform_chip_c1",
+        "iso_platform_chip_p",
+        "iso_ftp_folder_c3",
+        "iso_ftp_folder_c2",
+        "iso_ftp_folder_c1",
+        "iso_ftp_folder_p",
+    )
+    private val allPlatformStringKeys = pkgStudioPlatformStringKeys + isoToolsPlatformStringKeys
     private val stringKeyAttrRegex = Regex("""name="([A-Za-z0-9_]+)"""")
 
     // Somente identificadores de formato. Nunca autorizar a linha inteira ou um texto explicativo.
@@ -101,7 +112,7 @@ class TrademarkSafetyTest {
             }.forEach { file ->
                 file.readLines().forEachIndexed { i, line ->
                     val stringKey = if (file.name == "strings.xml") stringKeyAttrRegex.find(line)?.groupValues?.get(1) else null
-                    if (stringKey !in pkgStudioPlatformStringKeys) {
+                    if (stringKey !in allPlatformStringKeys) {
                         checkText(file, line, i + 1)
                     }
                 }
@@ -137,6 +148,8 @@ class TrademarkSafetyTest {
             "PackageActions.kt", "PkgDiffSheet.kt", "InspectorScreen.kt", "PkgStudioNavGraph.kt",
             "PkgStudioHostScreen.kt", "PkgModifyScreen.kt", "PkgStudioController.kt", "PackerScreen.kt", "PkgMergeSheet.kt",
             "SfoEditorScreen.kt", "Fat32Screen.kt",
+            "IsoToolsController.kt", "IsoToolsHostScreen.kt", "IsoOpenTabScreen.kt", "IsoCreateTabScreen.kt",
+            "IsoConvertTabScreen.kt", "IsoSplitTabScreen.kt", "IsoDiffAndAuditSheets.kt",
             "SafStorageSupport.kt", "PackageMediaGenerator.kt", "SfoTemplateFactory.kt", "PkgSigning.kt",
             "TitleUpdateChecker.kt", "IsoInspector.kt", "LibraryScanner.kt",
         )
@@ -157,13 +170,14 @@ class TrademarkSafetyTest {
                 val key = node.attributes.getNamedItem("name").nodeValue
                 assertFalse("Chave duplicada: $key", key in formats)
                 if (key == "app_name") assertEquals("CellDroidKit", node.textContent)
-                if (key !in pkgStudioPlatformStringKeys) {
+                if (key !in allPlatformStringKeys) {
                     assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
                 }
                 formats[key] = placeholder.findAll(node.textContent).map { it.value }.sorted().toList()
             }
             assertTrue("app_name" in formats)
             assertTrue("Chaves de plataforma do PKG Studio ausentes", pkgStudioPlatformStringKeys.all { it in formats })
+            assertTrue("Chaves de plataforma do ISO Tools ausentes", isoToolsPlatformStringKeys.all { it in formats })
             return formats
         }
         assertEquals(read("values"), read("values-pt-rBR"))
@@ -176,16 +190,25 @@ class TrademarkSafetyTest {
     @Test
     fun pkgStudioTrademarkExceptionIsStrictlyScoped() {
         val appModule = ProjectSources.modules.first { it.name == "app" }
-        val keyRefRegex = Regex("""R\.string\.(pkg_type_platform_[a-z0-9_]+|pkg_platform_chip_[a-z0-9_]+)""")
-        val helperCallRegex = Regex("""\b(pkgTypeLabelRes|pkgPlatformChipLabelRes)\b""")
-        val allowedHelperFiles = setOf("LocalizedLabels.kt", "InspectorScreen.kt")
+        val pkgKeyRefRegex = Regex("""R\.string\.(pkg_type_platform_[a-z0-9_]+|pkg_platform_chip_[a-z0-9_]+)""")
+        val pkgHelperCallRegex = Regex("""\b(pkgTypeLabelRes|pkgPlatformChipLabelRes)\b""")
+        val allowedPkgHelperFiles = setOf("LocalizedLabels.kt", "InspectorScreen.kt")
+        val isoKeyRefRegex = Regex("""R\.string\.(iso_platform_chip_[a-z0-9_]+|iso_ftp_folder_c[123]|iso_ftp_folder_p)""")
+        val isoHelperCallRegex = Regex(
+            """\b(isoPlatformChipLabelRes|inferIsoPlatformChipLabelRes|classicImageKindLabelRes|isoFtpFolderLabelRes)\b""",
+        )
         for (file in ProjectSources.kotlinFiles(appModule)) {
             val content = file.readText()
-            if (keyRefRegex.containsMatchIn(content)) {
+            if (pkgKeyRefRegex.containsMatchIn(content) || isoKeyRefRegex.containsMatchIn(content)) {
                 assertEquals("Uso fora de LocalizedLabels.kt: ${file.name}", "LocalizedLabels.kt", file.name)
             }
-            if (helperCallRegex.containsMatchIn(content)) {
-                assertTrue("Plataforma exibida fora do PKG Studio em ${file.name}", file.name in allowedHelperFiles)
+            if (pkgHelperCallRegex.containsMatchIn(content)) {
+                assertTrue("Plataforma exibida fora do PKG Studio em ${file.name}", file.name in allowedPkgHelperFiles)
+            }
+            if (isoHelperCallRegex.containsMatchIn(content)) {
+                val allowedInIsoTools = file.name == "LocalizedLabels.kt" ||
+                    "/ui/screens/isotools/" in file.invariantSeparatorsPath
+                assertTrue("Plataforma exibida fora do ISO Tools em ${file.name}", allowedInIsoTools)
             }
         }
     }
@@ -204,11 +227,26 @@ class TrademarkSafetyTest {
                 val key = node.attributes.getNamedItem("name").nodeValue
                 val text = node.textContent
                 assertFalse("Palavra proibida em $folder:$key", embutidoRegex.containsMatchIn(key) || embutidoRegex.containsMatchIn(text))
-                assertFalse("ISO não deve aparecer em strings.xml ($folder:$key)", isoWordRegex.containsMatchIn(text))
+                val allowedIsoKeyPrefix = key.startsWith("iso_") ||
+                    key.startsWith("hub_iso_tools_") ||
+                    key.startsWith("pick_iso_") ||
+                    key.startsWith("pick_disc_")
+                if (!allowedIsoKeyPrefix) {
+                    assertFalse("ISO não deve aparecer fora das chaves do ISO Tools ($folder:$key)", isoWordRegex.containsMatchIn(text))
+                }
             }
         }
-        val manifestText = appDir.resolve("src/main/AndroidManifest.xml").readText()
-        assertFalse("Manifest não deve declarar .iso", isoWordRegex.containsMatchIn(manifestText))
+        appDir.resolve("src/main/AndroidManifest.xml").readLines().forEachIndexed { idx, line ->
+            if (!line.contains("android:pathPattern")) {
+                assertFalse("Manifest não deve mencionar ISO fora de pathPattern (linha ${idx + 1})", isoWordRegex.containsMatchIn(line))
+            }
+        }
+        val navGraphText = appDir.resolve("src/main/kotlin/dev/celldroid/kit/ui/navigation/PkgStudioNavGraph.kt").readText()
+        assertTrue(
+            "PkgStudioNavGraph deve rotear extensões do ISO Tools para ROUTE_ISO_TOOLS",
+            navGraphText.contains("container.isoToolsController.canHandleExternalExtension(ext, displayName)") &&
+                navGraphText.contains("navigateSingleTop(ROUTE_ISO_TOOLS)"),
+        )
 
         val pkgStudioUiDirs = listOf("pkgstudio", "inspector", "packer", "sfo", "fat32")
         for (sub in pkgStudioUiDirs) {
@@ -219,6 +257,12 @@ class TrademarkSafetyTest {
                 assertFalse("Termo proibido em ${file.name}", embutidoRegex.containsMatchIn(txt))
                 assertFalse("Menção a ISO na UI do PKG Studio em ${file.name}", isoWordRegex.containsMatchIn(txt))
             }
+        }
+
+        val isoToolsDir = appDir.resolve("src/main/kotlin/dev/celldroid/kit/ui/screens/isotools")
+        assertTrue("Diretório isotools ausente", isoToolsDir.isDirectory)
+        isoToolsDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+            assertFalse("Termo proibido em ${file.name}", embutidoRegex.containsMatchIn(file.readText()))
         }
     }
 }

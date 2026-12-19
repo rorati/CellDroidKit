@@ -24,6 +24,7 @@ import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
+import dev.celldroid.kit.ui.screens.isotools.IsoToolsController
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioController
 import dev.celldroid.kit.update.AppUpdateClient
 import dev.celldroid.isokit.IsoKit
@@ -215,6 +216,7 @@ class AppContainer(
             webmanBridge = webmanBridge,
             hardwareStateProvider = hardwareStateProvider,
             appContext = context.applicationContext,
+            userKeyVault = userKeyVault,
         )
     }
 
@@ -225,6 +227,18 @@ class AppContainer(
             repository = realRepository,
             preferencesStore = preferencesStore,
             storageAccessManager = storageAccessManager,
+            userKeyVault = userKeyVault,
+        )
+    }
+
+    val isoToolsController: IsoToolsController by lazy {
+        IsoToolsController(
+            context = context.applicationContext,
+            scope = appScope,
+            repository = realRepository,
+            preferencesStore = preferencesStore,
+            storageAccessManager = storageAccessManager,
+            consoleConnectionManager = consoleConnectionManager,
             userKeyVault = userKeyVault,
         )
     }

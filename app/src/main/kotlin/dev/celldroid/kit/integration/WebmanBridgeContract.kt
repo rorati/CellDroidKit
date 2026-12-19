@@ -8,6 +8,7 @@ import android.os.Build
 import android.content.pm.PackageManager
 import androidx.core.content.FileProvider
 import dev.celldroid.core.io.MultiPartPkgSource
+import dev.celldroid.isokit.IsoSplitFiles
 import java.io.File
 
 /**
@@ -16,6 +17,7 @@ import java.io.File
  */
 object WebmanBridgeContract {
     const val ACTION_INSTALL_PKG = "com.webman.android.action.INSTALL_PKG"
+    const val ACTION_SEND_ISO = "com.webman.android.action.SEND_ISO"
     const val WMAN_PACKAGE_NAME = "com.webman.android"
 
     const val EXTRA_PKG_CONTENT_ID = "com.webman.android.extra.PKG_CONTENT_ID"
@@ -23,8 +25,12 @@ object WebmanBridgeContract {
     const val EXTRA_PKG_PATH = "com.webman.android.extra.PKG_PATH"
     const val EXTRA_IS_FAT32_SPLIT = "com.webman.android.extra.IS_FAT32_SPLIT"
     const val EXTRA_FAT32_PARTS_COUNT = "com.webman.android.extra.FAT32_PARTS_COUNT"
+    const val EXTRA_ISO_PATH = "com.webman.android.extra.ISO_PATH"
+    const val EXTRA_ISO_TITLE_ID = "com.webman.android.extra.ISO_TITLE_ID"
+    const val EXTRA_ISO_REMOTE_DIR = "com.webman.android.extra.ISO_REMOTE_DIR"
 
     const val PKG_MIME_TYPE = "application/octet-stream"
+    const val ISO_MIME_TYPE = "application/octet-stream"
     const val CHOOSER_TITLE = "Enviar Pacote PKG"
 
     fun fileProviderAuthority(packageName: String): String = "$packageName.fileprovider"
@@ -129,8 +135,134 @@ object WebmanBridgeContract {
         }
     }
 
-    private fun clipDataFor(uris: List<Uri>): ClipData {
-        val clip = ClipData.newRawUri("pkg", uris.first())
+    /** Extras enviados ao receptor para imagens ISO (função pura, verificável em testes JVM). */
+    fun buildIsoExtras(
+        isoPath: String,
+        titleId: String = "",
+        remoteDir: String = "",
+        isFat32Split: Boolean = false,
+        partsCount: Int = 1,
+    ): Map<String, Any> = linkedMapOf(
+        EXTRA_ISO_PATH to isoPath,
+        EXTRA_ISO_TITLE_ID to titleId,
+        EXTRA_ISO_REMOTE_DIR to remoteDir,
+        EXTRA_IS_FAT32_SPLIT to isFat32Split,
+        EXTRA_FAT32_PARTS_COUNT to if (isFat32Split) partsCount.coerceAtLeast(1) else 1,
+    )
+
+    internal fun discoverIsoShareFiles(isoFile: File, isFat32Split: Boolean? = null): List<File> =
+        when (isFat32Split) {
+            false -> listOf(isoFile)
+            true -> IsoSplitFiles.discoverParts(isoFile).ifEmpty { listOf(isoFile) }
+            null -> {
+                if (IsoSplitFiles.isPartName(isoFile.name)) {
+                    IsoSplitFiles.discoverParts(isoFile).ifEmpty { listOf(isoFile) }
+                } else if (isoFile.isFile) {
+                    listOf(isoFile)
+                } else {
+                    IsoSplitFiles.discoverParts(isoFile).ifEmpty { listOf(isoFile) }
+                }
+            }
+        }
+
+    /**
+     * Monta a Intent de envio de imagem ISO via webMAN MOD (quando há receptor instalado) ou via
+     * seletor padrão do sistema. Partes FAT32 `.iso.0`, `.iso.1`, ... são descobertas automaticamente
+     * e recebem permissão de leitura via [ClipData].
+     */
+    fun buildShareIsoIntent(
+        context: Context,
+        isoFile: File,
+        chooserTitle: CharSequence,
+        titleId: String = "",
+        remoteDir: String = "",
+        isFat32Split: Boolean? = null,
+    ): Intent {
+        val authority = fileProviderAuthority(context.packageName)
+        val files = discoverIsoShareFiles(isoFile, isFat32Split)
+        val resolvedSplit = isFat32Split ?: (files.size > 1 || IsoSplitFiles.isPartName(isoFile.name))
+        val privateRoots = listOf(context.filesDir, context.cacheDir)
+        val uris: List<Uri> = files.map { f ->
+            val canonical = f.canonicalFile
+            require(isShareableFile(canonical, privateRoots) && canonical.isFile) {
+                "Arquivo indisponível ou fora das pastas compartilháveis do CellDroidKit."
+            }
+            try {
+                FileProvider.getUriForFile(context, authority, canonical)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException(
+                    "O arquivo está fora das pastas compartilháveis do CellDroidKit: ${f.name}",
+                    e,
+                )
+            }
+        }
+        return buildShareIsoIntentFromUris(
+            context = context,
+            uris = uris,
+            displayName = isoFile.name,
+            chooserTitle = chooserTitle,
+            isoPath = isoFile.absolutePath,
+            titleId = titleId,
+            remoteDir = remoteDir,
+            isFat32Split = resolvedSplit,
+            partsCount = files.size,
+        )
+    }
+
+    fun buildShareIsoIntentFromUris(
+        context: Context,
+        uris: List<Uri>,
+        displayName: String,
+        chooserTitle: CharSequence,
+        isoPath: String = "",
+        titleId: String = "",
+        remoteDir: String = "",
+        isFat32Split: Boolean = uris.size > 1,
+        partsCount: Int = uris.size,
+    ): Intent {
+        require(uris.isNotEmpty() && uris.all { it.scheme == "content" && !it.authority.isNullOrBlank() }) {
+            "Selecione documentos válidos para compartilhar."
+        }
+        require(!isFat32Split || uris.size >= partsCount.coerceAtLeast(1)) {
+            "Há partes ausentes na imagem ISO."
+        }
+        val extras = buildIsoExtras(
+            isoPath = isoPath,
+            titleId = titleId,
+            remoteDir = remoteDir,
+            isFat32Split = isFat32Split,
+            partsCount = uris.size,
+        )
+
+        val direct = Intent(ACTION_SEND_ISO)
+            .setDataAndType(uris.first(), ISO_MIME_TYPE)
+            .putExtra(Intent.EXTRA_TITLE, displayName)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .applyExtras(extras)
+        direct.clipData = clipDataFor(uris, label = "iso")
+        if (hasReceiver(context, direct)) return direct
+
+        val send = if (uris.size == 1) {
+            Intent(Intent.ACTION_SEND)
+                .setType(ISO_MIME_TYPE)
+                .putExtra(Intent.EXTRA_STREAM, uris.first())
+        } else {
+            Intent(Intent.ACTION_SEND_MULTIPLE)
+                .setType(ISO_MIME_TYPE)
+                .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        }
+        send.putExtra(Intent.EXTRA_TITLE, displayName)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .applyExtras(extras)
+        send.clipData = clipDataFor(uris, label = "iso")
+        return Intent.createChooser(send, chooserTitle).apply {
+            clipData = send.clipData
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
+    private fun clipDataFor(uris: List<Uri>, label: String = "pkg"): ClipData {
+        val clip = ClipData.newRawUri(label, uris.first())
         uris.drop(1).forEach { clip.addItem(ClipData.Item(it)) }
         return clip
     }
@@ -199,6 +331,42 @@ class WebmanBridge(private val context: Context) {
         partsCount: Int,
     ): Intent = WebmanBridgeContract.buildInstallOrShareIntentFromUris(
         context.applicationContext ?: context, uris, displayName, pkgPath, contentId, titleId, isFat32Split, partsCount,
+    )
+
+    fun buildShareIsoIntent(
+        isoFile: File,
+        chooserTitle: CharSequence,
+        titleId: String = "",
+        remoteDir: String = "",
+        isFat32Split: Boolean? = null,
+    ): Intent = WebmanBridgeContract.buildShareIsoIntent(
+        context = context.applicationContext ?: context,
+        isoFile = isoFile,
+        chooserTitle = chooserTitle,
+        titleId = titleId,
+        remoteDir = remoteDir,
+        isFat32Split = isFat32Split,
+    )
+
+    fun buildShareIsoIntentFromUris(
+        uris: List<Uri>,
+        displayName: String,
+        chooserTitle: CharSequence,
+        isoPath: String = "",
+        titleId: String = "",
+        remoteDir: String = "",
+        isFat32Split: Boolean = uris.size > 1,
+        partsCount: Int = uris.size,
+    ): Intent = WebmanBridgeContract.buildShareIsoIntentFromUris(
+        context = context.applicationContext ?: context,
+        uris = uris,
+        displayName = displayName,
+        chooserTitle = chooserTitle,
+        isoPath = isoPath,
+        titleId = titleId,
+        remoteDir = remoteDir,
+        isFat32Split = isFat32Split,
+        partsCount = partsCount,
     )
 
     fun isWmanInstalled(): Boolean =

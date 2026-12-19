@@ -17,8 +17,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CreateNewFolder
@@ -55,6 +57,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.celldroid.isokit.IsoSplitFiles
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.formatByteSize
 import dev.celldroid.kit.storage.StorageAccessManager
@@ -80,6 +83,11 @@ enum class StoragePickerMode(
     PICK_PNG(R.string.pick_png, false),
     PICK_IMAGE(R.string.pick_image, false),
     PICK_CDK(R.string.pick_cdk, false),
+    PICK_ISO_IMAGE(R.string.pick_iso_image, false),
+    PICK_DISC_OR_CLASSIC(R.string.pick_disc_or_classic, false),
+    PICK_IRD(R.string.pick_ird, false),
+    PICK_HASH_DAT(R.string.pick_hash_dat, false),
+    PICK_SIDECAR(R.string.pick_sidecar, false),
     PICK_FOLDER(R.string.pick_source_folder, true),
     PICK_OUTPUT_FOLDER(R.string.pick_output_folder, true),
 }
@@ -118,6 +126,11 @@ fun StorageBrowserSheet(
     var newFolderName by remember { mutableStateOf("") }
     val reducedMotion = rememberReducedMotion()
     val motionScheme = MaterialTheme.motionScheme
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(currentDir) {
+        listState.scrollToItem(0)
+    }
 
     LaunchedEffect(initialDirectory, mode, defaultOutputDir) {
         if (!hasResolvedInitial) {
@@ -250,6 +263,7 @@ fun StorageBrowserSheet(
             }
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 220.dp, max = 380.dp),
@@ -292,6 +306,7 @@ fun StorageBrowserSheet(
                             val icon = when {
                                 entry.isDirectory -> Icons.Rounded.Folder
                                 entry.isPkg || entry.isPkgSplitPart || entry.name.endsWith(".zip", ignoreCase = true) -> Icons.Rounded.Archive
+                                isDiscOrClassicFileName(entry.name) -> Icons.Rounded.Album
                                 entry.name.endsWith(".sfo", ignoreCase = true) -> Icons.Rounded.Description
                                 else -> Icons.AutoMirrored.Rounded.InsertDriveFile
                             }
@@ -424,7 +439,50 @@ private fun filterStorageEntries(
     }
     StoragePickerMode.PICK_CDK ->
         list.filter { it.isDirectory || it.name.endsWith(".cdk", true) }
+    StoragePickerMode.PICK_ISO_IMAGE -> list.filter {
+        it.isDirectory ||
+            it.name.endsWith(".iso", true) ||
+            IsoSplitFiles.isPartName(it.name)
+    }
+    StoragePickerMode.PICK_DISC_OR_CLASSIC -> list.filter {
+        it.isDirectory ||
+            isDiscOrClassicFileName(it.name) ||
+            (it.name.length > 6 && it.name.takeLast(6).startsWith(".666") && it.name.takeLast(2).all(Char::isDigit))
+    }
+    StoragePickerMode.PICK_IRD ->
+        list.filter { it.isDirectory || it.name.endsWith(".ird", true) }
+    StoragePickerMode.PICK_HASH_DAT -> list.filter {
+        it.isDirectory ||
+            it.name.endsWith(".dat", true) ||
+            it.name.endsWith(".sfv", true) ||
+            it.name.endsWith(".md5", true) ||
+            it.name.endsWith(".sha1", true)
+    }
+    StoragePickerMode.PICK_SIDECAR -> list.filter {
+        it.isDirectory || isSidecarFileName(it.name)
+    }
     StoragePickerMode.PICK_FILE,
     StoragePickerMode.PICK_FOLDER,
     StoragePickerMode.PICK_OUTPUT_FOLDER -> list
+}
+
+private val DISC_OR_CLASSIC_EXTS = setOf(
+    "iso", "cue", "bin", "ccd", "img", "sub", "mdf", "mds",
+    "ecm", "pbp", "cso", "chd", "enc", "m3u", "ppf", "sbi",
+    "psarc", "mself",
+)
+
+private val SIDECAR_EXTS = setOf(
+    "dkey", "key", "config", "sbi", "sfo", "png", "jpg", "ird", "json",
+)
+
+private fun isDiscOrClassicFileName(name: String): Boolean {
+    if (IsoSplitFiles.isPartName(name)) return true
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return ext in DISC_OR_CLASSIC_EXTS
+}
+
+private fun isSidecarFileName(name: String): Boolean {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return ext in SIDECAR_EXTS
 }

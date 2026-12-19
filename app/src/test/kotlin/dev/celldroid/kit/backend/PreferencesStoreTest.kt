@@ -99,6 +99,7 @@ class PreferencesStoreTest {
         assertTrue(prefs.nativeThreads in 2..16)
         assertNull(store.safTreeUri.value)
         assertTrue(store.recentPackagePaths.value.isEmpty())
+        assertTrue(store.recentIsoPaths.value.isEmpty())
         assertTrue(store.taskHistory.value.isEmpty())
     }
 
@@ -152,6 +153,53 @@ class PreferencesStoreTest {
     }
 
     @Test
+    fun recentIsosLimitedTo15PersistAndStayIndependentFromPackages() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val disk = PreferenceDataStoreFactory.create(scope = scope) {
+                File(tmp.root, "recent_isos.preferences_pb")
+            }
+            val persistent = DataStorePkgPreferencesStore(disk, scope)
+            for (store in listOf(InMemoryPkgPreferencesStore(), persistent)) {
+                store.recordRecentPackage("/pkgs/keep.pkg")
+                repeat(20) { store.addRecentIsoPath("/isos/disc$it.iso") }
+                store.addRecentIsoPath("  /isos/disc10.iso  ")
+                store.addRecentIsoPath("   ")
+
+                val reader = if (store === persistent) DataStorePkgPreferencesStore(disk, scope) else store
+                val recent = withTimeout(2_000L) {
+                    reader.recentIsoPaths.first { it.firstOrNull() == "/isos/disc10.iso" }
+                }
+                assertEquals(PkgPreferencesStore.MAX_RECENT_ISOS, recent.size)
+                assertEquals("/isos/disc10.iso", recent.first())
+                assertEquals("/isos/disc19.iso", recent[1])
+                assertEquals(recent.size, recent.toSet().size)
+                assertTrue("/isos/disc0.iso" !in recent)
+
+                store.removeRecentIsoPath("/isos/disc10.iso")
+                val afterRemove = withTimeout(2_000L) {
+                    reader.recentIsoPaths.first { it.firstOrNull() == "/isos/disc19.iso" }
+                }
+                assertEquals(PkgPreferencesStore.MAX_RECENT_ISOS - 1, afterRemove.size)
+                assertEquals("/isos/disc19.iso", afterRemove.first())
+
+                store.clearRecentIsoPaths()
+                val afterClear = withTimeout(2_000L) {
+                    reader.recentIsoPaths.first { it.isEmpty() }
+                }
+                assertTrue(afterClear.isEmpty())
+
+                val pkgs = withTimeout(2_000L) {
+                    reader.recentPackagePaths.first { it.contains("/pkgs/keep.pkg") }
+                }
+                assertEquals(listOf("/pkgs/keep.pkg"), pkgs)
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun taskHistoryLimitedTo30AndSerializedAsJson() = runBlocking {
         val store = InMemoryPkgPreferencesStore()
         repeat(35) { store.recordTaskHistory(task(it, if (it % 3 == 0) PkgTaskState.FAILED else PkgTaskState.COMPLETED)) }
@@ -192,6 +240,7 @@ class PreferencesStoreTest {
             assertEquals(AppPreferences(), store.preferences.value)
             assertNull(store.safTreeUri.value)
             assertTrue(store.recentPackagePaths.value.isEmpty())
+            assertTrue(store.recentIsoPaths.value.isEmpty())
             assertTrue(store.taskHistory.value.isEmpty())
         } finally {
             scope.cancel()

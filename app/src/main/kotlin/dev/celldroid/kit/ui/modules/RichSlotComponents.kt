@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.CompareArrows
 import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Autorenew
@@ -61,6 +62,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Memory
@@ -191,6 +193,8 @@ internal fun resolveModuleIcon(iconName: String?): ImageVector {
     val normalized = iconName?.trim()?.lowercase(Locale.ROOT).orEmpty()
     return when (normalized) {
         "tune", "settings", "params", "sfo", "sliders" -> Icons.Rounded.Tune
+        "album", "disc", "iso_tools" -> Icons.Rounded.Album
+        "inventory_2" -> Icons.Rounded.Inventory2
         "archive", "pkg", "package", "zip", "bundle" -> Icons.Rounded.Archive
         "folder" -> Icons.Rounded.Folder
         "folder_open", "open" -> Icons.Rounded.FolderOpen
