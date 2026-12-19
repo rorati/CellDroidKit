@@ -752,4 +752,91 @@ class ConsoleConnectionManagerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun allowAutoScanFalseSkipsSubnetDiscoveryWhileBackgroundCancelsActiveScan() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val discoverCalls = AtomicInteger(0)
+            val saved = ConsoleProfile(id = "saved-no-scan", name = "Sala", host = "192.168.1.40", port = 80, isActive = true)
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { _, _ -> Result.failure(ConsoleWebmanException.Offline()) },
+                deviceNameFn = { _, _, _ -> "Console Mock" },
+                discoverFn = { port ->
+                    discoverCalls.incrementAndGet()
+                    ConsoleProbeResult("192.168.1.88", port, "1.47.50", 52, 57)
+                },
+                pollIntervalMs = 5_000L,
+            )
+
+            // allowAutoScan = false with no saved profile stays Disconnected and never calls discoverFn.
+            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = false) {}
+            delay(60L)
+            assertEquals(0, discoverCalls.get())
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+
+            // allowAutoScan = false with unreachable saved profile goes straight to Offline without discoverFn.
+            manager.onForeground(activeProfile = saved, wmanInstalled = false, allowAutoScan = false) {}
+            val offline = withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Offline }
+            } as ConsoleConnectionState.Offline
+            assertEquals("192.168.1.40", offline.host)
+            assertEquals(0, discoverCalls.get())
+
+            // allowAutoScan = true (initial app launch) runs discoverFn.
+            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = true) {}
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Connected }
+            }
+            assertEquals(1, discoverCalls.get())
+
+            // Active scanLocalNetwork is cancelled immediately by suspendForBackground().
+            val scanEntered = CompletableDeferred<Unit>()
+            val scanCancelled = CompletableDeferred<Unit>()
+            val scanningManager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                scanFn = { _, _, _ ->
+                    scanEntered.complete(Unit)
+                    try {
+                        delay(30_000L)
+                        "192.168.1" to emptyList()
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        scanCancelled.complete(Unit)
+                        throw ce
+                    }
+                },
+            )
+            val scanJob = scope.launch { scanningManager.scanLocalNetwork() }
+            withTimeout(2_000L) { scanEntered.await() }
+            scanningManager.suspendForBackground()
+            withTimeout(2_000L) { scanCancelled.await() }
+            scanJob.join()
+            assertTrue(scanJob.isCancelled)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun friendlyConnectionErrorSupportsPtEnAndEs() {
+        val previous = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("pt", "BR"))
+            val ptMsg = ConsoleConnectionManager.friendlyConnectionError(java.net.SocketTimeoutException())
+            assertTrue(ptMsg.contains("Tempo esgotado"))
+
+            java.util.Locale.setDefault(java.util.Locale("en", "US"))
+            val enMsg = ConsoleConnectionManager.friendlyConnectionError(java.net.SocketTimeoutException())
+            assertTrue(enMsg.contains("Timeout"))
+
+            java.util.Locale.setDefault(java.util.Locale("es"))
+            val esMsg = ConsoleConnectionManager.friendlyConnectionError(java.net.SocketTimeoutException())
+            assertTrue(esMsg.contains("Tiempo de espera agotado"))
+        } finally {
+            java.util.Locale.setDefault(previous)
+        }
+    }
 }

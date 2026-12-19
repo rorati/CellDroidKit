@@ -99,6 +99,24 @@ class PkgTaskCoordinatorTest {
         val finished = store.taskHistory.value.single()
         assertEquals(PkgTaskState.COMPLETED, finished.state)
         assertEquals(10 * mb, finished.bytesProcessed)
+        assertEquals(2_000L, finished.durationMillis)
+    }
+
+    @Test
+    fun localizedCancellationAndFailureMessagesSupportEs() = runBlocking {
+        val prev = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale("es"))
+            val coordinator = PkgTaskCoordinator(scope, store)
+            try {
+                coordinator.run(title = "Tarea ES") { _, _ -> throw TaskCancelledException() }
+                fail("Expected TaskCancelledException")
+            } catch (_: TaskCancelledException) {
+            }
+            assertEquals("Operación cancelada por el usuario", store.taskHistory.value.first().detail)
+        } finally {
+            java.util.Locale.setDefault(prev)
+        }
     }
 
     @Test

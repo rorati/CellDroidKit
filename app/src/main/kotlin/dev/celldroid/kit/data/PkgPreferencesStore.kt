@@ -208,6 +208,7 @@ internal data class PkgTaskRecord(
     val speedMbPerSec: Float = 0f,
     val outputPath: String = "",
     val startedAtMillis: Long = 0L,
+    val durationMillis: Long = 0L,
 ) {
     fun toUi(): PkgTaskUi = PkgTaskUi(
         id = id,
@@ -220,6 +221,7 @@ internal data class PkgTaskRecord(
         speedMbPerSec = speedMbPerSec,
         outputPath = outputPath,
         startedAtMillis = startedAtMillis,
+        durationMillis = durationMillis,
     )
 
     companion object {
@@ -234,6 +236,7 @@ internal data class PkgTaskRecord(
             speedMbPerSec = task.speedMbPerSec,
             outputPath = task.outputPath,
             startedAtMillis = task.startedAtMillis,
+            durationMillis = task.durationMillis,
         )
     }
 }

@@ -72,7 +72,19 @@ class PreferencesStoreTest {
         speedMbPerSec = 1.5f,
         outputPath = "/saida/$i.pkg",
         startedAtMillis = 1_000L + i,
+        durationMillis = 4_200L + i,
     )
+
+    @Test
+    fun historyCodecRoundTripsDurationAndDefaultsLegacyEntriesToZero() {
+        val encoded = PkgHistoryCodec.encodeHistory(listOf(task(1)))
+        val decoded = PkgHistoryCodec.decodeHistory(encoded).single()
+        assertEquals(4_201L, decoded.durationMillis)
+
+        val legacyJson = """[{"id":"old","title":"Legacy","detail":"a.pkg","stage":"PACKING","state":"COMPLETED","bytesProcessed":10,"totalBytes":10}]"""
+        val legacyDecoded = PkgHistoryCodec.decodeHistory(legacyJson).single()
+        assertEquals(0L, legacyDecoded.durationMillis)
+    }
 
     @Test
     fun defaultPreferences() {

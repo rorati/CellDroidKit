@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
 
 /** Métricas detalhadas da tarefa ativa (para a notificação e a tela de tarefas). */
@@ -247,11 +248,12 @@ class PkgTaskCoordinator(
             stage = if (finalState == PkgTaskState.COMPLETED) TaskStage.FINALIZING else last.stage,
             bytesProcessed = if (finalState == PkgTaskState.COMPLETED && last.totalBytes > 0) last.totalBytes else last.bytesProcessed,
             speedMbPerSec = if (finalState == PkgTaskState.COMPLETED) avgSpeed.toFloat() else last.speedMbPerSec,
+            durationMillis = elapsed,
             detail = when (finalState) {
-                PkgTaskState.FAILED -> error?.message?.takeIf { it.isNotBlank() } ?: "Falha inesperada"
-                PkgTaskState.CANCELLED -> "Operação cancelada pelo usuário"
+                PkgTaskState.FAILED -> error?.message?.takeIf { it.isNotBlank() } ?: localizedFallbackError()
+                PkgTaskState.CANCELLED -> localizedCancelledDetail()
                 else -> (outcome.getOrNull() as? PkgBatchReport<*>)?.let {
-                    "${it.successCount} com sucesso · ${it.failureCount} com falha"
+                    localizedBatchSummary(it.successCount, it.failureCount)
                 } ?: task.detail
             },
         )
@@ -387,5 +389,24 @@ class PkgTaskCoordinator(
         const val DEFAULT_CALLBACK_THROTTLE_MS = 500L
         const val DEFAULT_UI_PROGRESS_THROTTLE_MS = 66L
         private const val MB = 1024.0 * 1024.0
+
+        private fun localizedFallbackError(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+            "pt" -> "Falha inesperada"
+            "es" -> "Error inesperado"
+            else -> "Unexpected error"
+        }
+
+        private fun localizedCancelledDetail(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+            "pt" -> "Operação cancelada pelo usuário"
+            "es" -> "Operación cancelada por el usuario"
+            else -> "Operation cancelled by user"
+        }
+
+        private fun localizedBatchSummary(successCount: Int, failureCount: Int): String =
+            when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+                "pt" -> "$successCount com sucesso · $failureCount com falha"
+                "es" -> "$successCount correctos · $failureCount con error"
+                else -> "$successCount succeeded · $failureCount failed"
+            }
     }
 }

@@ -21,6 +21,7 @@ enum class AppLanguage {
     SYSTEM,
     PT_BR,
     EN_US,
+    ES,
 }
 
 enum class PkgOutputMode(
@@ -161,6 +162,7 @@ data class PkgTaskUi(
     val speedMbPerSec: Float = 0f,
     val outputPath: String = "",
     val startedAtMillis: Long = System.currentTimeMillis(),
+    val durationMillis: Long = 0L,
 ) {
     val progressFraction: Float
         get() = if (totalBytes <= 0L) 0f else (bytesProcessed.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)

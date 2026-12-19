@@ -81,8 +81,10 @@ import dev.celldroid.core.crypto.KeyCapability
 import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.core.service.UnpackFolderNaming
 import dev.celldroid.core.service.UnpackPreset
+import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
+import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.media.MediaScaleMode
 import dev.celldroid.kit.media.PackageMediaPreset
 import dev.celldroid.kit.model.AppPreferences
@@ -101,6 +103,7 @@ import dev.celldroid.kit.ui.components.ConsoleSelectorChip
 import dev.celldroid.kit.ui.components.FloatingPillTabItem
 import dev.celldroid.kit.ui.components.StorageBrowserSheet
 import dev.celldroid.kit.ui.components.StoragePickerMode
+import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.components.labelRes
 import dev.celldroid.kit.ui.screens.fat32.Fat32Screen
 import dev.celldroid.kit.ui.screens.inspector.InspectorScreen
@@ -112,6 +115,7 @@ import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -183,6 +187,7 @@ fun PkgStudioHostScreen(
     onOpenConsoleConnect: () -> Unit,
     onOpenPerformance: () -> Unit,
     onOpenKeysSettings: () -> Unit = {},
+    onOpenTasksPanel: () -> Unit = onOpenPerformance,
     keyVaultStatus: UserKeyVaultStatus = UserKeyVaultStatus(),
     onRequestDirectStorage: () -> Unit,
     onBack: () -> Unit,
@@ -206,6 +211,7 @@ fun PkgStudioHostScreen(
     val sfoEditor by controller.repository.sfoEditor.collectAsStateWithLifecycle()
     val recentPackages by controller.repository.recentPackagePaths.collectAsStateWithLifecycle()
     val activeTask by controller.repository.activeTask.collectAsStateWithLifecycle()
+    val activeMetrics by controller.repository.activeTaskMetrics.collectAsStateWithLifecycle()
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var hasAllFilesAccess by remember { mutableStateOf(storageAccessManager.hasAllFilesAccess()) }
@@ -479,8 +485,7 @@ fun PkgStudioHostScreen(
     }
     var beyondViewportCount by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
-        withFrameNanos {}
-        withFrameNanos {}
+        delay(420L)
         beyondViewportCount = 1
     }
     var isProgrammaticScroll by remember { mutableStateOf(false) }
@@ -587,7 +592,11 @@ fun PkgStudioHostScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${stringResource(preferences.performancePolicy.labelRes)} · ${preferences.nativeThreads}t",
+                        text = if (BuildConfig.DEBUG) {
+                            "${stringResource(preferences.performancePolicy.labelRes)} · ${preferences.nativeThreads}t"
+                        } else {
+                            stringResource(preferences.performancePolicy.labelRes)
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = scheme.onSurfaceVariant,
                         maxLines = 1,
@@ -598,13 +607,19 @@ fun PkgStudioHostScreen(
             actions = {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(end = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(end = 8.dp),
                 ) {
                     ConsoleSelectorChip(
                         activeConsole = activeConsole,
                         connectionState = consoleState,
                         onClick = onOpenConsoleConnect,
+                        compact = !isWideScreen,
+                    )
+                    TasksHeaderIconButton(
+                        activeTask = activeTask,
+                        activeMetrics = activeMetrics,
+                        onClick = onOpenTasksPanel,
                     )
                     CellDroidHeaderIconButton(
                         onClick = onOpenPerformance,
@@ -623,6 +638,7 @@ fun PkgStudioHostScreen(
             activeTask?.let { running ->
                 PkgStudioActiveTaskBanner(
                     task = running,
+                    onClick = onOpenTasksPanel,
                     onCancel = { controller.cancelActiveTask() },
                     modifier = Modifier.padding(horizontal = MdSpacing.md, vertical = 4.dp),
                 )
@@ -1086,11 +1102,13 @@ fun PkgStudioHostScreen(
 @Composable
 private fun PkgStudioActiveTaskBanner(
     task: PkgTaskUi,
+    onClick: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
     Surface(
+        onClick = onClick,
         shape = RoundedCornerShape(16.dp),
         color = CellDroidCardTokens.cardFill(),
         contentColor = scheme.onSurface,

@@ -1142,7 +1142,7 @@ internal class PkgOperationsDelegate(
         }
         return runtime.runGovernedTask(
             title = str(R.string.task_title_fat32_join, "Juntar partes FAT32"),
-            detail = "${parts.size} partes",
+            detail = firstPart.name,
             stage = TaskStage.JOINING,
             totalBytes = total,
             outputPath = destination.absolutePath,

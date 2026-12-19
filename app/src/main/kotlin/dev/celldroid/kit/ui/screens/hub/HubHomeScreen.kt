@@ -71,7 +71,9 @@ import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.PkgTaskUi
+import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.ui.components.ConsoleSelectorChip
+import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.modules.ModuleCardStatus
 import dev.celldroid.kit.ui.modules.ModuleHubItemUi
 import dev.celldroid.kit.ui.modules.resolveModuleIcon
@@ -130,6 +132,8 @@ fun HubHomeScreen(
     onOpenMoreModules: () -> Unit,
     onOpenAppUpdate: () -> Unit,
     onOpenTaskProgress: () -> Unit,
+    activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
+    onOpenTasksPanel: () -> Unit = onOpenTaskProgress,
     modifier: Modifier = Modifier,
 ) {
     val reducedMotion = rememberReducedMotion()
@@ -137,6 +141,7 @@ fun HubHomeScreen(
     val scheme = MaterialTheme.colorScheme
     val isDark = scheme.background.luminance() < 0.5f
     val activeTask by activeTaskFlow.collectAsStateWithLifecycle()
+    val activeMetrics = activeMetricsFlow?.collectAsStateWithLifecycle()?.value
 
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -234,6 +239,13 @@ fun HubHomeScreen(
                             activeConsole = activeConsole,
                             connectionState = consoleState,
                             onClick = onOpenConsoleConnect,
+                            compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 410,
+                        )
+
+                        TasksHeaderIconButton(
+                            activeTask = activeTask,
+                            activeMetrics = activeMetrics,
+                            onClick = onOpenTasksPanel,
                         )
 
                         IconButton(

@@ -1,5 +1,6 @@
 package dev.celldroid.kit.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -16,7 +18,9 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.celldroid.kit.CellDroidKitApp
+import dev.celldroid.kit.MainActivity
 import dev.celldroid.kit.R
+import dev.celldroid.kit.model.PkgTaskState
 import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.formatByteSize
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
@@ -61,14 +65,7 @@ class PkgTaskService : Service() {
     }
 
     private val contentPendingIntent by lazy {
-        packageManager.getLaunchIntentForPackage(packageName)?.let { launch ->
-            PendingIntent.getActivity(
-                this,
-                REQUEST_OPEN,
-                launch.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-        }
+        buildOpenTasksPendingIntent(this)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -204,6 +201,7 @@ class PkgTaskService : Service() {
     }
 
     private fun buildNotification(task: PkgTaskUi?, metrics: ActiveTaskMetrics?): Notification {
+        val localized = CellDroidLocale.wrapContext(this)
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_celldroidkit)
             .setOngoing(true)
@@ -215,29 +213,54 @@ class PkgTaskService : Service() {
 
         if (task == null) {
             return builder
-                .setContentTitle(getString(R.string.app_name))
-                .setContentText(getString(R.string.notif_task_preparing))
+                .setContentTitle(localized.getString(R.string.app_name))
+                .setContentText(localized.getString(R.string.notif_task_preparing))
                 .setProgress(0, 0, true)
                 .build()
         }
         val itemProgress = metrics?.takeIf { task.totalBytes <= 0 && it.totalItems > 0 }
-        val percent = if (itemProgress != null) {
-            (100L * itemProgress.itemsProcessed / itemProgress.totalItems).toInt().coerceIn(0, 100)
-        } else (task.progressFraction * 100).toInt()
-        val speed = String.format(Locale.ROOT, "%.1f MB/s", task.speedMbPerSec)
-        val item = metrics?.currentItem?.takeIf { it.isNotBlank() }
-        val eta = metrics?.etaSeconds?.let { formatEta(it) }
-        val compactSummary = when {
-            itemProgress != null -> "$percent% · ${itemProgress.itemsProcessed}/${itemProgress.totalItems}"
-            task.totalBytes <= 0 -> listOfNotNull(stageLabel(this, task.stage), item).joinToString(" · ")
-            else -> listOfNotNull("$percent%", speed, eta).joinToString(" · ")
+        val indeterminate = task.totalBytes <= 0 && itemProgress == null
+        val percent = when {
+            itemProgress != null -> (100L * itemProgress.itemsProcessed / itemProgress.totalItems).toInt().coerceIn(0, 100)
+            task.totalBytes > 0L -> (task.progressFraction * 100f).toInt().coerceIn(0, 100)
+            else -> 0
         }
+        val fileName = task.detail.takeIf { it.isNotBlank() }
+        val speed = if (task.speedMbPerSec > 0.05f) {
+            String.format(Locale.ROOT, "%.1f MB/s", task.speedMbPerSec)
+        } else {
+            null
+        }
+        val stageText = stageLabel(localized, task.stage)
+        val eta = metrics?.etaSeconds?.let { formatEta(it) }
+        val itemCount = metrics?.takeIf { it.totalItems > 0 }?.let { "${it.itemsProcessed}/${it.totalItems}" }
+        val compactSummary = when {
+            itemProgress != null -> listOfNotNull(fileName, "$percent%", itemCount).joinToString(" · ")
+            indeterminate -> listOfNotNull(fileName, stageText, metrics?.currentItem?.takeIf { it.isNotBlank() }).joinToString(" · ")
+            else -> listOfNotNull(fileName, "$percent%", speed, eta).joinToString(" · ")
+        }
+        val expandedLines = buildList {
+            fileName?.let { add(it) }
+            val progressLine = listOfNotNull(
+                stageText + (itemCount?.let { c -> " $c" } ?: ""),
+                if (!indeterminate) "$percent%" else null,
+                speed,
+                eta,
+            ).joinToString(" · ")
+            if (progressLine.isNotBlank()) add(progressLine)
+        }.joinToString("\n")
 
         return builder
             .setContentTitle(task.title)
-            .setContentText(compactSummary)
-            .setProgress(100, percent, task.totalBytes <= 0 && itemProgress == null)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.action_cancel), cancelPendingIntent)
+            .setContentText(compactSummary.ifBlank { stageText })
+            .setSubText(if (!indeterminate) "$percent%" else null)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expandedLines.ifBlank { compactSummary }))
+            .setProgress(100, percent, indeterminate)
+            .addAction(
+                android.R.drawable.ic_menu_close_clear_cancel,
+                localized.getString(R.string.action_cancel),
+                cancelPendingIntent,
+            )
             .build()
     }
 
@@ -245,12 +268,92 @@ class PkgTaskService : Service() {
         const val CHANNEL_ID = "pkg_studio_tasks"
         const val ACTION_START = "dev.celldroid.kit.action.START_TASK_SERVICE"
         const val ACTION_CANCEL_TASK = "dev.celldroid.kit.action.CANCEL_TASK"
+        const val EXTRA_OPEN_TASKS_PANEL = "dev.celldroid.kit.extra.OPEN_TASKS_PANEL"
         const val NOTIFICATION_ID = 0x504B
+        const val COMPLETION_NOTIFICATION_ID = 0x504C
         private const val REQUEST_CANCEL = 1
         private const val REQUEST_OPEN = 2
         private const val WAKE_LOCK_TAG = "CellDroidKit:TaskWakeLock"
         private const val WAKE_LOCK_TIMEOUT_MS = 2L * 60L * 60L * 1000L
         private const val NOTIFICATION_THROTTLE_MS = 350L
+
+        fun buildOpenTasksPendingIntent(context: Context): PendingIntent {
+            val intent = Intent(context, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                putExtra(EXTRA_OPEN_TASKS_PANEL, true)
+            }
+            return PendingIntent.getActivity(
+                context,
+                REQUEST_OPEN,
+                intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        }
+
+        fun notifyTaskFinished(
+            context: Context,
+            task: PkgTaskUi,
+            silent: Boolean,
+            enabled: Boolean,
+        ) {
+            if (!enabled) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return
+            }
+            runCatching {
+                val localized = CellDroidLocale.wrapContext(context)
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+                CompactNotificationManager(context).ensureChannels()
+                val channelId = if (silent) {
+                    CompactNotificationManager.CHANNEL_ALERTS_SILENT
+                } else {
+                    CompactNotificationManager.CHANNEL_ALERTS
+                }
+                val statusTitle = when (task.state) {
+                    PkgTaskState.COMPLETED -> localized.getString(R.string.notif_task_done_title)
+                    PkgTaskState.FAILED -> localized.getString(R.string.notif_task_failed_title)
+                    PkgTaskState.CANCELLED -> localized.getString(R.string.notif_task_cancelled_title)
+                    PkgTaskState.RUNNING -> return
+                }
+                val title = if (task.title.isNotBlank()) "$statusTitle · ${task.title}" else statusTitle
+                val durationPart = formatDurationCompact(task.durationMillis)
+                val sizePart = task.totalBytes.takeIf { it > 0L }?.let(::formatByteSize)
+                val body = listOfNotNull(
+                    task.detail.takeIf { it.isNotBlank() },
+                    durationPart,
+                    sizePart,
+                ).joinToString(" · ").ifBlank { statusTitle }
+                val notification = NotificationCompat.Builder(context, channelId)
+                    .setSmallIcon(R.drawable.ic_stat_celldroidkit)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                    .setAutoCancel(true)
+                    .setOngoing(false)
+                    .setSilent(silent)
+                    .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
+                    .setContentIntent(buildOpenTasksPendingIntent(context))
+                    .build()
+                nm.notify(COMPLETION_NOTIFICATION_ID, notification)
+            }
+        }
+
+        internal fun formatDurationCompact(durationMillis: Long): String? {
+            if (durationMillis <= 0L) return null
+            val totalSeconds = (durationMillis / 1000L).coerceAtLeast(1L)
+            val hours = totalSeconds / 3600L
+            val mins = (totalSeconds % 3600L) / 60L
+            val secs = totalSeconds % 60L
+            return when {
+                hours > 0L -> String.format(Locale.ROOT, "%dh %02dm", hours, mins)
+                mins > 0L -> String.format(Locale.ROOT, "%dm %02ds", mins, secs)
+                else -> "${secs}s"
+            }
+        }
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return

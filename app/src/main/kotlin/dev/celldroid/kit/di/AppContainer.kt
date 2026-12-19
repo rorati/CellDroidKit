@@ -35,8 +35,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +52,7 @@ class AppContainer(
     @Volatile
     private var appInForeground: Boolean = false
     private var foregroundStartJob: Job? = null
+    private var hasRunInitialLaunchScan: Boolean = false
 
     @Volatile
     var hasPlayedLaunchSplash: Boolean = false
@@ -126,9 +130,12 @@ class AppContainer(
                 }
                 synchronized(lifecycleLock) {
                     if (!appInForeground) return@launch
+                    val allowAutoScan = !hasRunInitialLaunchScan
+                    hasRunInitialLaunchScan = true
                     consoleConnectionManager.onForeground(
                         activeProfile = prefs.activeConsole,
                         wmanInstalled = wmanInstalled,
+                        allowAutoScan = allowAutoScan,
                         onAutoDiscoveredConsole = { discoveredProfile ->
                             appScope.launch {
                                 preferencesStore.upsertConsole(discoveredProfile)
@@ -154,6 +161,15 @@ class AppContainer(
         }
     }
 
+    private val _openTasksPanelRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val openTasksPanelRequests: SharedFlow<Unit> = _openTasksPanelRequests.asSharedFlow()
+
+    fun requestOpenTasksPanel() {
+        _openTasksPanelRequests.tryEmit(Unit)
+    }
+
+    private val lastCompletionNotifiedTaskId = AtomicReference<String?>(null)
+
     val taskCoordinator: PkgTaskCoordinator by lazy {
         PkgTaskCoordinator(scope = appScope, preferencesStore = preferencesStore).also { coordinator ->
             val activeId = AtomicReference<String?>(null)
@@ -164,6 +180,20 @@ class AppContainer(
                 } else if (task == null && !appInForeground && !hasActiveBackgroundWork()) {
                     realRepository.stopLanLogReceiver()
                     PkgRuntimeMemory.releaseIdleBuffers()
+                }
+            }
+            appScope.launch {
+                coordinator.lastFinishedTask.collect { finished ->
+                    if (finished == null) return@collect
+                    val prev = lastCompletionNotifiedTaskId.getAndSet(finished.id)
+                    if (prev == finished.id) return@collect
+                    val prefs = preferencesStore.preferences.value
+                    PkgTaskService.notifyTaskFinished(
+                        context = context.applicationContext,
+                        task = finished,
+                        silent = prefs.silentCompletionNotifications,
+                        enabled = prefs.completionNotificationsEnabled,
+                    )
                 }
             }
         }

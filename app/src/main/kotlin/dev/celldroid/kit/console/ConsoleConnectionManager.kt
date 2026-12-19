@@ -21,6 +21,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -150,6 +151,8 @@ class ConsoleConnectionManager(
 
     private var activeJob: Job? = null
 
+    private val activeScanJobs = HashSet<Job>()
+
     private var stateGeneration: Long = 0L
 
     private var backgroundSuspendSeq: Long = 0L
@@ -167,6 +170,7 @@ class ConsoleConnectionManager(
     fun onForeground(
         activeProfile: ConsoleProfile?,
         wmanInstalled: Boolean,
+        allowAutoScan: Boolean = true,
         onAutoDiscoveredConsole: (ConsoleProfile) -> Unit,
     ) {
         synchronized(stateLock) {
@@ -190,7 +194,7 @@ class ConsoleConnectionManager(
                     lastError = probe.exceptionOrNull()
                 }
 
-                if (connectedResult == null && isGenerationActive(gen)) {
+                if (connectedResult == null && allowAutoScan && isGenerationActive(gen)) {
                     synchronized(stateLock) {
                         if (gen != stateGeneration || suspendedInBackground || manualDisconnected) return@launch
                         _state.value = ConsoleConnectionState.Scanning
@@ -469,16 +473,28 @@ class ConsoleConnectionManager(
         return refresh
     }
 
+    /** Cancela imediatamente qualquer varredura de rede em andamento. */
+    fun cancelNetworkScan() {
+        val jobsToCancel = synchronized(stateLock) {
+            activeScanJobs.toList().also { activeScanJobs.clear() }
+        }
+        jobsToCancel.forEach { it.cancel() }
+    }
+
     /** Interrompe imediatamente conexões e varreduras quando o aplicativo vai para segundo plano. */
     fun suspendForBackground() {
-        synchronized(stateLock) {
+        val scanJobsToCancel = synchronized(stateLock) {
             ++stateGeneration
             ++backgroundSuspendSeq
             suspendedInBackground = true
             activeJob?.cancel()
             activeJob = null
+            val pendingScans = activeScanJobs.toList()
+            activeScanJobs.clear()
             _state.value = ConsoleConnectionState.Disconnected
+            pendingScans
         }
+        scanJobsToCancel.forEach { it.cancel() }
     }
 
     suspend fun scanLocalNetwork(
@@ -486,51 +502,65 @@ class ConsoleConnectionManager(
         onProgress: (NetworkScanProgress) -> Unit = {},
         onFound: suspend (DiscoveredConsole) -> Unit = {},
     ): NetworkScanOutcome {
-        val discovered = CopyOnWriteArrayList<DiscoveredConsole>()
-        val seenKeys = ConcurrentHashMap.newKeySet<String>()
-
-        suspend fun resolveDiscovered(probe: ConsoleProbeResult): DiscoveredConsole {
-            val resolvedName = try {
-                deviceNameFn(probe.host, probe.port, "")
-                    ?.trim()
-                    ?.takeIf { it.isNotBlank() }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            } ?: defaultConsoleNameForHost(probe.host)
-            return DiscoveredConsole(
-                host = probe.host,
-                port = probe.port,
-                name = resolvedName,
-                webmanVersion = probe.webmanVersion,
-                cpuTempC = probe.cpuTempC,
-                rsxTempC = probe.rsxTempC,
-                isLiteEdition = probe.isLiteEdition,
-            )
-        }
-
-        val (prefix, results) = scanFn(port, onProgress) { probe ->
-            val item = resolveDiscovered(probe)
-            if (seenKeys.add("${item.host}:${item.port}")) {
-                discovered += item
-                onFound(item)
+        val callerJob = currentCoroutineContext()[Job]
+        if (callerJob != null) {
+            synchronized(stateLock) {
+                activeScanJobs.add(callerJob)
             }
-        } ?: return NetworkScanOutcome.WifiRequired
+        }
+        try {
+            val discovered = CopyOnWriteArrayList<DiscoveredConsole>()
+            val seenKeys = ConcurrentHashMap.newKeySet<String>()
 
-        for (probe in results) {
-            val key = "${probe.host}:${probe.port}"
-            if (seenKeys.add(key)) {
+            suspend fun resolveDiscovered(probe: ConsoleProbeResult): DiscoveredConsole {
+                val resolvedName = try {
+                    deviceNameFn(probe.host, probe.port, "")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                } ?: defaultConsoleNameForHost(probe.host)
+                return DiscoveredConsole(
+                    host = probe.host,
+                    port = probe.port,
+                    name = resolvedName,
+                    webmanVersion = probe.webmanVersion,
+                    cpuTempC = probe.cpuTempC,
+                    rsxTempC = probe.rsxTempC,
+                    isLiteEdition = probe.isLiteEdition,
+                )
+            }
+
+            val (prefix, results) = scanFn(port, onProgress) { probe ->
                 val item = resolveDiscovered(probe)
-                discovered += item
-                onFound(item)
+                if (seenKeys.add("${item.host}:${item.port}")) {
+                    discovered += item
+                    onFound(item)
+                }
+            } ?: return NetworkScanOutcome.WifiRequired
+
+            for (probe in results) {
+                val key = "${probe.host}:${probe.port}"
+                if (seenKeys.add(key)) {
+                    val item = resolveDiscovered(probe)
+                    discovered += item
+                    onFound(item)
+                }
+            }
+
+            return NetworkScanOutcome.Completed(
+                consoles = discovered.sortedBy { it.host.substringAfterLast('.').toIntOrNull() ?: 0 },
+                subnetPrefix = prefix,
+            )
+        } finally {
+            if (callerJob != null) {
+                synchronized(stateLock) {
+                    activeScanJobs.remove(callerJob)
+                }
             }
         }
-
-        return NetworkScanOutcome.Completed(
-            consoles = discovered.sortedBy { it.host.substringAfterLast('.').toIntOrNull() ?: 0 },
-            subnetPrefix = prefix,
-        )
     }
 
     private suspend fun runForegroundPollLoop(
@@ -593,40 +623,39 @@ class ConsoleConnectionManager(
         const val DEFAULT_POLL_INTERVAL_MS = 15_000L
 
         fun friendlyConnectionError(error: Throwable?): String {
-            val isPt = Locale.getDefault().language.equals("pt", ignoreCase = true)
+            val lang = Locale.getDefault().language.lowercase(Locale.ROOT)
             return when (error) {
-                is ConsoleWebmanException -> error.message ?: fallbackMessage(isPt)
-                is SocketTimeoutException -> if (isPt) {
-                    "Tempo esgotado. Verifique se o console está ligado, na mesma rede Wi-Fi e se o IP está correto."
-                } else {
-                    "Timeout. Check if the console is on, on the same Wi-Fi network, and if the IP is correct."
+                is ConsoleWebmanException -> error.message ?: fallbackMessage(lang)
+                is SocketTimeoutException -> when (lang) {
+                    "pt" -> "Tempo esgotado. Verifique se o console está ligado, na mesma rede Wi-Fi e se o IP está correto."
+                    "es" -> "Tiempo de espera agotado. Verifica si la consola está encendida, en la misma red Wi-Fi y si la IP es correcta."
+                    else -> "Timeout. Check if the console is on, on the same Wi-Fi network, and if the IP is correct."
                 }
-                is UnknownHostException -> if (isPt) {
-                    "Endereço não encontrado. Confira se digitou o IP do console corretamente."
-                } else {
-                    "Address not found. Check if you entered the console IP correctly."
+                is UnknownHostException -> when (lang) {
+                    "pt" -> "Endereço não encontrado. Confira se digitou o IP do console corretamente."
+                    "es" -> "Dirección no encontrada. Comprueba si escribiste correctamente la IP de la consola."
+                    else -> "Address not found. Check if you entered the console IP correctly."
                 }
-                is IOException -> if (isPt) {
-                    "Não foi possível alcançar o console. Confira se ele está ligado na mesma rede Wi-Fi e com o webMAN MOD ativo."
-                } else {
-                    "Could not reach the console. Check if it's on the same Wi-Fi network with webMAN MOD active."
+                is IOException -> when (lang) {
+                    "pt" -> "Não foi possível alcançar o console. Confira se ele está ligado na mesma rede Wi-Fi e com o webMAN MOD ativo."
+                    "es" -> "No se pudo alcanzar la consola. Comprueba si está encendida en la misma red Wi-Fi y con webMAN MOD activo."
+                    else -> "Could not reach the console. Check if it's on the same Wi-Fi network with webMAN MOD active."
                 }
-                else -> error?.message?.takeIf { it.isNotBlank() } ?: fallbackMessage(isPt)
+                else -> error?.message?.takeIf { it.isNotBlank() } ?: fallbackMessage(lang)
             }
         }
 
-        private fun fallbackMessage(isPt: Boolean): String = if (isPt) {
-            "Não foi possível conectar ao console. Verifique o IP e a rede Wi-Fi."
-        } else {
-            "Could not connect to the console. Check the IP and Wi-Fi network."
+        private fun fallbackMessage(lang: String): String = when (lang) {
+            "pt" -> "Não foi possível conectar ao console. Verifique o IP e a rede Wi-Fi."
+            "es" -> "No se pudo conectar a la consola. Verifica la IP y la red Wi-Fi."
+            else -> "Could not connect to the console. Check the IP and Wi-Fi network."
         }
 
-        private fun cancelledConnectionMessage(): String =
-            if (Locale.getDefault().language.equals("pt", ignoreCase = true)) {
-                "Conexão substituída ou cancelada."
-            } else {
-                "Connection superseded or cancelled."
-            }
+        private fun cancelledConnectionMessage(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+            "pt" -> "Conexão substituída ou cancelada."
+            "es" -> "Conexión reemplazada o cancelada."
+            else -> "Connection superseded or cancelled."
+        }
 
         internal suspend fun discoverWifiConsole(context: Context?, port: Int): ConsoleProbeResult? {
             if (context != null && !isOnLocalWifiOrLan(context)) return null

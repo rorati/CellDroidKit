@@ -89,7 +89,6 @@ import dev.celldroid.kit.console.ConnectTestStage
 import dev.celldroid.kit.console.ConsoleConnectionManager
 import dev.celldroid.kit.console.DiscoveredConsole
 import dev.celldroid.kit.console.NetworkScanOutcome
-import dev.celldroid.kit.console.NetworkScanProgress
 import dev.celldroid.kit.data.PkgPreferencesStore
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.defaultConsoleNameForHost
@@ -145,15 +144,16 @@ fun ConnectConsoleScreen(
     var passwordVisible by remember(sessionKey) { mutableStateOf(false) }
 
     var isScanning by remember(sessionKey) { mutableStateOf(false) }
-    var scanProgress by remember(sessionKey) { mutableStateOf<NetworkScanProgress?>(null) }
     var discoveredConsoles by remember(sessionKey) { mutableStateOf<List<DiscoveredConsole>>(emptyList()) }
     var scanFinished by remember(sessionKey) { mutableStateOf(false) }
     var wifiRequired by remember(sessionKey) { mutableStateOf(false) }
     var scanJob by remember(sessionKey) { mutableStateOf<Job?>(null) }
+    var hasAutoScanned by rememberSaveable(sessionKey) { mutableStateOf(false) }
 
     fun stopNetworkScan() {
         scanJob?.cancel()
         scanJob = null
+        connectionManager.cancelNetworkScan()
         isScanning = false
     }
 
@@ -162,7 +162,6 @@ fun ConnectConsoleScreen(
         scanFinished = false
         wifiRequired = false
         discoveredConsoles = emptyList()
-        scanProgress = null
         isScanning = true
         val scanPort = portText.toIntOrNull()?.takeIf { it in 1..65535 } ?: ConsoleProfile.DEFAULT_PORT
         scanJob = scope.launch {
@@ -171,7 +170,6 @@ fun ConnectConsoleScreen(
                 when (
                     val outcome = connectionManager.scanLocalNetwork(
                         port = scanPort,
-                        onProgress = { progress -> scanProgress = progress },
                         onFound = { found ->
                             if (discoveredConsoles.none { it.host == found.host && it.port == found.port }) {
                                 discoveredConsoles = discoveredConsoles + found
@@ -200,7 +198,10 @@ fun ConnectConsoleScreen(
     }
 
     LaunchedEffect(sessionKey, isEditing) {
-        if (!isEditing) startNetworkScan()
+        if (!isEditing && !hasAutoScanned) {
+            hasAutoScanned = true
+            startNetworkScan()
+        }
     }
     DisposableEffect(sessionKey) {
         onDispose { stopNetworkScan() }
@@ -446,15 +447,7 @@ fun ConnectConsoleScreen(
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
                                 val scanSubtitle = when {
-                                    isScanning -> {
-                                        val p = scanProgress
-                                        if (p?.subnetPrefix != null && p.total > 0) {
-                                            val pct = ((p.scanned * 100) / p.total).coerceIn(0, 100)
-                                            stringResource(R.string.connect_scan_scanning_subnet, p.subnetPrefix, pct)
-                                        } else {
-                                            stringResource(R.string.connect_scan_scanning)
-                                        }
-                                    }
+                                    isScanning -> stringResource(R.string.connect_scan_searching_simple)
                                     wifiRequired -> stringResource(R.string.connect_scan_wifi_required)
                                     discoveredConsoles.isNotEmpty() -> {
                                         if (discoveredConsoles.size == 1) {
@@ -492,19 +485,10 @@ fun ConnectConsoleScreen(
                             enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
                             exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                         ) {
-                            val progress = scanProgress
-                            if (progress != null && progress.total > 0) {
-                                val fraction = (progress.scanned.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
-                                ExpressiveWavyProgress(
-                                    progress = fraction,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            } else {
-                                ExpressiveWavyProgress(
-                                    progress = null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                )
-                            }
+                            ExpressiveWavyProgress(
+                                progress = null,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
 
                         AnimatedVisibility(
@@ -548,19 +532,8 @@ fun ConnectConsoleScreen(
                                                     style = MaterialTheme.typography.titleSmall,
                                                     color = MaterialTheme.colorScheme.onSurface,
                                                 )
-                                                val details = buildList {
-                                                    add(
-                                                        if (console.port == ConsoleProfile.DEFAULT_PORT) {
-                                                            console.host
-                                                        } else {
-                                                            "${console.host}:${console.port}"
-                                                        },
-                                                    )
-                                                    console.webmanVersion?.takeIf { it.isNotBlank() }?.let { add("webMAN $it") }
-                                                    console.cpuTempC?.let { add("${it}°C") }
-                                                }.joinToString(" · ")
                                                 Text(
-                                                    text = details,
+                                                    text = console.host,
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 )

@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.ui.components.CellDroidLaunchSplashOverlay
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.kit.ui.navigation.PkgStudioNavGraph
@@ -57,6 +58,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             captureExternalUri(intent)
             captureBenchmark(intent)
+            captureOpenTasksExtra(intent)
         }
 
         val container = (application as CellDroidKitApp).container
@@ -121,6 +123,15 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         captureExternalUri(intent)
         captureBenchmark(intent)
+        captureOpenTasksExtra(intent)
+    }
+
+    private fun captureOpenTasksExtra(intent: Intent?) {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        if (intent.getBooleanExtra(PkgTaskService.EXTRA_OPEN_TASKS_PANEL, false)) {
+            intent.removeExtra(PkgTaskService.EXTRA_OPEN_TASKS_PANEL)
+            (application as CellDroidKitApp).container.requestOpenTasksPanel()
+        }
     }
 
     private fun captureBenchmark(intent: Intent) {
