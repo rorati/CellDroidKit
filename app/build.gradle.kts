@@ -121,6 +121,11 @@ android {
     }
 
     sourceSets {
+        // Use the standard catalog when no local debug implementation is present.
+        getByName("release").kotlin.srcDir("src/standardCatalog/kotlin")
+        if (!file("src/debug/kotlin/dev/celldroid/kit/module/CatalogFactory.kt").isFile) {
+            getByName("debug").kotlin.srcDir("src/standardCatalog/kotlin")
+        }
         if (includeSaveTools) {
             getByName("main") {
                 kotlin.srcDir("src/withSaveTools/kotlin")
@@ -217,7 +222,7 @@ val cdkPrivateKeyFile = (findProperty("celldroid.cdk.privateKey") as String?)
     ?.takeIf { it.isNotBlank() }?.let(::file)
     ?: System.getenv("CELLDROID_CDK_PRIVATE_KEY")?.takeIf { it.isNotBlank() }?.let(::file)
     ?: file("${System.getProperty("user.home")}/.local/share/celldroidkit/signing/cdk_ed25519.pk8")
-val smokeCdkFile = project(":cdk-smoke-module").layout.buildDirectory.file("cdk/dist/smoke-diagnostic-1.0.0.cdk")
+val smokeCdkFile = rootProject.findProject(":cdk-smoke-module")?.layout?.buildDirectory?.file("cdk/dist/smoke-diagnostic-1.0.0.cdk")
 val cdkReleaseDir = rootProject.layout.buildDirectory.dir("cdk-release")
 
 tasks.withType<Test>().configureEach {
@@ -227,9 +232,9 @@ tasks.withType<Test>().configureEach {
         jvmArgs("-Xcheck:jni")
     }
     if (cdkPrivateKeyFile.isFile) {
-        dependsOn(":cdk-smoke-module:packageCdk")
+        if (smokeCdkFile != null) dependsOn(":cdk-smoke-module:packageCdk")
         dependsOn(":assembleCdkRelease")
     }
-    systemProperty("cdk.smoke.archive", smokeCdkFile.get().asFile.absolutePath)
+    smokeCdkFile?.let { systemProperty("cdk.smoke.archive", it.get().asFile.absolutePath) }
     systemProperty("cdk.release.dir", cdkReleaseDir.get().asFile.absolutePath)
 }

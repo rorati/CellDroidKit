@@ -67,3 +67,8 @@ save_keys*
 CDK_SAVE_KEYS*
 global.conf
 saves_report.json
+
+# Local diagnostics and device reports
+/cdk-smoke-module/
+/app/src/debug/kotlin/dev/celldroid/kit/module/CatalogFactory.kt
+/QA_*.md

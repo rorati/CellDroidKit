@@ -37,4 +37,4 @@ Módulo opcional assinado (`.cdk`, API v2) para o **CellDroidKit**, reunindo um 
 
 - **Confirmação de instalação no Console:** o servidor HTTP atua de forma passiva entregando os bytes solicitados pelo cliente; o protocolo HTTP não informa se o usuário concluiu ou cancelou a instalação posterior no sistema do Console.
 - **Compartilhamento direto de itens remotos via FTP:** itens listados em um painel FTP remoto devem ser copiados para o armazenamento local antes de serem adicionados ao Servidor PKG local, evitando retransmissão dupla pela rede.
-- **Validação em hardware físico pendente da etapa de QA:** os fluxos de FTP e HTTP foram projetados e cobertos com servidores/clientes reais de socket local, restando a validação em aparelho físico (Mi 9 Lite) e Console físico na etapa de integração/QA.
+- A compatibilidade com o Console físico ainda não foi verificada.

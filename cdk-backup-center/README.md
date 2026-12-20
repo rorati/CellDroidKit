@@ -33,14 +33,8 @@ Módulo opcional dinâmico (`.cdk`, API v2) do **CellDroidKit** para criação, 
    - Alterações concorrentes no destino entre a prévia e a execução abortam com `STALE_RESTORE_PREVIEW`.
    - Quando arquivos existentes serão sobrescritos ou removidos, exige confirmação explícita, grava e verifica previamente um ponto de recuperação `.cdkbak` (`RollbackPointRecord`), reverte automaticamente o destino caso ocorra erro de E/S ou cancelamento durante a gravação e permite acionar **Recuperar versão anterior** a qualquer momento.
 
-## Amostras de QA e Limitações Conhecidas
+## Limitações conhecidas
 
-- **Amostras para QA offline (sem Console físico):**
-  - Pastas comuns com subdiretórios aninhados e arquivos binários/texto;
-  - Pastas de save contendo `PARAM.SFO` e arquivos de dados (ou pacotes `.zip` gerados pelo próprio Save Tools);
-  - Arquivos `.p3t` válidos (cabeçalho `P3TF`) e truncados/inválidos para validar `UNSUPPORTED_THEME`;
-  - Arquivos `.json`, `.xml` e `.properties` com campos mistos de configuração e tokens fictícios para validar a higienização.
-- **Limitações conhecidas:**
-  - **Transferência direta via FTP do Console:** este módulo opera sobre armazenamento local e provedores SAF/USB (`ModuleDocuments`); transferências diretas por FTP pertencem ao módulo `files-pkg-server`.
-  - **Estimativa de espaço livre em provedores SAF externos:** como `ModuleDocuments` não expõe descritores nativos de `StatFs` para árvores `content://` arbitrárias, a estimativa em destinos exclusivamente SAF utiliza o volume de trabalho do módulo como referência conservadora de espaço livre para staging e empacotamento.
-  - **Contêineres criptografados (`.vme`):** são copiados, verificados por SHA-256 e restaurados integralmente como arquivos binários opacos, sem descriptografia.
+- **Transferência direta via FTP do Console:** este módulo opera sobre armazenamento local e provedores SAF/USB (`ModuleDocuments`); transferências diretas por FTP pertencem ao módulo `files-pkg-server`.
+- **Estimativa de espaço livre em provedores SAF externos:** como `ModuleDocuments` não expõe descritores nativos de `StatFs` para árvores `content://` arbitrárias, a estimativa em destinos exclusivamente SAF utiliza o volume de trabalho do módulo como referência conservadora de espaço livre para staging e empacotamento.
+- **Contêineres criptografados (`.vme`):** são copiados, verificados por SHA-256 e restaurados integralmente como arquivos binários opacos, sem descriptografia.
