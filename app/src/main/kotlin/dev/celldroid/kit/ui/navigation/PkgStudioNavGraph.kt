@@ -275,6 +275,7 @@ private class NavGraphLiveState(
     var onShowCompactPush: (String, String, Boolean) -> Unit = { _, _, _ -> }
     var onReplayOnboarding: () -> Unit = {}
     var onCheckForAppUpdates: (Boolean) -> Unit = {}
+    var onCancelAppUpdate: () -> Unit = {}
     var onDownloadAppUpdate: (AppReleaseInfo) -> Unit = {}
     var onInstallDownloadedApk: (File) -> Unit = {}
     var onShareOutputFile: (String) -> Unit = {}
@@ -414,6 +415,8 @@ fun PkgStudioNavGraph(
     var privateTokenConfigured by remember { mutableStateOf(!container.readCatalogToken().isNullOrBlank()) }
     var showDebugTokenDialog by rememberSaveable { mutableStateOf(false) }
 
+    val cancelModules = remember { mutableMapOf<String, java.util.concurrent.atomic.AtomicBoolean>() }
+    val cancelApk = remember { java.util.concurrent.atomic.AtomicBoolean() }
     var moduleDownloadProgress by remember { mutableStateOf<Map<String, Float>>(emptyMap()) }
     var busyModuleIds by remember { mutableStateOf(setOf<String>()) }
 
@@ -718,10 +721,17 @@ fun PkgStudioNavGraph(
     }
 
     fun installOrUpdateCatalogModule(moduleId: String) {
+        cancelModules[moduleId]?.let { it.set(true); return }
         val entry = catalogDocument?.modules?.firstOrNull { it.id == moduleId } ?: return
+        if (entry.minApiVersion > dev.celldroid.api.CELLDROID_MODULE_API_VERSION) {
+            navigateSingleTop(ROUTE_APP_UPDATE)
+            return
+        }
         if (moduleId in busyModuleIds) return
         coroutineScope.launch {
             busyModuleIds = busyModuleIds + moduleId
+            val cancelled = java.util.concurrent.atomic.AtomicBoolean()
+            cancelModules[moduleId] = cancelled
             moduleDownloadProgress = moduleDownloadProgress + (moduleId to 0f)
             catalogErrorMessage = null
             val outcome = withContext(Dispatchers.IO) {
@@ -735,15 +745,22 @@ fun PkgStudioNavGraph(
                             bearerToken = container.readCatalogToken(),
                             targetFile = tempArchive,
                         ) { received, total ->
+                            if (cancelled.get()) throw CancellationException()
                             val percent = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else -1
                             if (percent != lastPercent && percent >= 0) {
                                 lastPercent = percent
                                 coroutineScope.launch {
-                                    if (moduleId in busyModuleIds) {
+                                    if (cancelModules[moduleId] === cancelled) {
                                         moduleDownloadProgress = moduleDownloadProgress + (moduleId to (percent / 100f))
                                     }
                                 }
                             }
+                        }
+                        if (cancelled.get()) throw CancellationException()
+                        withContext(Dispatchers.Main.immediate) {
+                            if (cancelled.get()) throw CancellationException()
+                            cancelModules.remove(moduleId)
+                            moduleDownloadProgress = moduleDownloadProgress - moduleId
                         }
                         container.cdkModuleRegistry.installFromFile(tempArchive)
                     }
@@ -753,6 +770,7 @@ fun PkgStudioNavGraph(
             }
             busyModuleIds = busyModuleIds - moduleId
             moduleDownloadProgress = moduleDownloadProgress - moduleId
+            cancelModules.remove(moduleId)
             outcome.onSuccess(::onModuleInstalled).onFailure { err ->
                 if (err is CancellationException) throw err
                 val msg = err.message ?: context.getString(R.string.cdk_download_failed, entry.id)
@@ -837,7 +855,7 @@ fun PkgStudioNavGraph(
     }
 
     fun checkForAppUpdates(silentErrors: Boolean) {
-        if (appUpdateState.isChecking) return
+        if (appUpdateState.isChecking || appUpdateState.isDownloading) return
         coroutineScope.launch {
             appUpdateState = appUpdateState.copy(isChecking = true, errorMessage = null)
             val preferredAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
@@ -853,6 +871,10 @@ fun PkgStudioNavGraph(
             outcome.onSuccess { checkResult ->
                 appUpdateState = appUpdateState.copy(
                     isChecking = false,
+                    downloadedApkFile = appUpdateState.downloadedApkFile?.takeIf {
+                        checkResult.hasUpdate && appUpdateState.result?.latestRelease?.tagName ==
+                            checkResult.latestRelease?.tagName
+                    },
                     result = checkResult,
                     errorMessage = null,
                 )
@@ -881,7 +903,8 @@ fun PkgStudioNavGraph(
     }
 
     fun downloadAppUpdate(release: AppReleaseInfo) {
-        if (appUpdateState.isDownloading) return
+        if (appUpdateState.isDownloading || appUpdateState.isChecking) return
+        cancelApk.set(false)
         coroutineScope.launch {
             appUpdateState = appUpdateState.copy(
                 isDownloading = true,
@@ -895,6 +918,7 @@ fun PkgStudioNavGraph(
                         release = release,
                         bearerToken = container.readCatalogToken(),
                     ) { downloaded, total ->
+                        if (cancelApk.get()) throw CancellationException()
                         val percent = if (total > 0L) ((downloaded * 100L) / total).toInt().coerceIn(0, 100) else -1
                         if (percent != lastPercent && percent >= 0) {
                             lastPercent = percent
@@ -906,6 +930,10 @@ fun PkgStudioNavGraph(
                         }
                     }
                 }
+            }
+            if (cancelApk.get()) {
+                appUpdateState = appUpdateState.copy(isDownloading = false, downloadProgress = null)
+                return@launch
             }
             outcome.onSuccess { apkFile ->
                 appUpdateState = appUpdateState.copy(
@@ -936,15 +964,28 @@ fun PkgStudioNavGraph(
     }
 
     fun installDownloadedApk(apkFile: File) {
-        if (AppUpdateClient.needsUnknownSourcesPermission(context)) {
-            showSnackbar(context.getString(R.string.app_update_permission_needed))
-            runCatching { context.startActivity(AppUpdateClient.buildUnknownSourcesSettingsIntent(context)) }
-            return
-        }
-        runCatching {
-            context.startActivity(AppUpdateClient.buildInstallApkIntent(context, apkFile))
-        }.onFailure { err ->
-            showSnackbar(err.message ?: context.getString(R.string.app_update_install_action, ""))
+        val version = appUpdateState.result?.latestRelease?.versionName ?: return
+        coroutineScope.launch {
+            val valid = withContext(Dispatchers.IO) {
+                runCatching {
+                    dev.celldroid.kit.update.UpdatePackageVerifier.accepts(context, apkFile, version)
+                }.getOrDefault(false)
+            }
+            if (!valid) {
+                appUpdateState = appUpdateState.copy(
+                    downloadedApkFile = null,
+                    errorMessage = context.getString(R.string.app_update_invalid_archive),
+                )
+                return@launch
+            }
+            runCatching {
+                if (AppUpdateClient.needsUnknownSourcesPermission(context)) {
+                    showSnackbar(context.getString(R.string.app_update_permission_needed))
+                    context.startActivity(AppUpdateClient.buildUnknownSourcesSettingsIntent(context))
+                } else {
+                    context.startActivity(AppUpdateClient.buildInstallApkIntent(context, apkFile))
+                }
+            }.onFailure { showSnackbar(context.getString(R.string.app_update_invalid_archive)) }
         }
     }
 
@@ -1194,15 +1235,22 @@ fun PkgStudioNavGraph(
             for (entry in catalogEntries) {
                 catalogIds += entry.id
                 val installed = installedById[entry.id]
+                val labels = entry.labelsFor(localeTag)
                 val (resolvedTitle, resolvedDescription) = if (installed != null) {
                     resolveModuleDisplayStrings(installed)
                 } else {
-                    entry.displayNameKey to entry.descriptionKey
+                    (labels["title"] ?: entry.displayNameKey) to (labels["description"] ?: entry.descriptionKey)
                 }
                 add(
                     entry.toModuleHubItemUi(
                         resolvedTitle = resolvedTitle,
-                        resolvedDescription = resolvedDescription,
+                        resolvedDescription = when {
+                            entry.minApiVersion > dev.celldroid.api.CELLDROID_MODULE_API_VERSION ->
+                                context.getString(R.string.cdk_update_host_required)
+                            installed != null && entry.versionCode > installed.manifest.versionCode ->
+                                labels["notes"]?.takeIf { it.isNotBlank() } ?: labels["description"] ?: resolvedDescription
+                            else -> resolvedDescription
+                        },
                         installedManifest = installed?.manifest,
                         isBusy = entry.id in busyModuleIds,
                         downloadProgress = moduleDownloadProgress[entry.id],
@@ -1397,6 +1445,7 @@ fun PkgStudioNavGraph(
     liveState.onReplayOnboarding = { replayOnboarding = true }
     liveState.onCheckForAppUpdates = ::checkForAppUpdates
     liveState.onDownloadAppUpdate = ::downloadAppUpdate
+    liveState.onCancelAppUpdate = { cancelApk.set(true) }
     liveState.onInstallDownloadedApk = ::installDownloadedApk
     liveState.onShareOutputFile = ::shareOutputFile
     liveState.onResolveModuleDisplayStrings = ::resolveModuleDisplayStrings
@@ -1572,6 +1621,7 @@ fun PkgStudioNavGraph(
                     onBack = { liveState.onSafePopBackStack() },
                     onCheckNow = { liveState.onCheckForAppUpdates(false) },
                     onDownloadUpdate = { release -> liveState.onDownloadAppUpdate(release) },
+                    onCancelDownload = { liveState.onCancelAppUpdate() },
                     onInstallApk = { apk -> liveState.onInstallDownloadedApk(apk) },
                     onOpenReleasePage = { url ->
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
@@ -1726,6 +1776,7 @@ fun PkgStudioNavGraph(
                     record?.let { liveState.onResolveModuleDisplayStrings(it).first } ?: moduleId
                 }
 
+                val picker = dev.celldroid.kit.ui.modules.rememberModulePicker()
                 var controller by remember(moduleId, launchUri) {
                     mutableStateOf<ModuleScreenController?>(null)
                 }
@@ -1739,7 +1790,12 @@ fun PkgStudioNavGraph(
                     val outcome = withContext(Dispatchers.IO) {
                         runCatching {
                             val module = container.cdkModuleRegistry.loadModule(moduleId)
-                            val host = container.createModuleHostServices(moduleId)
+                            val host = container.createModuleHostServices(moduleId, picker::pick) { file ->
+                                coroutineScope.launch {
+                                    container.pkgStudioController.openLocalPackage(file)
+                                    liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
+                                }
+                            }
                             module.createScreen(host, launchUri)
                         }
                     }

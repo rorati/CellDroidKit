@@ -45,7 +45,23 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { _ -> }
 
-    private fun unusedLegacyPlaceholder() = Unit
+    // Old releases did not mark their navigation state. Never restore a different
+    // APK's transient Compose/Navigation objects into the current class loader.
+    private fun canRestore(state: Bundle): Boolean =
+        runCatching { state.getInt(STATE_BUILD, -1) == BuildConfig.VERSION_CODE }.getOrDefault(false)
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(STATE_BUILD, BuildConfig.VERSION_CODE)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState.takeIf(::canRestore) ?: Bundle())
+    }
+
+    private companion object {
+        const val STATE_BUILD = "dev.celldroid.kit.activity.version"
+    }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(CellDroidLocale.wrapContext(newBase))
@@ -53,7 +69,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
-        super.onCreate(savedInstanceState)
+        super.onCreate(savedInstanceState?.takeIf(::canRestore))
 
         if (savedInstanceState == null) {
             captureExternalUri(intent)
@@ -135,7 +151,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureBenchmark(intent: Intent) {
-        if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        if (!BuildConfig.DEBUG || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
         val id = intent.getStringExtra("bench_suite") ?: return
         val suite = BenchmarkSuiteMode.entries.firstOrNull { it.id == id } ?: return
         val pkgDir = intent.getStringExtra("bench_pkg_dir")?.takeIf { it.startsWith('/') && '\u0000' !in it }

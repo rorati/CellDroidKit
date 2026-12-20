@@ -16,10 +16,14 @@ import java.util.Enumeration
  * Observação: isto reduz o acoplamento acidental, mas não é uma sandbox contra código hostil
  * (reflexão continua disponível em `java.*`). A confiança vem da assinatura Ed25519 do módulo.
  */
-class FilteringApiClassLoader(private val hostClassLoader: ClassLoader) : ClassLoader(null) {
+class FilteringApiClassLoader(
+    private val hostClassLoader: ClassLoader,
+    private val moduleId: String? = null,
+) : ClassLoader(null) {
 
     override fun loadClass(name: String, resolve: Boolean): Class<*> {
-        if (!isAllowed(name)) throw ClassNotFoundException("Classe não disponível para módulos: $name")
+        val sharedReader = moduleId == "downloads-updates" && name in DOWNLOAD_READERS
+        if (!sharedReader && !isAllowed(name)) throw ClassNotFoundException("Classe não disponível para módulos: $name")
         return hostClassLoader.loadClass(name)
     }
 
@@ -33,6 +37,22 @@ class FilteringApiClassLoader(private val hostClassLoader: ClassLoader) : ClassL
 
     companion object {
         const val BUILD_VERSION_CLASS: String = "android.os.Build\$VERSION"
+
+        private val DOWNLOAD_READERS = setOf(
+            "dev.celldroid.core.updates.TitleUpdateChecker",
+            "dev.celldroid.core.updates.TitleUpdateLookupResult",
+            "dev.celldroid.core.updates.TitleUpdateLookupResult\$Available",
+            "dev.celldroid.core.updates.TitleUpdateLookupResult\$UpToDateOrNotFound",
+            "dev.celldroid.core.updates.TitleUpdateLookupResult\$Failure",
+            "dev.celldroid.core.updates.TitleUpdateManifest",
+            "dev.celldroid.core.updates.TitleUpdatePackage",
+            "dev.celldroid.core.updates.UpdateVerifyResult",
+            "dev.celldroid.core.sfo.SfoParser",
+            "dev.celldroid.core.sfo.SfoDocument",
+            "dev.celldroid.core.sfo.SfoEntry",
+            "dev.celldroid.core.sfo.SfoFormat",
+            "dev.celldroid.core.sfo.SfoFormatException",
+        )
 
         val ALLOWED_PREFIXES: List<String> = listOf(
             "java.",

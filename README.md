@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.1.0" src="https://img.shields.io/badge/Release-v1.1.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.2.0" src="https://img.shields.io/badge/Release-v1.2.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Languages: EN / PT-BR / ES" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR%20%2F%20ES-0070D1?style=flat-square">
@@ -89,10 +89,19 @@ Download the **[signed APK](https://github.com/rorati/CellDroidKit/releases/late
 
 ---
 
-## Coming Next
+## Optional tools
 
-- **Direct Package Serving**: serve packages from your phone straight to your Console over local Wi-Fi.
-- **More optional modules** in the signed module catalog.
+These modules use API 2 in CellDroidKit 1.2.0. PKG Studio, ISO Tools and Save Tools are already built into the app.
+
+| Module | What you can do | Access |
+|---|---|---|
+| Trophy Tools | Edit your own TRP projects, icons and translations. Signed binary configurations are read-only. | Files |
+| Downloads & Updates | Import authorized links or lists, queue downloads and check game updates. Legacy servers may be unavailable. | Files and network |
+| Files & PKG Server | Move files between two panels and share selected packages over a trusted local network. Stop sharing when done. | Files and network |
+| Backup Center | Create full or incremental backups and preview changes before restoring. Keep the base archive with its increments. | Files |
+| Theme Editor | Edit images, rebuild P3T themes and create installer packages. | Files |
+
+[Manage modules](https://github.com/rorati/celldroidkit-modules/blob/main/README.md)
 
 ---
 

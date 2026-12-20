@@ -118,7 +118,13 @@ data class CdkCatalogEntry(
     val downloadUrl: String,
     val sha256: String,
     val sizeBytes: Long,
-)
+    val labels: Map<String, Map<String, String>> = emptyMap(),
+) {
+    fun labelsFor(tag: String): Map<String, String> =
+        labels[tag] ?: labels.entries.firstOrNull {
+            it.key.substringBefore('-').equals(tag.substringBefore('-'), ignoreCase = true)
+        }?.value ?: labels["en-US"].orEmpty()
+}
 
 @Serializable
 data class CdkCatalogDocument(
@@ -399,7 +405,7 @@ object CdkArchiveVerifier {
         if (manifest.minApiVersion > manifest.maxApiVersion) {
             throw CdkSecurityException("Faixa de API inválida no manifesto")
         }
-        if (hostApiVersion !in manifest.minApiVersion..manifest.maxApiVersion) {
+        if (manifest.minApiVersion < 1 || manifest.minApiVersion > hostApiVersion || manifest.maxApiVersion < 1) {
             throw CdkSecurityException(
                 "Módulo incompatível: requer API ${manifest.minApiVersion}..${manifest.maxApiVersion}, " +
                     "host oferece $hostApiVersion",

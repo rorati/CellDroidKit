@@ -140,6 +140,11 @@ class KeyLeakSafetyTest {
                     file.name != "KeyLeakSafetyTest.kt"
                 if (shouldScanText) {
                     val content = runCatching { file.readText() }.getOrDefault("")
+                    if (rel.startsWith("cdk-") && "/src/main/" in rel &&
+                        listOf("HAN_EC_PRIV", "GPKG_KEY_CONSOLE").any { it in content }
+                    ) {
+                        violations += "Material de assinatura embutido em módulo: $rel"
+                    }
                     for (marker in forbiddenHeaderMarkers) {
                         assertFalse("Marcador de dump de chave ($marker) encontrado em $rel", content.contains(marker, ignoreCase = false))
                     }

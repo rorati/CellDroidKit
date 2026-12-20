@@ -277,7 +277,7 @@ class AppContainer(
     }
 
     val cdkCatalogClient: GithubReleaseCatalogClient by lazy {
-        GithubReleaseCatalogClient(context.applicationContext, cdkSignatureVerifier)
+        dev.celldroid.kit.module.catalogClient(context.applicationContext, cdkSignatureVerifier)
     }
 
     private val catalogPrefs by lazy {
@@ -300,9 +300,15 @@ class AppContainer(
         }.apply()
     }
 
-    fun createModuleHostServices(moduleId: String): HostServicesImpl {
+    fun createModuleHostServices(
+        moduleId: String,
+        pick: suspend (Boolean) -> String? = { null },
+        inspect: (File) -> Unit = { pkgStudioController.openLocalPackage(it) },
+    ): HostServicesImpl {
         syncLocaleTag()
         return HostServicesImpl(
+            pickDocument = pick,
+            inspectPackage = inspect,
             context = context.applicationContext,
             moduleId = moduleId,
             cryptoProvider = cryptoProvider,

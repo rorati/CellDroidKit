@@ -415,7 +415,7 @@ class Ed25519AndCdkFormatTest {
     fun incompatibleApiIsRejected() {
         val files = baseFiles()
         assertRejected(writeZip(buildValidEntries(files, manifestFor(files, minApi = 2, maxApi = 3))), "incompatível")
-        assertRejected(writeZip(buildValidEntries()), "incompatível", hostApi = 2)
+        CdkArchiveVerifier.verifyCdkFile(writeZip(buildValidEntries()), trusted, hostApiVersion = 2)
         assertRejected(writeZip(buildValidEntries(files, manifestFor(files, minApi = 3, maxApi = 2))), "Faixa de API")
     }
 

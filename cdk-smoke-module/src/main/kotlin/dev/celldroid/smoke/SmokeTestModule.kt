@@ -31,7 +31,7 @@ class SmokeTestModule : CellModule {
 
     override val id: String = MODULE_ID
 
-    override val apiVersion: Int = CELLDROID_MODULE_API_VERSION
+    override val apiVersion: Int = 1
 
     override fun createScreen(host: HostServices, launchUri: String?): ModuleScreenController =
         SmokeScreenController(host, launchUri)

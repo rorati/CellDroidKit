@@ -72,10 +72,17 @@ class CdkModuleRegistry(
 
     // ---- Instalação (atalhos que mantêm o estado coerente) ----
 
-    fun installFromFile(cdkFile: File): InstalledModuleRecord = afterInstall(installer.installFromFile(cdkFile))
+    fun installFromFile(cdkFile: File): InstalledModuleRecord = synchronized(lock) {
+        afterInstall(installer.installFromFile(cdkFile, ::checkReplacement))
+    }
 
     fun installFromStream(input: InputStream, fileName: String = "module.cdk"): InstalledModuleRecord =
-        afterInstall(installer.installFromStream(input, fileName))
+        synchronized(lock) { afterInstall(installer.installFromStream(input, fileName, ::checkReplacement)) }
+
+    private fun checkReplacement(record: InstalledModuleRecord) {
+        val candidate = loadRecord(record)
+        candidate.instance.onUnload()
+    }
 
     private fun afterInstall(record: InstalledModuleRecord): InstalledModuleRecord {
         val previous = synchronized(lock) { loaded[record.manifest.id] }
@@ -94,11 +101,18 @@ class CdkModuleRegistry(
 
         val record = installer.readCurrentRecord(moduleId)
             ?: throw IllegalStateException("Módulo não instalado: $moduleId")
+        val module = loadRecord(record)
+        loaded[moduleId] = module
+        module.instance
+    }
+
+    private fun loadRecord(record: InstalledModuleRecord): LoadedModule {
+        val moduleId = record.manifest.id
         val installDir = File(record.installDirPath)
         val dexJar = File(record.dexJarPath)
 
         val manifest = revalidate(moduleId, installDir, dexJar)
-        val parent = FilteringApiClassLoader(hostClassLoader)
+        val parent = FilteringApiClassLoader(hostClassLoader, moduleId)
         // A partir daqui o DEX pode estar mapeado: o diretório só pode sair via GC diferido.
         sessionLoadedDirs += installDir.absolutePath
         val classLoader = try {
@@ -117,14 +131,15 @@ class CdkModuleRegistry(
             runCatching { instance.onUnload() }
             throw CdkSecurityException("Módulo declara id divergente do manifesto")
         }
-        if (instance.apiVersion != CELLDROID_MODULE_API_VERSION) {
+        if (instance.apiVersion !in 1..CELLDROID_MODULE_API_VERSION ||
+            instance.apiVersion !in manifest.minApiVersion..manifest.maxApiVersion
+        ) {
             runCatching { instance.onUnload() }
             throw CdkSecurityException(
                 "Módulo usa API ${instance.apiVersion}, host oferece $CELLDROID_MODULE_API_VERSION",
             )
         }
-        loaded[moduleId] = LoadedModule(record.copy(manifest = manifest), classLoader, instance)
-        instance
+        return LoadedModule(record.copy(manifest = manifest), classLoader, instance)
     }
 
     private fun revalidate(moduleId: String, installDir: File, dexJar: File): ModuleManifest {

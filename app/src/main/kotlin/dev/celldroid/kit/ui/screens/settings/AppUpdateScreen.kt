@@ -75,6 +75,7 @@ fun AppUpdateScreen(
     onBack: () -> Unit,
     onCheckNow: () -> Unit,
     onDownloadUpdate: (AppReleaseInfo) -> Unit,
+    onCancelDownload: () -> Unit,
     onInstallApk: (File) -> Unit,
     onOpenReleasePage: (String) -> Unit,
     onAutoCheckChange: (Boolean) -> Unit,
@@ -164,6 +165,9 @@ fun AppUpdateScreen(
                                 progress = state.downloadProgress,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            OutlinedButton(onClick = onCancelDownload, shapes = ButtonDefaults.shapes()) {
+                                Text(stringResource(R.string.action_cancel))
+                            }
                         }
 
                         state.downloadedApkFile != null -> {
@@ -288,6 +292,12 @@ fun AppUpdateScreen(
                                     color = scheme.onSurfaceVariant,
                                 )
                             }
+
+                            OutlinedButton(
+                                onClick = onBack,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(stringResource(R.string.app_update_later)) }
 
                             if (!release.releasePageUrl.isNullOrBlank()) {
                                 OutlinedButton(

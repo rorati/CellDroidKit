@@ -135,6 +135,24 @@ class AppUpdateClientTest {
     }
 
     @Test
+    fun stableUniversalUpdateIsAvailableFromBothPreviousReleases() {
+        val name = "CellDroidKit-1.2.0-universal.apk"
+        val body = """{"tag_name":"v1.2.0","assets":[{"name":"$name","size":1024,
+            "browser_download_url":"https://github.com/rorati/CellDroidKit/releases/download/v1.2.0/$name"}]}"""
+        val client = AppUpdateClient(tmp.root, CdkHttpTransport {
+            CdkHttpResponse(200, body = body.byteInputStream())
+        })
+        for (version in listOf("1.0.0", "1.1.0")) {
+            for (abi in listOf("arm64-v8a", "armeabi-v7a", "x86_64")) {
+                val update = client.checkForUpdate(version, abi)
+                assertTrue(update.hasUpdate)
+                assertEquals(name, update.latestRelease?.apkAssetName)
+            }
+        }
+        assertFalse(client.checkForUpdate("1.2.0", "arm64-v8a").hasUpdate)
+    }
+
+    @Test
     fun checkForUpdateHandlesNotFoundAndDraftGracefully() {
         val notFoundClient = AppUpdateClient(
             cacheDir = tmp.root,

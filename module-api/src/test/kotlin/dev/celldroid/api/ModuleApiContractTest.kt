@@ -15,7 +15,7 @@ class ModuleApiContractTest {
 
     @Test
     fun apiVersionConstantsAgree() {
-        assertEquals(1, CELLDROID_MODULE_API_VERSION)
+        assertEquals(2, CELLDROID_MODULE_API_VERSION)
         assertEquals(CELLDROID_MODULE_API_VERSION, CdkApiContract.CELLDROID_MODULE_API_VERSION)
     }
 

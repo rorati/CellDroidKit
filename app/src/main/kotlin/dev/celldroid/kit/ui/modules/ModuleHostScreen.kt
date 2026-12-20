@@ -1,5 +1,16 @@
 package dev.celldroid.kit.ui.modules
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import dev.celldroid.api.PagedModuleController
+import dev.celldroid.kit.ui.components.CellDroidFloatingPillBar
+import dev.celldroid.kit.ui.components.FloatingPillTabItem
+import dev.celldroid.kit.ui.theme.rememberReducedMotion
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -39,7 +50,25 @@ fun ModuleHostScreen(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val spec by controller.state.collectAsStateWithLifecycle()
+    val pages = controller as? PagedModuleController
+    val titles = pages?.pageTitles.orEmpty()
+    val pager = rememberPagerState { titles.size.coerceAtLeast(1) }
+    val reduced = rememberReducedMotion()
+    val scope = rememberCoroutineScope()
+    val motion = MaterialTheme.motionScheme
+    fun select(index: Int) {
+        scope.launch {
+            if (reduced) pager.scrollToPage(index)
+            else pager.animateScrollToPage(index, animationSpec = motion.fastSpatialSpec())
+        }
+    }
+    val back: () -> Unit = { if (pager.currentPage == 0) onBack() else select(0) }
+    BackHandler(enabled = pager.currentPage != 0, onBack = back)
+    LaunchedEffect(controller, pager.settledPage) {
+        if (titles.isNotEmpty()) pages?.onPageSelected(pager.settledPage)
+    }
+    val spec by (if (pages != null && titles.isNotEmpty()) pages.page(pager.currentPage)
+        else controller.state).collectAsStateWithLifecycle()
 
     DisposableEffect(controller) {
         onDispose {
@@ -54,6 +83,22 @@ fun ModuleHostScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         contentColor = MaterialTheme.colorScheme.onBackground,
+        bottomBar = {
+            if (titles.size > 1) {
+                val icons = listOf(Icons.Rounded.FolderOpen, Icons.Rounded.List, Icons.Rounded.Edit,
+                    Icons.Rounded.Save, Icons.Rounded.Settings)
+                CellDroidFloatingPillBar(
+                    tabs = titles.mapIndexed { index, label ->
+                        val icon = icons[index % icons.size]
+                        FloatingPillTabItem(index.toString(), label, icon, icon)
+                    },
+                    selectedIndex = pager.currentPage,
+                    pageOffsetProvider = { pager.currentPage + pager.currentPageOffsetFraction },
+                    reducedMotion = reduced,
+                    onSelectIndex = ::select,
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -80,7 +125,7 @@ fun ModuleHostScreen(
                 },
                 navigationIcon = {
                     CellDroidHeaderIconButton(
-                        onClick = onBack,
+                        onClick = back,
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         contentDescription = stringResource(R.string.action_back),
                         modifier = Modifier.padding(start = 8.dp, end = 4.dp),
@@ -98,15 +143,18 @@ fun ModuleHostScreen(
             )
         },
     ) { innerPadding ->
-        ModuleScreenRenderer(
-            spec = spec,
-            onAction = controller::onAction,
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .consumeWindowInsets(innerPadding)
-                .navigationBarsPadding()
-                .imePadding(),
-        )
+        val body = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding).imePadding()
+        if (pages == null || titles.isEmpty()) {
+            ModuleScreenRenderer(spec, controller::onAction, body.navigationBarsPadding())
+        } else {
+            HorizontalPager(
+                state = pager,
+                modifier = body,
+                beyondViewportPageCount = if (titles.size <= 3) titles.lastIndex else 1,
+            ) { index ->
+                val page by pages.page(index).collectAsStateWithLifecycle()
+                ModuleScreenRenderer(page, controller::onAction)
+            }
+        }
     }
 }

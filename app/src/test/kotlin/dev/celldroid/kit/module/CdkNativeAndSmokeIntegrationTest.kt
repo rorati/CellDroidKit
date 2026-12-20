@@ -127,7 +127,6 @@ class CdkNativeAndSmokeIntegrationTest {
 
     @Test
     fun nativeAndJvmVerifiersValidateGeneratedCatalogAndSig() {
-        val smokeFile = smokeArchiveOrAssume()
         val releaseDir = releaseDirOrAssume()
         val catalogFile = File(releaseDir, "catalog.json")
         val catalogSig = File(releaseDir, "catalog.sig")
@@ -147,10 +146,15 @@ class CdkNativeAndSmokeIntegrationTest {
         val docJvm = jvmVerifier.verifyCatalog(catalogFile.readBytes(), sigBytes)
         assertEquals(docNative, docJvm)
 
-        val smokeEntry = docNative.modules.firstOrNull { it.id == "smoke-diagnostic" }
-        assertNotNull("smoke-diagnostic precisa constar no catalog.json", smokeEntry)
-        assertEquals(sha256Hex(smokeFile), smokeEntry!!.sha256)
-        assertEquals(smokeFile.length(), smokeEntry.sizeBytes)
+        val required = setOf("trophy-tools", "downloads-updates", "files-pkg-server", "backup-center", "theme-editor")
+        assertTrue(docNative.modules.map { it.id }.containsAll(required))
+        for (entry in docNative.modules) {
+            assertFalse(entry.id in setOf("smoke-diagnostic", "save-tools"))
+            val file = File(releaseDir, entry.downloadUrl.substringAfterLast('/'))
+            assertEquals(sha256Hex(file), entry.sha256)
+            assertEquals(file.length(), entry.sizeBytes)
+            assertEquals(entry.id, nativeVerifier.verifyCdkFile(file).manifest.id)
+        }
 
         val tamperedCatalog = catalogFile.readBytes().also {
             val mid = it.size / 2

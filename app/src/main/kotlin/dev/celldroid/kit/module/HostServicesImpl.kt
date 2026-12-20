@@ -9,7 +9,13 @@ import dev.celldroid.api.HostCryptoService
 import dev.celldroid.api.HostMediaService
 import dev.celldroid.api.HostNetworkService
 import dev.celldroid.api.HostPreferencesService
-import dev.celldroid.api.HostServices
+import dev.celldroid.api.ModuleServicesV2
+import dev.celldroid.api.ModuleDocuments
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
 import dev.celldroid.api.HostStorageService
 import dev.celldroid.api.HostStringProvider
 import dev.celldroid.api.HostTaskService
@@ -44,7 +50,7 @@ import java.util.Locale
 /**
  * Serviços do host entregues a um módulo. Tudo é limitado ao [moduleId]: preferências isoladas,
  * strings do próprio módulo, leitura restrita ao armazenamento compartilhado (nunca aos dados
- * privados do app) e rede apenas para endereços da rede local.
+ * privados do app) e HTTP externo sob demanda para downloads.
  */
 class HostServicesImpl(
     private val context: Context,
@@ -60,7 +66,107 @@ class HostServicesImpl(
     private val outputDirPath: String,
     private val sharedPreferences: SharedPreferences =
         context.getSharedPreferences(preferencesName(moduleId), Context.MODE_PRIVATE),
-) : HostServices {
+    private val pickDocument: suspend (Boolean) -> String? = { null },
+    private val inspectPackage: (File) -> Unit = { error("PKG Studio") },
+) : ModuleServicesV2, dev.celldroid.api.ThemePackageService {
+    override fun packTheme(source: File, output: File, contentId: String, finalized: Boolean) {
+        require(moduleId == "theme-editor")
+        val root = File(outputDirPath).canonicalFile.toPath()
+        val input = source.canonicalFile
+        require(input.toPath().startsWith(root) || isSharedStoragePath(input.path))
+        require(output.canonicalFile.toPath().startsWith(root) && !output.exists())
+        require(output.extension.equals("pkg", true))
+        dev.celldroid.core.theme.P3tThemeTools.buildThemeInstallerPkg(input, output, contentId, finalized)
+    }
+
+
+    override val documents: ModuleDocuments by lazy {
+        ModuleDocumentsImpl(context, File(outputDirPath), moduleId, pickDocument)
+    }
+
+    override fun openPackage(path: String) {
+        val file = File(path).canonicalFile
+        require(file.isFile && file.extension.equals("pkg", true))
+        require(isSharedStoragePath(file.path) || file.toPath().startsWith(File(outputDirPath).canonicalFile.toPath()))
+        inspectPackage(file)
+    }
+
+    override fun resizePng(bytes: ByteArray, width: Int, height: Int, crop: Boolean): ByteArray {
+        require(width in 1..4096 && height in 1..4096 && width * height <= 8_388_608)
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        require(options.outWidth > 0 && options.outHeight > 0)
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (options.outWidth.toLong() * options.outHeight / options.inSampleSize / options.inSampleSize > 8_388_608) {
+            options.inSampleSize *= 2
+        }
+        val src = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+        try {
+            val dst = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            try {
+                val sx = width.toFloat() / src.width
+                val sy = height.toFloat() / src.height
+                val scale = if (crop) maxOf(sx, sy) else minOf(sx, sy)
+                val x = (width - src.width * scale) / 2
+                val y = (height - src.height * scale) / 2
+                Canvas(dst).drawBitmap(src, null, RectF(x, y, width - x, height - y), Paint(Paint.FILTER_BITMAP_FLAG))
+                return ByteArrayOutputStream().use {
+                    check(dst.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    it.toByteArray()
+                }
+            } finally {
+                dst.recycle()
+            }
+        } finally {
+            src.recycle()
+        }
+    }
+
+    override suspend fun <T> streamHttp(
+        url: String,
+        headers: Map<String, String>,
+        consume: suspend (Int, Map<String, String>, InputStream) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        require(moduleId == "downloads-updates")
+        networkPermits.withPermit {
+            var target = URL(url)
+            for (hop in 0..5) {
+                require(target.userInfo == null && target.host.isNotBlank())
+                require(target.protocol == "https" || (target.protocol == "http" &&
+                    InetAddress.getAllByName(target.host).all(::isLocalNetworkAddress)))
+                val connection = target.openConnection() as HttpURLConnection
+                if (hop == 0 && connection is javax.net.ssl.HttpsURLConnection) connection.configureManifestTls(context)
+                try {
+                    connection.instanceFollowRedirects = false
+                    connection.connectTimeout = 15000
+                    connection.readTimeout = 30000
+                    connection.setRequestProperty("Accept-Encoding", "identity")
+                    headers.forEach { (key, value) ->
+                        require(key.lowercase(Locale.ROOT) in setOf("range", "if-range", "if-modified-since",
+                            "if-none-match", "user-agent", "accept", "accept-encoding"))
+                        connection.setRequestProperty(key, value)
+                    }
+                    val status = connection.responseCode
+                    if (status in listOf(301, 302, 303, 307, 308)) {
+                        val next = URL(target, requireNotNull(connection.getHeaderField("Location")))
+                        require(target.protocol != "https" || next.protocol == "https")
+                        target = next
+                        continue
+                    }
+                    val fields = connection.headerFields.entries.mapNotNull { (key, values) ->
+                        key?.lowercase(Locale.ROOT)?.let { it to values.joinToString(", ") }
+                    }.toMap()
+                    val body = if (status >= 400) connection.errorStream else connection.inputStream
+                    return@withPermit (body ?: byteArrayOf().inputStream()).use { consume(status, fields, it) }
+                } finally {
+                    connection.disconnect()
+                }
+            }
+            throw IOException("HTTP 310")
+        }
+    }
+
 
     init {
         require(moduleId.isNotEmpty() && moduleId.all { it in 'a'..'z' || it in '0'..'9' || it == '-' }) {

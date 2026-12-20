@@ -937,8 +937,11 @@
     <string name="app_update_available_title">CellDroidKit v%1$s disponible</string>
     <string name="app_update_release_meta">%1$s · GitHub Release</string>
     <string name="app_update_release_meta_no_size">GitHub Release</string>
-    <string name="app_update_download_action">Descargar actualización (%1$s)</string>
-    <string name="app_update_download_action_plain">Descargar actualización</string>
+    <string name="app_update_later">Más tarde</string>
+    <string name="app_update_invalid_archive">No se pudo verificar la actualización. Vuelve a descargarla.</string>
+    <string name="cdk_update_host_required">Actualiza CellDroidKit para usar esta versión del módulo.</string>
+    <string name="app_update_download_action">Actualizar ahora (%1$s)</string>
+    <string name="app_update_download_action_plain">Actualizar ahora</string>
     <string name="app_update_downloading_pct">Descargando paquete %1$d%%…</string>
     <string name="app_update_downloading_plain">Descargando actualización…</string>
     <string name="app_update_ready_title">Paquete v%1$s listo para instalar</string>

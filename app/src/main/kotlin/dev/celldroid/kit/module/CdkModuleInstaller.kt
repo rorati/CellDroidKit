@@ -73,13 +73,20 @@ class CdkModuleInstaller(
 
     // ---- Instalação ----
 
-    fun installFromFile(cdkFile: File): InstalledModuleRecord {
+    fun installFromFile(
+        cdkFile: File,
+        checkUpdate: ((InstalledModuleRecord) -> Unit)? = null,
+    ): InstalledModuleRecord {
         val verified = verifier.verifyCdkFile(cdkFile, maxArchiveBytes)
-        return synchronized(lock) { writeInstall(verified) }
+        return synchronized(lock) { writeInstall(verified, checkUpdate) }
     }
 
     /** Copia [input] para staging (com teto de [maxArchiveBytes]), verifica e instala. */
-    fun installFromStream(input: InputStream, fileName: String = "module.cdk"): InstalledModuleRecord {
+    fun installFromStream(
+        input: InputStream,
+        fileName: String = "module.cdk",
+        checkUpdate: ((InstalledModuleRecord) -> Unit)? = null,
+    ): InstalledModuleRecord {
         if (!stagingRootDir.isDirectory && !stagingRootDir.mkdirs()) {
             throw IOException("Não foi possível criar a pasta temporária de módulos")
         }
@@ -101,13 +108,16 @@ class CdkModuleInstaller(
                 out.flush()
                 out.fd.sync()
             }
-            return installFromFile(staging)
+            return installFromFile(staging, checkUpdate)
         } finally {
             staging.delete()
         }
     }
 
-    private fun writeInstall(verified: VerifiedCdkArchive): InstalledModuleRecord {
+    private fun writeInstall(
+        verified: VerifiedCdkArchive,
+        checkUpdate: ((InstalledModuleRecord) -> Unit)?,
+    ): InstalledModuleRecord {
         val manifest = verified.manifest
         val moduleDir = File(modulesRootDir, manifest.id)
         if (!moduleDir.isDirectory && !moduleDir.mkdirs()) {
@@ -120,6 +130,12 @@ class CdkModuleInstaller(
         val now = clock()
 
         val reuseExisting = targetDir.isDirectory && isIdenticalInstall(targetDir, verified)
+        if (previous != null && checkUpdate != null && !(reuseExisting && previous.versionDir == versionName)) {
+            val current = readCurrentRecord(manifest.id)
+            if (current != null && manifest.versionCode <= current.manifest.versionCode) {
+                throw CdkSecurityException("A atualização precisa de uma versão mais recente")
+            }
+        }
         if (!reuseExisting) {
             val tempDir = File(moduleDir, ".tmp-${System.nanoTime()}")
             try {
@@ -139,18 +155,28 @@ class CdkModuleInstaller(
             protectReadOnly(File(targetDir, DEX_JAR_NAME))
         }
 
+        val candidate = InstalledModuleRecord(
+            manifest = manifest,
+            installDirPath = targetDir.absolutePath,
+            dexJarPath = File(targetDir, DEX_JAR_NAME).absolutePath,
+            installedAtEpochMs = now,
+        )
+        // The old pointer stays authoritative until the replacement entry point is usable.
+        if (previous != null && previous.versionDir != versionName && checkUpdate != null) {
+            try {
+                checkUpdate(candidate)
+            } catch (failure: Throwable) {
+                addPendingGc(targetDir)
+                throw failure
+            }
+        }
         writeCurrentPointer(moduleDir, CurrentPointer(versionName, now))
         removePendingGc(targetDir)
         if (previous != null && previous.versionDir != versionName) {
             val oldDir = File(moduleDir, previous.versionDir)
             if (oldDir.exists()) addPendingGc(oldDir)
         }
-        return InstalledModuleRecord(
-            manifest = manifest,
-            installDirPath = targetDir.absolutePath,
-            dexJarPath = File(targetDir, DEX_JAR_NAME).absolutePath,
-            installedAtEpochMs = now,
-        )
+        return candidate
     }
 
     private fun writeVersionContents(dir: File, verified: VerifiedCdkArchive) {

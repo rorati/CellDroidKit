@@ -236,6 +236,12 @@ class CdkModuleRuntimeTest {
     fun filteringLoaderExposesOnlyTheAllowedApi() {
         val host = javaClass.classLoader!!
         val filter = FilteringApiClassLoader(host)
+        val downloads = FilteringApiClassLoader(host, "downloads-updates")
+        val reader = "dev.celldroid.core.updates.TitleUpdateChecker"
+        assertSame(host.loadClass(reader), downloads.loadClass(reader))
+        assertTrue(runCatching { filter.loadClass(reader) }.exceptionOrNull() is ClassNotFoundException)
+        assertTrue(runCatching { downloads.loadClass("dev.celldroid.kit.di.AppContainer") }
+            .exceptionOrNull() is ClassNotFoundException)
 
         assertSame(String::class.java, filter.loadClass("java.lang.String"))
         assertSame(host.loadClass("kotlin.collections.CollectionsKt"), filter.loadClass("kotlin.collections.CollectionsKt"))
@@ -424,6 +430,22 @@ class CdkModuleRuntimeTest {
         hostClassLoader = javaClass.classLoader!!,
         dexLoaderFactory = probe.factory,
     )
+
+    @Test
+    fun brokenReplacementLeavesWorkingModuleActive() {
+        val installer = newInstaller()
+        val registry = newRegistry(installer, FactoryProbe(javaClass.classLoader!!, fixtureClassNames))
+        val first = registry.installFromFile(writeCdk(buildCdk()))
+        val loaded = registry.loadModule(first.manifest.id)
+        val broken = buildCdk(version = "2.0.0", versionCode = 2, entryClass = "dev.invalid.Missing")
+        try {
+            registry.installFromFile(writeCdk(broken))
+            fail("Entrada inexistente aceita")
+        } catch (_: CdkSecurityException) {
+            assertEquals(first.installDirPath, installer.readCurrentRecord(first.manifest.id)?.installDirPath)
+            assertSame(loaded, registry.loadModule(first.manifest.id))
+        }
+    }
 
     @Test
     fun registryBootIsLazyAndLoadsModulesInIsolation() {

@@ -93,7 +93,7 @@ class CdkSignatureVerifier(
         if (manifest.id != expectedId || !ID_REGEX.matches(manifest.id)) {
             throw CdkSecurityException("Manifesto instalado não corresponde ao módulo $expectedId")
         }
-        if (CELLDROID_MODULE_API_VERSION !in manifest.minApiVersion..manifest.maxApiVersion) {
+        if (manifest.minApiVersion !in 1..CELLDROID_MODULE_API_VERSION || manifest.maxApiVersion < manifest.minApiVersion) {
             throw CdkSecurityException("Módulo instalado incompatível com a API do host")
         }
         if (manifest.entryClass.isBlank() || !ENTRY_CLASS_REGEX.matches(manifest.entryClass)) {

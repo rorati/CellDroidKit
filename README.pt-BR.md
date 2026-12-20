@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.1.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.1.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.2.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.2.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
@@ -89,10 +89,19 @@ Baixe o **[APK assinado](https://github.com/rorati/CellDroidKit/releases/latest)
 
 ---
 
-## Próximos passos
+## Ferramentas opcionais
 
-- **Servir pacotes direto do celular**: enviar pacotes do celular para o Console pela rede Wi-Fi local.
-- **Mais módulos opcionais** no catálogo assinado.
+Estes módulos usam a API 2 do CellDroidKit 1.2.0. PKG Studio, ISO Tools e Save Tools já vêm no app.
+
+| Módulo | O que você pode fazer | Acesso |
+|---|---|---|
+| Trophy Tools | Edite seus projetos TRP, ícones e traduções. Configurações binárias assinadas são somente para leitura. | Arquivos |
+| Downloads e atualizações | Importe links e listas autorizadas, organize a fila e consulte atualizações de jogos. Servidores antigos podem estar indisponíveis. | Arquivos e rede |
+| Arquivos e Servidor PKG | Mova arquivos entre dois painéis e compartilhe pacotes selecionados em uma rede local confiável. Pare o servidor ao terminar. | Arquivos e rede |
+| Central de backups | Crie backups completos ou incrementais e confira as alterações antes de restaurar. Guarde a base junto com os incrementos. | Arquivos |
+| Editor de temas | Edite imagens, reconstrua temas P3T e crie pacotes de instalação. | Arquivos |
+
+[Gerenciar módulos](https://github.com/rorati/celldroidkit-modules/blob/main/README.pt-BR.md)
 
 ---
 

@@ -126,6 +126,7 @@ data class ModuleHubItemUi(
     val status: ModuleCardStatus,
     val isBusy: Boolean = false,
     val downloadProgress: Float? = null,
+    val requiresHostUpdate: Boolean = false,
 )
 
 data class ModulesHubUiState(
@@ -160,6 +161,7 @@ fun CdkCatalogEntry.toModuleHubItemUi(
         sizeBytes = sizeBytes,
         supportedExtensions = supportedExtensions,
         status = cardStatus,
+        requiresHostUpdate = minApiVersion > dev.celldroid.api.CELLDROID_MODULE_API_VERSION,
         isBusy = isBusy,
         downloadProgress = downloadProgress,
     )
@@ -512,9 +514,7 @@ fun ModulesScreen(
                         )
                     }
                 }
-                if (selectedFilter == ModulesFilterTab.ALL &&
-                    filteredItems.none { it.status != ModuleCardStatus.INCLUDED }
-                ) {
+                if (selectedFilter == ModulesFilterTab.ALL) {
                     item(key = "catalog_cta_card", contentType = "catalog_cta") {
                         ModulesCatalogCtaCard(
                             isRefreshing = state.isRefreshingCatalog,
@@ -883,6 +883,11 @@ private fun ModuleHubItemCard(
                             progress = item.downloadProgress,
                             modifier = Modifier.fillMaxWidth(),
                         )
+                        if (item.downloadProgress != null) {
+                            OutlinedButton(onClick = onInstallOrUpdate, shapes = ButtonDefaults.shapes()) {
+                                Text(stringResource(R.string.action_cancel))
+                            }
+                        }
                     }
                 }
             }
@@ -919,7 +924,7 @@ private fun ModuleHubItemCard(
                         ) {
                             Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(MdSpacing.xs))
-                            Text(stringResource(R.string.modules_action_install))
+                            Text(stringResource(if (item.requiresHostUpdate) R.string.app_update_title else R.string.modules_action_install))
                         }
                     }
 
@@ -968,7 +973,7 @@ private fun ModuleHubItemCard(
                         ) {
                             Icon(Icons.Rounded.SystemUpdateAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(MdSpacing.xs))
-                            Text(stringResource(R.string.modules_action_update))
+                            Text(stringResource(if (item.requiresHostUpdate) R.string.app_update_title else R.string.modules_action_update))
                         }
                         OutlinedButton(
                             onClick = onUninstallModule,

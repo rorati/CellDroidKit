@@ -70,7 +70,7 @@ class CdkSmokePipelineTest {
     fun smokeModuleInstantiatesAndExercisesHostServicesAndFiveRichSlots() {
         val module = SmokeTestModule::class.java.getDeclaredConstructor().newInstance()
         assertEquals("smoke-diagnostic", module.id)
-        assertEquals(CELLDROID_MODULE_API_VERSION, module.apiVersion)
+        assertEquals(1, module.apiVersion)
 
         val host = FakeHostServices(loadResourceStrings(I18N_PT_BR_ENTRY), nativeCrypto = true)
         val controller = module.createScreen(host, "content://samples/probe.cdktest")

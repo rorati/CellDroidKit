@@ -19,6 +19,7 @@ tasks.withType<KotlinCompile>().configureEach {
 
 cdkModule {
     id.set("smoke-diagnostic")
+    includeInReleaseCatalog.set(false)
     version.set("1.0.0")
     versionCode.set(1)
     minApiVersion.set(1)

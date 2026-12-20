@@ -126,6 +126,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.widthIn
 import dev.celldroid.api.AuditCheckItem
 import dev.celldroid.api.DiffSlotEntry
 import dev.celldroid.api.ParamSlotRow
@@ -594,7 +595,7 @@ private fun TreeSlotRow(
                 )
             }
         }
-        Column(horizontalAlignment = Alignment.End) {
+        Column(modifier = Modifier.widthIn(max = 108.dp), horizontalAlignment = Alignment.End) {
             if (!item.isDirectory) {
                 Text(
                     text = formatByteSize(item.sizeBytes),
@@ -605,6 +606,7 @@ private fun TreeSlotRow(
             if (!item.meta.isNullOrBlank()) {
                 Text(
                     text = item.meta.orEmpty(),
+                    overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.labelSmall,
                     color = scheme.onSurfaceVariant,
                     maxLines = 1,

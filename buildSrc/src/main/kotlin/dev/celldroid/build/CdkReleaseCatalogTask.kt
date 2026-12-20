@@ -167,6 +167,19 @@ abstract class CdkReleaseCatalogTask : DefaultTask() {
         val result = fields.associateWithTo(linkedMapOf()) { field ->
             checkNotNull(manifest[field]) { "Campo $field ausente em $archive." }
         }
+        val labels = linkedMapOf<String, Map<String, String>>()
+        ZipFile(archive).use { zip ->
+            for (locale in listOf("pt-BR", "en-US", "es", "es-ES")) {
+                val entry = zip.getEntry("i18n/$locale.json") ?: continue
+                val strings = zip.getInputStream(entry).use { JsonSlurper().parse(it, "UTF-8") as Map<*, *> }
+                labels[locale] = mapOf(
+                    "title" to (strings[manifest["displayNameKey"]] as String),
+                    "description" to (strings[manifest["descriptionKey"]] as String),
+                    "notes" to (strings["module.changelog"] as? String).orEmpty(),
+                )
+            }
+        }
+        result["labels"] = labels
         val base = baseUrls.get().getValue(result.getValue("id") as String).trimEnd('/')
         result["downloadUrl"] = "$base/${archive.name}"
         result.putAll(archive.cdkDigest())

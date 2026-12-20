@@ -13,6 +13,29 @@ class TrademarkSafetyTest {
         """(?<![A-Za-z0-9])(sony|playstation|ps[1-5x]|psn|psp|psvita|vita|dualshock|sixaxis)(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
+    @Test
+    fun optionalModuleLabelsAreLocalizedAndBrandSafe() {
+        val modules = listOf("trophy-tools", "downloads-updates", "files-pkg-server", "backup-center", "theme-editor")
+        for (id in modules) {
+            val dir = ProjectSources.root.resolve("cdk-$id/src/main/resources/i18n")
+            val labels = listOf("pt-BR", "en-US", "es").map { tag ->
+                val file = dir.resolve("$tag.json").let {
+                    if (tag == "es" && !it.isFile) dir.resolve("es-ES.json") else it
+                }
+                val obj = kotlinx.serialization.json.Json.parseToJsonElement(file.readText()) as kotlinx.serialization.json.JsonObject
+                assertTrue("$id $tag", obj.isNotEmpty())
+                obj.forEach { (key, value) ->
+                    val text = (value as kotlinx.serialization.json.JsonPrimitive).content
+                    assertTrue("$id $tag $key", text.isNotBlank())
+                    assertFalse("$id $tag $key", forbiddenTrademarkRegex.containsMatchIn(text))
+                }
+                obj.keys
+            }
+            assertEquals(id, labels[0], labels[1])
+            assertEquals(id, labels[0], labels[2])
+        }
+    }
+
     private val backend = setOf(
         "core-pkg", "core-runtime", "iso-kit", "pkg-kit", "plugin-kit", "native-crypto", "cdk-smoke-module",
     )

@@ -50,3 +50,18 @@
 -dontwarn kotlinx.coroutines.debug.**
 -keepattributes *Annotation*, InnerClasses, Signature, EnclosingMethod, RuntimeVisibleAnnotations, AnnotationDefault, SourceFile, LineNumberTable
 -renamesourcefileattribute SourceFile
+
+# Public reader types referenced by the signed downloads module.
+-keep class dev.celldroid.core.updates.TitleUpdateChecker { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdateLookupResult { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdateLookupResult$Available { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdateLookupResult$UpToDateOrNotFound { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdateLookupResult$Failure { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdateManifest { public *; }
+-keep class dev.celldroid.core.updates.TitleUpdatePackage { public *; }
+-keep class dev.celldroid.core.updates.UpdateVerifyResult { public *; }
+-keep class dev.celldroid.core.sfo.SfoParser { public *; }
+-keep class dev.celldroid.core.sfo.SfoDocument { public *; }
+-keep class dev.celldroid.core.sfo.SfoEntry { public *; }
+-keep class dev.celldroid.core.sfo.SfoFormat { public *; }
+-keep class dev.celldroid.core.sfo.SfoFormatException { public *; }
