@@ -72,3 +72,10 @@ saves_report.json
 /cdk-smoke-module/
 /app/src/debug/kotlin/dev/celldroid/kit/module/CatalogFactory.kt
 /QA_*.md
+/BENCHMARK.md
+*.hprof
+*.trace
+*.jfr
+*.log
+/logcat*.txt
+/bugreport-*.zip

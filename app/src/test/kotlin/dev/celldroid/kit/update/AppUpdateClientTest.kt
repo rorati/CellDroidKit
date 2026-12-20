@@ -135,8 +135,8 @@ class AppUpdateClientTest {
     }
 
     @Test
-    fun stableUniversalUpdateIsAvailableFromBothPreviousReleases() {
-        val name = "CellDroidKit-1.2.0-universal.apk"
+    fun stableUpdateWithoutAbiSuffixIsAvailableFromBothPreviousReleases() {
+        val name = "CellDroidKit-1.2.0.apk"
         val body = """{"tag_name":"v1.2.0","assets":[{"name":"$name","size":1024,
             "browser_download_url":"https://github.com/rorati/CellDroidKit/releases/download/v1.2.0/$name"}]}"""
         val client = AppUpdateClient(tmp.root, CdkHttpTransport {
