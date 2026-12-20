@@ -36,7 +36,7 @@ Tudo roda diretamente no seu aparelho com visual **Material 3 Expressive**, nave
 
 ## Download
 
-Baixe o APK assinado mais recente em **[GitHub Releases](https://github.com/rorati/CellDroidKit/releases/latest)**. Há versões para `arm64-v8a`, `armeabi-v7a`, `x86_64` e um APK `universal`.
+Baixe o **[APK universal assinado](https://github.com/rorati/CellDroidKit/releases/latest)**. O mesmo arquivo funciona em aparelhos com arquitetura `arm64-v8a`, `armeabi-v7a` ou `x86_64`.
 
 ---
 

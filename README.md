@@ -36,7 +36,7 @@ Everything runs directly on your device with **Material 3 Expressive** visuals, 
 
 ## Download
 
-Get the latest signed APK from **[GitHub Releases](https://github.com/rorati/CellDroidKit/releases/latest)**. Builds are available for `arm64-v8a`, `armeabi-v7a`, `x86_64`, and a `universal` APK.
+Download the **[signed universal APK](https://github.com/rorati/CellDroidKit/releases/latest)**. The same file supports `arm64-v8a`, `armeabi-v7a`, and `x86_64` devices.
 
 ---
 
