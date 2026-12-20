@@ -24,6 +24,14 @@ enum class IsoToolsSubdir(val dirName: String) {
     SIDECARS("Sidecars"),
 }
 
+/** Subpastas dedicadas dentro da pasta do Save Tools na raiz do armazenamento interno. */
+enum class SaveToolsSubdir(val dirName: String) {
+    BACKUPS("Backups"),
+    EXPORTED("Exportados"),
+    CARDS("Cartoes"),
+    PATCHES("Patches"),
+}
+
 /**
  * Estrutura padrão de pastas do CellDroidKit na raiz do armazenamento interno (`/CellDroidKit`),
  * separando subpastas próprias para cada ferramenta incluída no app ou módulo externo.
@@ -33,6 +41,7 @@ object CellDroidWorkspaceDirs {
     const val LEGACY_DOWNLOAD_SUBPATH = "/Download/CellDroidKit"
     const val PKG_STUDIO_DIR_NAME = "PKG Studio"
     const val ISO_TOOLS_DIR_NAME = "ISO Tools"
+    const val SAVE_TOOLS_DIR_NAME = "Save Tools"
     const val MODULES_DIR_NAME = "Modules"
 
     private const val FALLBACK_STORAGE_ROOT = "/storage/emulated/0"
@@ -76,6 +85,14 @@ object CellDroidWorkspaceDirs {
     fun ensureIsoToolsSubdir(rootDir: File, subdir: IsoToolsSubdir): File =
         isoToolsSubdir(rootDir, subdir).apply { mkdirs() }
 
+    fun saveToolsDir(rootDir: File): File = File(rootDir, SAVE_TOOLS_DIR_NAME)
+
+    fun saveToolsSubdir(rootDir: File, subdir: SaveToolsSubdir): File =
+        File(saveToolsDir(rootDir), subdir.dirName)
+
+    fun ensureSaveToolsSubdir(rootDir: File, subdir: SaveToolsSubdir): File =
+        saveToolsSubdir(rootDir, subdir).apply { mkdirs() }
+
     fun moduleOutputDir(rootDir: File, moduleId: String): File =
         File(File(rootDir, MODULES_DIR_NAME), sanitizeDirName(moduleId))
 
@@ -91,6 +108,12 @@ object CellDroidWorkspaceDirs {
         if (!isoDir.isDirectory && !isoDir.mkdirs()) return false
         for (subdir in IsoToolsSubdir.entries) {
             val child = isoToolsSubdir(rootDir, subdir)
+            if (!child.isDirectory && !child.mkdirs()) return false
+        }
+        val saveDir = saveToolsDir(rootDir)
+        if (!saveDir.isDirectory && !saveDir.mkdirs()) return false
+        for (subdir in SaveToolsSubdir.entries) {
+            val child = saveToolsSubdir(rootDir, subdir)
             if (!child.isDirectory && !child.mkdirs()) return false
         }
         val modulesDir = File(rootDir, MODULES_DIR_NAME)

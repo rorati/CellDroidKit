@@ -1,5 +1,6 @@
 package dev.celldroid.kit.crypto
 
+import dev.celldroid.core.crypto.BinaryKeyBundleParser
 import dev.celldroid.core.crypto.EcCurveParams
 import dev.celldroid.core.crypto.GenericEcdsa160
 import dev.celldroid.core.crypto.KeyCapability
@@ -158,5 +159,95 @@ class UserKeyVaultTest {
         vault.clear()
         assertFalse(vault.status().corrupted)
         assertTrue(vault.saveRawPayload("idps=00112233445566778899aabbccddeeff", null).hasIdps)
+    }
+
+    @Test
+    fun saveKeySetMergesWithExistingAndEnforcesVaultGuards() {
+        val vault = InMemoryUserKeyVault()
+        vault.saveRawPayload("idps=00112233445566778899aabbccddeeff", null)
+
+        val priv = ByteArray(21) { if (it == 0) 0 else (0x21 + it).toByte() }
+        val pub = GenericEcdsa160.derivePublicKey(syntheticCurve, priv)
+        val rec = ByteArray(BinaryKeyBundleParser.CURVE_RECORD_BYTES)
+        syntheticCurve.p.copyInto(rec, 0)
+        syntheticCurve.a.copyInto(rec, 20)
+        syntheticCurve.b.copyInto(rec, 40)
+        syntheticCurve.n.copyInto(rec, 60 + (21 - syntheticCurve.n.size))
+        syntheticCurve.gx.copyInto(rec, 81)
+        syntheticCurve.gy.copyInto(rec, 101)
+        val table = ByteArray(BinaryKeyBundleParser.STANDARD_CURVES_TABLE_BYTES) { 0xFF.toByte() }
+        rec.map { ((it.toInt() and 0xFF) xor 0xFF).toByte() }.toByteArray()
+            .copyInto(table, 7 * BinaryKeyBundleParser.CURVE_RECORD_BYTES)
+        val ctypeBuf = ByteArray(4).also { it[3] = 7 }
+
+        val parsed = BinaryKeyBundleParser.parseBinaryEntries(
+            mapOf(
+                "curves" to table,
+                "app-key-0001" to ByteArray(32) { (0x10 + it).toByte() },
+                "app-iv-0001" to ByteArray(16) { (0x40 + it).toByte() },
+                "app-pub-0001" to pub,
+                "app-priv-0001" to priv,
+                "app-ctype-0001" to ctypeBuf,
+            ),
+        )
+        try {
+            val st = vault.saveKeySet(parsed)
+            assertTrue(st.hasIdps)
+            assertEquals(1, st.scetoolEntryCount)
+            assertEquals(1, st.curveCount)
+            assertTrue(KeyCapability.DECRYPT_SELF in st.capabilities)
+            assertTrue(KeyCapability.SIGN_SELF in st.capabilities)
+        } finally {
+            parsed.clear()
+        }
+
+        vault.corrupted = true
+        val blocked = UserKeySet(idps = ByteArray(16) { 0x55 })
+        try {
+            vault.saveKeySet(blocked)
+            fail("Esperava IllegalStateException ao importar em cofre corrompido")
+        } catch (_: IllegalStateException) {
+            // esperado
+        } finally {
+            blocked.clear()
+        }
+    }
+
+    @Test
+    fun sequentialMergeDropsIncompatiblePrivateKeyBeforeAdvertisingSignCapability() {
+        val vault = InMemoryUserKeyVault()
+        val priv = ByteArray(21) { if (it == 0) 0 else (0x21 + it).toByte() }
+        val validPub = GenericEcdsa160.derivePublicKey(syntheticCurve, priv)
+        val badPriv = ByteArray(21) { if (it == 0) 0 else (0x11 + it).toByte() }
+
+        // First import key entry without curves: priv cannot be checked yet
+        val keyOnly = UserKeySet(
+            scetoolKeys = listOf(
+                ScetoolKeyEntry(
+                    name = "seq_mismatch",
+                    erk = ByteArray(32) { (0x10 + it).toByte() },
+                    riv = ByteArray(16) { (0x40 + it).toByte() },
+                    pub = validPub,
+                    priv = badPriv,
+                    ctype = 7,
+                ),
+            ),
+        )
+        val (kTxt, _) = ScetoolKeyParser.serialize(keyOnly)
+        val (_, cTxt) = ScetoolKeyParser.serialize(UserKeySet(curves = mapOf(7 to syntheticCurve)))
+        vault.saveRawPayload(kTxt, null)
+
+        // Importing the matching curve later must sanitize and drop only the mismatched priv
+        val mergedStatus = vault.saveRawPayload("", cTxt)
+        assertTrue(KeyCapability.DECRYPT_SELF in mergedStatus.capabilities)
+        assertFalse(KeyCapability.SIGN_SELF in mergedStatus.capabilities)
+        val loaded = vault.load()!!
+        try {
+            val entry = loaded.scetoolKeys.single()
+            assertNull(entry.priv)
+            assertTrue(entry.canDecrypt())
+        } finally {
+            loaded.clear()
+        }
     }
 }

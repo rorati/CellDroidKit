@@ -3,6 +3,8 @@
     <cloud-backup>
         <exclude domain="file" path="user_keys_vault" />
         <exclude domain="file" path="user_keys_vault.bin" />
+        <exclude domain="file" path="save_tools_vault.enc" />
+        <exclude domain="root" path="no_backup/save_tools_vault.enc" />
         <exclude domain="sharedpref" path="user_keys_vault.xml" />
         <exclude domain="sharedpref" path="celldroid_cdk_catalog.xml" />
         <exclude domain="database" path="." />
@@ -11,6 +13,8 @@
     <device-transfer>
         <exclude domain="file" path="user_keys_vault" />
         <exclude domain="file" path="user_keys_vault.bin" />
+        <exclude domain="file" path="save_tools_vault.enc" />
+        <exclude domain="root" path="no_backup/save_tools_vault.enc" />
         <exclude domain="sharedpref" path="user_keys_vault.xml" />
         <exclude domain="sharedpref" path="celldroid_cdk_catalog.xml" />
         <exclude domain="database" path="." />

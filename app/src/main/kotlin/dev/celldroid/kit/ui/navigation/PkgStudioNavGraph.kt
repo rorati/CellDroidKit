@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Inventory2
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -161,6 +162,7 @@ import dev.celldroid.kit.ui.screens.pkgstudio.PkgPerformanceScreen
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioEvent
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioHostScreen
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioTab
+import dev.celldroid.kit.ui.screens.savetools.ROUTE_SAVE_TOOLS
 import dev.celldroid.kit.ui.screens.settings.AboutScreen
 import dev.celldroid.kit.ui.screens.settings.AppUpdateScreen
 import dev.celldroid.kit.ui.screens.settings.AppUpdateUiState
@@ -428,9 +430,10 @@ fun PkgStudioNavGraph(
 
     fun showSnackbar(message: String) {
         coroutineScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
             snackbarHostState.showSnackbar(
                 message = message,
-                duration = SnackbarDuration.Indefinite,
+                duration = SnackbarDuration.Short,
             )
         }
     }
@@ -475,7 +478,7 @@ fun PkgStudioNavGraph(
     LaunchedEffect(activePushBanner?.id) {
         pushBannerPaused = false
         val currentId = activePushBanner?.id ?: return@LaunchedEffect
-        var remainingMs = 5_200L
+        var remainingMs = 2_600L
         val tickMs = 100L
         while (remainingMs > 0L) {
             delay(tickMs)
@@ -486,6 +489,10 @@ fun PkgStudioNavGraph(
         if (activePushBanner?.id == currentId) {
             activePushBanner = null
         }
+    }
+
+    LaunchedEffect(currentRouteState.value) {
+        activePushBanner = null
     }
 
     LaunchedEffect(Unit) {
@@ -633,6 +640,11 @@ fun PkgStudioNavGraph(
         if (moduleId == ISO_TOOLS_BUILTIN_ID) {
             container.isoToolsController.selectTab(IsoToolsTab.OPEN)
             navigateSingleTop(ROUTE_ISO_TOOLS)
+            return
+        }
+        if (container.saveToolsFeature.isIncluded && moduleId == container.saveToolsFeature.builtInModuleId) {
+            container.saveToolsFeature.resetToOpenTab()
+            navigateSingleTop(container.saveToolsFeature.route)
             return
         }
         val replacingExisting = navController.currentBackStackEntry?.destination?.route == ROUTE_MODULE_HOST
@@ -793,9 +805,12 @@ fun PkgStudioNavGraph(
                 runCatching { container.cdkModuleRegistry.uninstallModule(moduleId) }
             }
             outcome.onSuccess {
+                val removedMsg = context.getString(R.string.cdk_removed, label)
+                catalogErrorMessage = null
+                catalogStatusMessage = removedMsg
                 showCompactPush(
                     title = label,
-                    body = context.getString(R.string.cdk_removed, label),
+                    body = removedMsg,
                     category = SystemNotificationCategory.GENERAL,
                 )
             }.onFailure { err ->
@@ -1089,6 +1104,11 @@ fun PkgStudioNavGraph(
             val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
             container.pkgStudioController.openExternalUri(uri, displayName, resolvedFile)
             navigateSingleTop(ROUTE_PKG_STUDIO)
+        } else if (container.saveToolsFeature.isIncluded && container.saveToolsFeature.canHandleExternalExtension(ext, displayName)) {
+            container.storageAccessManager.tryPersistDocumentReadPermission(uri)
+            val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
+            container.saveToolsFeature.openExternalUri(uri, displayName, resolvedFile)
+            navigateSingleTop(container.saveToolsFeature.route)
         } else {
             val moduleForExt = if (ext.isNotEmpty()) {
                 container.cdkModuleRegistry.findInstalledForExtension(ext)
@@ -1107,12 +1127,17 @@ fun PkgStudioNavGraph(
         }
     }
 
+    val saveToolsTitle = if (container.saveToolsFeature.isIncluded) container.saveToolsFeature.hubCardTitle() else ""
+    val saveToolsModuleDesc = if (container.saveToolsFeature.isIncluded) container.saveToolsFeature.moduleDescription() else ""
+
     val modulesItems = remember(
         catalogDocument,
         installedModules,
         localeTag,
         busyModuleIds,
         moduleDownloadProgress,
+        saveToolsTitle,
+        saveToolsModuleDesc,
     ) {
         val installedById = installedModules.associateBy { it.manifest.id }
         val catalogEntries = catalogDocument?.modules.orEmpty()
@@ -1149,6 +1174,23 @@ fun PkgStudioNavGraph(
                     downloadProgress = null,
                 ),
             )
+            if (container.saveToolsFeature.isIncluded) {
+                add(
+                    ModuleHubItemUi(
+                        id = container.saveToolsFeature.builtInModuleId,
+                        title = saveToolsTitle,
+                        description = saveToolsModuleDesc,
+                        iconName = "save",
+                        installedVersion = BuildConfig.VERSION_NAME,
+                        catalogVersion = null,
+                        sizeBytes = null,
+                        supportedExtensions = container.saveToolsFeature.supportedExtensions,
+                        status = ModuleCardStatus.INCLUDED,
+                        isBusy = false,
+                        downloadProgress = null,
+                    ),
+                )
+            }
             for (entry in catalogEntries) {
                 catalogIds += entry.id
                 val installed = installedById[entry.id]
@@ -1484,9 +1526,21 @@ fun PkgStudioNavGraph(
                     onImportKeysText = { rawText, curvesText ->
                         runCatching { container.userKeyVault.saveRawPayload(rawText, curvesText) }
                     },
+                    onImportKeySet = { keySet ->
+                        runCatching { container.userKeyVault.saveKeySet(keySet) }
+                    },
                     onClearKeys = { container.userKeyVault.clear() },
                     onBack = { liveState.onSafePopBackStack() },
                     onShowMessage = { liveState.onShowSnackbar(it) },
+                    extraSection = if (container.saveToolsFeature.isIncluded) {
+                        {
+                            container.saveToolsFeature.KeysSettingsSection(
+                                onShowMessage = { liveState.onShowSnackbar(it) },
+                            )
+                        }
+                    } else {
+                        null
+                    },
                 )
             }
 
@@ -1613,6 +1667,29 @@ fun PkgStudioNavGraph(
                     onOpenKeysSettings = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_KEYS) },
                     onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                     keyVaultStatus = liveState.keyVaultStatus,
+                    onRequestDirectStorage = { liveState.onRequestDirectStorageAccess() },
+                    onBack = { liveState.onSafePopBackStack() },
+                    onShowSnackbar = { liveState.onShowSnackbar(it) },
+                    onLaunchIntent = { intent ->
+                        runCatching { context.startActivity(intent) }.onFailure { err ->
+                            liveState.onShowSnackbar(err.message ?: context.getString(R.string.error_share))
+                        }
+                    },
+                )
+            }
+
+            composable(route = ROUTE_SAVE_TOOLS) {
+                container.saveToolsFeature.HostScreen(
+                    storageAccessManager = container.storageAccessManager,
+                    preferences = liveState.preferences,
+                    activeConsole = liveState.preferences.activeConsole,
+                    consoleState = liveState.consoleState,
+                    wmanInstalled = liveState.isWmanInstalled,
+                    isWideScreen = liveState.isWideScreen,
+                    onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
+                    onOpenPerformance = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
+                    onOpenKeysSettings = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_KEYS) },
+                    onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                     onRequestDirectStorage = { liveState.onRequestDirectStorageAccess() },
                     onBack = { liveState.onSafePopBackStack() },
                     onShowSnackbar = { liveState.onShowSnackbar(it) },
@@ -1837,28 +1914,46 @@ fun PkgStudioNavGraph(
                                             val prefs = liveState.preferences
                                             when (TopTab.entries[page]) {
                                                 TopTab.TOOLS -> HubHomeScreen(
-                                                    embeddedApps = listOf(
-                                                        HubEmbeddedApp(
-                                                            id = "pkg-studio",
-                                                            title = stringResource(R.string.pkg_studio_title),
-                                                            subtitle = stringResource(R.string.hub_pkg_studio_subtitle),
-                                                            icon = Icons.Rounded.Inventory2,
-                                                            onOpen = {
-                                                                container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
-                                                                liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
-                                                            },
-                                                        ),
-                                                        HubEmbeddedApp(
-                                                            id = "iso-tools",
-                                                            title = stringResource(R.string.hub_iso_tools_title),
-                                                            subtitle = stringResource(R.string.hub_iso_tools_subtitle),
-                                                            icon = Icons.Rounded.Album,
-                                                            onOpen = {
-                                                                container.isoToolsController.selectTab(IsoToolsTab.OPEN)
-                                                                liveState.onNavigateSingleTop(ROUTE_ISO_TOOLS)
-                                                            },
-                                                        ),
-                                                    ),
+                                                    embeddedApps = buildList {
+                                                        add(
+                                                            HubEmbeddedApp(
+                                                                id = "pkg-studio",
+                                                                title = stringResource(R.string.pkg_studio_title),
+                                                                subtitle = stringResource(R.string.hub_pkg_studio_subtitle),
+                                                                icon = Icons.Rounded.Inventory2,
+                                                                onOpen = {
+                                                                    container.pkgStudioController.selectTab(PkgStudioTab.OPEN)
+                                                                    liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
+                                                                },
+                                                            ),
+                                                        )
+                                                        add(
+                                                            HubEmbeddedApp(
+                                                                id = "iso-tools",
+                                                                title = stringResource(R.string.hub_iso_tools_title),
+                                                                subtitle = stringResource(R.string.hub_iso_tools_subtitle),
+                                                                icon = Icons.Rounded.Album,
+                                                                onOpen = {
+                                                                    container.isoToolsController.selectTab(IsoToolsTab.OPEN)
+                                                                    liveState.onNavigateSingleTop(ROUTE_ISO_TOOLS)
+                                                                },
+                                                            ),
+                                                        )
+                                                        if (container.saveToolsFeature.isIncluded) {
+                                                            add(
+                                                                HubEmbeddedApp(
+                                                                    id = "save-tools",
+                                                                    title = container.saveToolsFeature.hubCardTitle(),
+                                                                    subtitle = container.saveToolsFeature.hubCardSubtitle(),
+                                                                    icon = Icons.Rounded.SaveAlt,
+                                                                    onOpen = {
+                                                                        container.saveToolsFeature.resetToOpenTab()
+                                                                        liveState.onNavigateSingleTop(container.saveToolsFeature.route)
+                                                                    },
+                                                                ),
+                                                            )
+                                                        }
+                                                    },
                                                     installedModules = liveState.hubInstalledModules,
                                                     isWmanInstalled = liveState.isWmanInstalled,
                                                     wmanShortcutEnabled = prefs.showWmanShortcut,
@@ -1917,6 +2012,11 @@ fun PkgStudioNavGraph(
                                                     onOpenPerformance = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
                                                     onOpenKeys = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_KEYS) },
                                                     keyVaultStatus = liveState.keyVaultStatus,
+                                                    saveKeysSummary = if (container.saveToolsFeature.isIncluded) {
+                                                        container.saveToolsFeature.settingsKeysSubtitleAddon()
+                                                    } else {
+                                                        null
+                                                    },
                                                     onOpenAppUpdate = { liveState.onNavigateSingleTop(ROUTE_APP_UPDATE) },
                                                     onPickDefaultOutputDir = { liveState.onStartFilePicker(HubPickerTarget.DEFAULT_OUTPUT_DIR) },
                                                     onDefaultOutputDirChange = { dir -> liveState.onUpdateOutputRootDir(dir) },
@@ -2047,7 +2147,7 @@ fun PkgStudioNavGraph(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .statusBarsPadding()
-                        .padding(top = 64.dp),
+                        .padding(top = 4.dp),
                 )
             }
         }
@@ -2264,7 +2364,7 @@ private fun AdaptiveSnackbarHost(
     LaunchedEffect(currentData) {
         paused = false
         val data = currentData ?: return@LaunchedEffect
-        var remainingMs = if (data.visuals.actionLabel != null) 6_000L else 4_200L
+        var remainingMs = if (data.visuals.actionLabel != null) 4_000L else 2_800L
         val tickMs = 100L
         while (remainingMs > 0L) {
             delay(tickMs)
@@ -2280,7 +2380,7 @@ private fun AdaptiveSnackbarHost(
     val currentRoute = currentRouteState.value
     val bottomPadding = if (
         !isWideScreen &&
-        (!hasSubScreenState.value || currentRoute == ROUTE_PKG_STUDIO || currentRoute == ROUTE_ISO_TOOLS)
+        (!hasSubScreenState.value || currentRoute == ROUTE_PKG_STUDIO || currentRoute == ROUTE_ISO_TOOLS || currentRoute == ROUTE_SAVE_TOOLS)
     ) {
         88.dp
     } else {

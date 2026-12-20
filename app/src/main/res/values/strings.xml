@@ -1131,7 +1131,8 @@
     <string name="keys_status_empty_desc">Import your own key files to enable signing and encryption tools.</string>
     <string name="keys_status_counts">%1$d entry(ies) · %2$d curve(s) · %3$d license file(s)</string>
     <string name="keys_import_section">Import keys</string>
-    <string name="keys_import_file">Import key file</string>
+    <string name="keys_import_file">Import key file (.txt / .zip)</string>
+    <string name="keys_import_folder">Import key folder</string>
     <string name="keys_import_curves">Import curves file</string>
     <string name="keys_paste_action">Paste text</string>
     <string name="keys_paste_title">Paste key entries</string>
@@ -1445,6 +1446,9 @@
     <string name="keys_error_parse_key_len">Key %1$s must be 16 bytes.</string>
     <string name="keys_error_parse_invalid_hex">Invalid hexadecimal value in key data.</string>
     <string name="keys_error_parse_invalid_ctype">Invalid curve type (ctype) in section %1$s.</string>
+    <string name="keys_error_parse_invalid_bundle">No valid binary keys or curves were found in the selected bundle.</string>
+    <string name="keys_error_parse_bundle_too_large">Key bundle exceeds the 16 MB or 512-file limit.</string>
+    <string name="keys_error_open_selected_folder">Could not read the selected folder.</string>
     <string name="pkg_err_output_inside_source">Output folder cannot be inside the source folder.</string>
     <string name="pkg_err_autosign_symlink">Symbolic link is not allowed in auto-signing: %1$s</string>
     <string name="pkg_err_saf_context_unavailable">Context unavailable for SAF operation.</string>

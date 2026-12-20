@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.0.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.0.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.1.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.1.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
@@ -28,7 +28,7 @@
 
 ## Visão geral
 
-O **CellDroidKit** é um kit Android modular que reúne ferramentas de pacotes e de imagens de disco, módulos verificados opcionais e conexão local com o Console em um só lugar.
+O **CellDroidKit** é um kit Android modular que reúne ferramentas de pacotes, imagens de disco e saves, módulos verificados opcionais e conexão local com o Console em um só lugar.
 
 Tudo roda diretamente no seu aparelho com visual **Material 3 Expressive**, navegação por gestos fluida e suporte completo em português, inglês e espanhol — sem nuvem, sem excesso de telas e sem processos ociosos em segundo plano.
 
@@ -43,7 +43,7 @@ Baixe o APK assinado mais recente em **[GitHub Releases](https://github.com/rora
 ## Destaques
 
 - **Central de ferramentas**
-  - Cards de acesso rápido para o **PKG Studio**, o **ISO Tools**, os módulos instalados, o atalho do **wMANdroid** e **Mais módulos**.
+  - Cards de acesso rápido para o **PKG Studio**, o **ISO Tools**, o **Save Tools**, os módulos instalados, o atalho do **wMANdroid** e **Mais módulos**.
   - Deslize horizontal entre **Ferramentas**, **Módulos** e **Configurações**, layouts adaptados para retrato e paisagem, transições Shared Axis e telas de boas-vindas na primeira abertura.
 
 - **PKG Studio (incluído no app)**
@@ -57,6 +57,10 @@ Baixe o APK assinado mais recente em **[GitHub Releases](https://github.com/rora
   - Extraia, crie (a partir de pasta, árvore personalizada, reconstrução por IRD ou em lote) e divida/junte conjuntos `.iso.0+` e `.66600+`.
   - Converta e faça manutenção: CSO, CHD, mesclagem de BIN/CUE, patches PPF, ECM/CCD/MDS/PBP, playlists M3U, PSARC, MSELF e mais.
   - Renomeie imagens com as tags do **webMAN MOD** e exporte capas e arquivos auxiliares.
+
+- **Save Tools (incluído no app)**
+  - Consulte detalhes dos saves, crie e verifique backups em ZIP e restaure cópias locais ou pelo Console na rede local.
+  - Gerencie cartões de memória virtuais e edite cópias dos saves com o editor hexadecimal e a busca de valores.
 
 - **Conexão com o Console e envio seguro**
   - Encontra o Console com **webMAN MOD** na rede local ao abrir o app ou ao tocar em **Conectar** — nunca em segundo plano.
@@ -87,7 +91,6 @@ Baixe o APK assinado mais recente em **[GitHub Releases](https://github.com/rora
 
 ## Próximos passos
 
-- **Save Tools**: gerenciador de saves para fazer backup, restaurar, converter e editar saves de jogos, com backup e restauração no Console pelo Wi-Fi.
 - **Servir pacotes direto do celular**: enviar pacotes do celular para o Console pela rede Wi-Fi local.
 - **Mais módulos opcionais** no catálogo assinado.
 

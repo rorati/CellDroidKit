@@ -182,6 +182,28 @@ class TrademarkSafetyTest {
         }
         assertEquals(read("values"), read("values-pt-rBR"))
         assertEquals(read("values"), read("values-es"))
+        val mainKeys = read("values").keys
+        val saveToolsRes = ProjectSources.root.resolve("app/src/withSaveTools/res")
+        if (saveToolsRes.isDirectory) {
+            fun readSaveTools(folder: String): Map<String, List<String>> {
+                val xml = saveToolsRes.resolve("$folder/strings.xml")
+                if (!xml.isFile) return emptyMap()
+                val strings = parser.parse(xml).getElementsByTagName("string")
+                val formats = mutableMapOf<String, List<String>>()
+                for (index in 0 until strings.length) {
+                    val node = strings.item(index)
+                    val key = node.attributes.getNamedItem("name").nodeValue
+                    assertFalse("Chave duplicada em withSaveTools/$folder: $key", key in formats)
+                    assertFalse("Chave duplicada entre main e withSaveTools: $key", key in mainKeys)
+                    assertFalse("Marca proibida em withSaveTools/$folder:$key", forbiddenTrademarkRegex.containsMatchIn(node.textContent))
+                    formats[key] = placeholder.findAll(node.textContent).map { it.value }.sorted().toList()
+                }
+                return formats
+            }
+            val saveEn = readSaveTools("values")
+            assertEquals(saveEn, readSaveTools("values-pt-rBR"))
+            assertEquals(saveEn, readSaveTools("values-es"))
+        }
         val locales = parser.parse(res.resolve("xml/locales_config.xml")).getElementsByTagName("locale")
         val tags = (0 until locales.length).map { locales.item(it).attributes.getNamedItem("android:name").nodeValue }
         assertEquals(setOf("en", "pt-BR", "es"), tags.toSet())
@@ -263,6 +285,29 @@ class TrademarkSafetyTest {
         assertTrue("Diretório isotools ausente", isoToolsDir.isDirectory)
         isoToolsDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
             assertFalse("Termo proibido em ${file.name}", embutidoRegex.containsMatchIn(file.readText()))
+        }
+
+        val saveToolsRes = appDir.resolve("src/withSaveTools/res")
+        if (saveToolsRes.isDirectory) {
+            for (folder in listOf("values", "values-pt-rBR", "values-es")) {
+                val xml = saveToolsRes.resolve("$folder/strings.xml")
+                if (!xml.isFile) continue
+                val strings = parser.parse(xml).getElementsByTagName("string")
+                for (i in 0 until strings.length) {
+                    val node = strings.item(i)
+                    val key = node.attributes.getNamedItem("name").nodeValue
+                    val text = node.textContent
+                    assertFalse("Palavra proibida em withSaveTools/$folder:$key", embutidoRegex.containsMatchIn(key) || embutidoRegex.containsMatchIn(text))
+                    assertFalse("ISO não deve aparecer no Save Tools (withSaveTools/$folder:$key)", isoWordRegex.containsMatchIn(text))
+                    assertFalse("UserKeyVault não deve aparecer na UI (withSaveTools/$folder:$key)", text.contains("UserKeyVault", ignoreCase = true))
+                }
+            }
+        }
+        val saveToolsUiDir = appDir.resolve("src/withSaveTools/kotlin")
+        if (saveToolsUiDir.isDirectory) {
+            saveToolsUiDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { file ->
+                assertFalse("Termo proibido em ${file.name}", embutidoRegex.containsMatchIn(file.readText()))
+            }
         }
     }
 }

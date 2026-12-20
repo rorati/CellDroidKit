@@ -873,7 +873,9 @@ private fun GuidedParamRowEditor(
         readOnly = !row.editable,
         singleLine = true,
         isError = hasError,
-        label = { Text("${row.label} (${row.key})") },
+        label = {
+            Text(if (row.label.isBlank() || row.label == row.key) row.key else "${row.label} (${row.key})")
+        },
         supportingText = {
             if (hasError) {
                 Text(row.validationError.orEmpty(), color = MaterialTheme.colorScheme.error)
@@ -919,7 +921,8 @@ private fun TableParamRowEditor(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${row.valueType} · ${row.label}",
+                    text = if (row.label.isBlank() || row.label == row.key) row.valueType
+                    else "${row.valueType} · ${row.label}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

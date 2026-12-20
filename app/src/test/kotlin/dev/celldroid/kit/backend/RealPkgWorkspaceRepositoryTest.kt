@@ -218,7 +218,12 @@ class RealPkgWorkspaceRepositoryTest {
         assertEquals(1, checked.failureCount)
         val history = store.taskHistory.value.first()
         assertEquals(2 * first.length() + bad.length(), history.totalBytes)
-        assertEquals("2 com sucesso · 1 com falha", history.detail)
+        val expectedSummary = when (java.util.Locale.getDefault().language) {
+            "pt" -> "2 com sucesso · 1 com falha"
+            "es" -> "2 correctos · 1 con error"
+            else -> "2 succeeded · 1 failed"
+        }
+        assertEquals(expectedSummary, history.detail)
         val out = File(tmp.root, "convertidos")
         val result = repo.batchResignFolder(root, out, PkgOutputMode.FINALIZED_HAN)
         assertEquals(2, result.successCount)

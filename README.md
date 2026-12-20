@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.0.0" src="https://img.shields.io/badge/Release-v1.0.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.1.0" src="https://img.shields.io/badge/Release-v1.1.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Languages: EN / PT-BR / ES" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR%20%2F%20ES-0070D1?style=flat-square">
@@ -28,7 +28,7 @@
 
 ## Overview
 
-**CellDroidKit** is a clean, modular Android toolkit that brings package and disc-image tools, optional verified modules, and local Console integration together in one unified hub.
+**CellDroidKit** is a clean, modular Android toolkit that brings package, disc image, and save management tools, optional verified modules, and local Console integration together in one unified hub.
 
 Everything runs directly on your device with **Material 3 Expressive** visuals, smooth gesture navigation, and full English, Brazilian Portuguese, and Spanish support — no cloud accounts, no clutter, and no idle background activity.
 
@@ -43,7 +43,7 @@ Get the latest signed APK from **[GitHub Releases](https://github.com/rorati/Cel
 ## Highlights
 
 - **Unified Tools Hub**
-  - Quick-launch cards for **PKG Studio**, **ISO Tools**, installed modules, the **wMANdroid** companion shortcut, and **More modules**.
+  - Quick-launch cards for **PKG Studio**, **ISO Tools**, **Save Tools**, installed modules, the **wMANdroid** companion shortcut, and **More modules**.
   - Interactive horizontal swipe between **Tools**, **Modules**, and **Settings**, adaptive portrait/landscape layouts, Shared Axis transitions, and guided first-open welcome screens.
 
 - **PKG Studio (built-in)**
@@ -57,6 +57,10 @@ Get the latest signed APK from **[GitHub Releases](https://github.com/rorati/Cel
   - Extract, create (from a folder, a custom file tree, IRD rebuild, or in batch), and split/join `.iso.0+` and `.66600+` sets.
   - Convert and maintain images: CSO, CHD, BIN/CUE merge, PPF patching, ECM/CCD/MDS/PBP, M3U playlists, PSARC, MSELF, and more.
   - Rename images with **webMAN MOD** tags and export cover/sidecar files.
+
+- **Save Tools (built-in)**
+  - Inspect save details, create and verify ZIP backups, and restore copies locally or to a Console on your network.
+  - Manage virtual memory cards and edit copies of saves with the hex editor and value scanner.
 
 - **Console Connection & Safe Uploads**
   - Finds your **webMAN MOD** Console on the local network when the app opens or when you tap **Connect** — never in the background.
@@ -87,7 +91,6 @@ Get the latest signed APK from **[GitHub Releases](https://github.com/rorati/Cel
 
 ## Coming Next
 
-- **Save Tools**: a save data manager for backing up, restoring, converting, and editing game saves, with Console backup/restore over Wi-Fi.
 - **Direct Package Serving**: serve packages from your phone straight to your Console over local Wi-Fi.
 - **More optional modules** in the signed module catalog.
 

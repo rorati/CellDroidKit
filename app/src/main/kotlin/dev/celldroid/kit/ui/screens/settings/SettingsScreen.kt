@@ -103,6 +103,7 @@ fun SettingsScreen(
     onOpenPerformance: () -> Unit,
     onOpenKeys: () -> Unit = {},
     keyVaultStatus: UserKeyVaultStatus = UserKeyVaultStatus(),
+    saveKeysSummary: String? = null,
     onOpenAppUpdate: () -> Unit,
     onPickDefaultOutputDir: () -> Unit,
     onDefaultOutputDirChange: (String) -> Unit,
@@ -202,10 +203,13 @@ fun SettingsScreen(
             key = "user_keys",
             icon = Icons.Rounded.Key,
             title = stringResource(R.string.keys_screen_title),
-            subtitle = if (keyVaultStatus.hasKeys) {
-                stringResource(R.string.keys_settings_subtitle_loaded, keyVaultStatus.scetoolEntryCount, keyVaultStatus.curveCount)
-            } else {
-                stringResource(R.string.keys_settings_subtitle_empty)
+            subtitle = when {
+                keyVaultStatus.hasKeys && !saveKeysSummary.isNullOrBlank() ->
+                    "${stringResource(R.string.keys_settings_subtitle_loaded, keyVaultStatus.scetoolEntryCount, keyVaultStatus.curveCount)} · $saveKeysSummary"
+                keyVaultStatus.hasKeys ->
+                    stringResource(R.string.keys_settings_subtitle_loaded, keyVaultStatus.scetoolEntryCount, keyVaultStatus.curveCount)
+                !saveKeysSummary.isNullOrBlank() -> saveKeysSummary
+                else -> stringResource(R.string.keys_settings_subtitle_empty)
             },
             onClick = onOpenKeys,
         ),

@@ -8,7 +8,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionCode = 2
+val appVersionCode = 25
+val includeSaveTools = (findProperty("celldroid.includeSaveTools") as String?)?.toBooleanStrictOrNull() ?: true
 
 android {
     namespace = "dev.celldroid.kit"
@@ -62,14 +63,18 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
-        versionName = "1.0.0"
+        versionName = "1.1.0"
         resourceConfigurations += listOf("pt-rBR", "en", "es")
+        buildConfigField("Boolean", "INCLUDE_SAVE_TOOLS", includeSaveTools.toString())
         buildConfigField("String", "CDK_TRUSTED_PUBKEY_HEX", "\"$cdkTrustedPubKeyHex\"")
+        if (providers.gradleProperty("celldroid.splitApks").orNull != "true") ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
         vectorDrawables { useSupportLibrary = true }
     }
 
-    splits {
-        abi {
+    if (providers.gradleProperty("celldroid.splitApks").orNull == "true") {
+        splits.abi {
             isEnable = true
             reset()
             include("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -114,6 +119,22 @@ android {
         }
     }
 
+    sourceSets {
+        if (includeSaveTools) {
+            getByName("main") {
+                kotlin.srcDir("src/withSaveTools/kotlin")
+                res.srcDir("src/withSaveTools/res")
+            }
+            getByName("test") {
+                kotlin.srcDir("src/testWithSaveTools/kotlin")
+            }
+        } else {
+            getByName("main") {
+                kotlin.srcDir("src/withoutSaveTools/kotlin")
+            }
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -131,6 +152,7 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = false
+            excludes += "lib/x86/**"
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -150,22 +172,13 @@ android {
     }
 }
 
-androidComponents {
-    val abiCodes = mapOf("armeabi-v7a" to 1, "arm64-v8a" to 2, "x86_64" to 3)
-    onVariants { variant ->
-        variant.outputs.forEach { output ->
-            val abiFilter = output.filters
-                .find { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }
-                ?.identifier
-            output.versionCode.set(appVersionCode * 10 + (abiCodes[abiFilter] ?: 0))
-        }
-    }
-}
-
 dependencies {
     implementation(project(":module-api"))
     implementation(project(":core-runtime"))
     implementation(project(":core-pkg"))
+    if (includeSaveTools) {
+        implementation(project(":save-kit"))
+    }
     implementation(project(":native-crypto"))
     implementation(project(":iso-kit"))
 

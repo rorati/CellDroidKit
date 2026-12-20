@@ -26,6 +26,8 @@ import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.kit.ui.screens.isotools.IsoToolsController
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioController
+import dev.celldroid.kit.ui.screens.savetools.SaveToolsFeatureEntry
+import dev.celldroid.kit.ui.screens.savetools.createSaveToolsFeatureEntry
 import dev.celldroid.kit.update.AppUpdateClient
 import dev.celldroid.isokit.IsoKit
 import dev.celldroid.isokit.IsoKitConfig
@@ -240,6 +242,18 @@ class AppContainer(
             storageAccessManager = storageAccessManager,
             consoleConnectionManager = consoleConnectionManager,
             userKeyVault = userKeyVault,
+        )
+    }
+
+    val saveToolsFeature: SaveToolsFeatureEntry by lazy {
+        createSaveToolsFeatureEntry(
+            context = context.applicationContext,
+            scope = appScope,
+            preferencesStore = preferencesStore,
+            storageAccessManager = storageAccessManager,
+            consoleConnectionManager = consoleConnectionManager,
+            taskCoordinator = taskCoordinator,
+            cryptoProvider = cryptoProvider,
         )
     }
 

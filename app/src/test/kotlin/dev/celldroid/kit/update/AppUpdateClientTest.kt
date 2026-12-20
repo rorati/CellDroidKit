@@ -102,6 +102,39 @@ class AppUpdateClientTest {
     }
 
     @Test
+    fun checkForUpdateSelectsSingleUniversalApkAssetWhenNoAbiSuffixExists() {
+        val releaseJson = """
+            {
+              "tag_name": "v1.1.0",
+              "name": "CellDroidKit 1.1.0",
+              "body": "APK unico universal.",
+              "html_url": "https://github.com/rorati/CellDroidKit/releases/tag/v1.1.0",
+              "draft": false,
+              "assets": [
+                {
+                  "name": "celldroidkit-v1.1.0.apk",
+                  "size": 4096,
+                  "browser_download_url": "https://github.com/rorati/CellDroidKit/releases/download/v1.1.0/celldroidkit-v1.1.0.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+        val client = AppUpdateClient(
+            cacheDir = tmp.root,
+            transport = CdkHttpTransport {
+                CdkHttpResponse(
+                    code = HttpURLConnection.HTTP_OK,
+                    body = ByteArrayInputStream(releaseJson.toByteArray(Charsets.UTF_8)),
+                )
+            },
+        )
+        val result = client.checkForUpdate("1.0.0", "arm64-v8a")
+        assertTrue(result.hasUpdate)
+        assertEquals("celldroidkit-v1.1.0.apk", result.latestRelease?.apkAssetName)
+        assertEquals(4096L, result.latestRelease?.apkSizeBytes)
+    }
+
+    @Test
     fun checkForUpdateHandlesNotFoundAndDraftGracefully() {
         val notFoundClient = AppUpdateClient(
             cacheDir = tmp.root,

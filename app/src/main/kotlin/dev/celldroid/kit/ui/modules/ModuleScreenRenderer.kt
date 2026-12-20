@@ -12,9 +12,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Card
@@ -45,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import dev.celldroid.api.ModuleScreenSpec
 import dev.celldroid.api.UiAction
 import dev.celldroid.api.UiBanner
+import dev.celldroid.api.UiChipOption
 import dev.celldroid.api.UiNode
 import dev.celldroid.kit.R
 import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
@@ -69,8 +73,8 @@ fun ModuleScreenRenderer(
     val motionScheme = MaterialTheme.motionScheme
 
     LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(MdSpacing.md),
+        modifier = modifier.fillMaxSize().navigationBarsPadding().imePadding(),
+        contentPadding = PaddingValues(top = MdSpacing.md, bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(MdSpacing.md),
     ) {
         if (!spec.subtitle.isNullOrBlank()) {
@@ -79,7 +83,7 @@ fun ModuleScreenRenderer(
                     text = spec.subtitle.orEmpty(),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = expressiveItemModifier(),
+                    modifier = expressiveItemModifier().padding(horizontal = MdSpacing.md),
                 )
             }
         }
@@ -94,6 +98,7 @@ fun ModuleScreenRenderer(
                     ModuleStatusStrip(
                         isBusy = spec.isBusy,
                         statusMessage = spec.statusMessage,
+                        modifier = Modifier.padding(horizontal = MdSpacing.md),
                     )
                 }
             }
@@ -104,7 +109,7 @@ fun ModuleScreenRenderer(
                 ModuleBannerCard(
                     banner = banner,
                     onAction = onAction,
-                    modifier = expressiveItemModifier(),
+                    modifier = expressiveItemModifier().padding(horizontal = MdSpacing.md),
                 )
             }
         }
@@ -114,7 +119,7 @@ fun ModuleScreenRenderer(
                 ModulePrimaryActionsRow(
                     actions = spec.primaryActions,
                     onAction = onAction,
-                    modifier = expressiveItemModifier(),
+                    modifier = expressiveItemModifier().padding(horizontal = MdSpacing.md),
                 )
             }
         }
@@ -124,10 +129,16 @@ fun ModuleScreenRenderer(
             key = { index, node -> nodeStableKey(index, node) },
             contentType = { _, node -> node::class.simpleName ?: "ui_node" },
         ) { _, node ->
+            val edgeToEdgeChipRow = node is UiNode.ChipSelectorRow && !node.multiSelect && node.options.size >= 4
             ModuleUiNodeContent(
                 node = node,
                 onAction = onAction,
-                modifier = expressiveItemModifier(),
+                edgeToEdgeChips = edgeToEdgeChipRow,
+                modifier = if (edgeToEdgeChipRow) {
+                    expressiveItemModifier()
+                } else {
+                    expressiveItemModifier().padding(horizontal = MdSpacing.md)
+                },
             )
         }
     }
@@ -156,6 +167,7 @@ private fun nodeStableKey(index: Int, node: UiNode): String = when (node) {
 private fun ModuleStatusStrip(
     isBusy: Boolean,
     statusMessage: String?,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
         shape = PkgStudioShapes.medium,
@@ -164,7 +176,7 @@ private fun ModuleStatusStrip(
         } else {
             MaterialTheme.colorScheme.surfaceContainerHigh
         },
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .expressiveContentSize(),
     ) {
@@ -291,6 +303,7 @@ internal fun ModuleUiNodeContent(
     node: UiNode,
     onAction: (String, Map<String, String>) -> Unit,
     modifier: Modifier = Modifier,
+    edgeToEdgeChips: Boolean = false,
 ) {
     when (node) {
         is UiNode.SectionHeader -> {
@@ -447,7 +460,7 @@ internal fun ModuleUiNodeContent(
                     ModuleUiActionButton(
                         action = action,
                         onAction = onAction,
-                        primary = index == 0 && !action.destructive,
+                        primary = index == 0 && !action.destructive && action.payload["style"] != "secondary",
                     )
                 }
             }
@@ -549,6 +562,7 @@ internal fun ModuleUiNodeContent(
                         text = node.label,
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = if (edgeToEdgeChips) Modifier.padding(horizontal = MdSpacing.md) else Modifier,
                     )
                 }
                 if (!node.multiSelect && node.options.size in 2..3) {
@@ -586,32 +600,43 @@ internal fun ModuleUiNodeContent(
                         }
                     }
                 } else {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                        verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
-                    ) {
-                        node.options.forEach { option ->
-                            val isSelected = option.id in localSelected
-                            FilterChip(
-                                selected = isSelected,
-                                onClick = {
-                                    val updated = if (node.multiSelect) {
-                                        if (isSelected) localSelected - option.id else localSelected + option.id
-                                    } else {
-                                        setOf(option.id)
-                                    }
-                                    localSelected = updated
-                                    onAction(
-                                        node.actionId,
-                                        mapOf(
-                                            "id" to node.id,
-                                            "optionId" to option.id,
-                                            "selected" to updated.joinToString(","),
-                                        ),
-                                    )
-                                },
-                                label = { Text(option.label) },
-                            )
+                    val chip: @Composable (UiChipOption) -> Unit = { option ->
+                        val isSelected = option.id in localSelected
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                val updated = if (node.multiSelect) {
+                                    if (isSelected) localSelected - option.id else localSelected + option.id
+                                } else {
+                                    setOf(option.id)
+                                }
+                                localSelected = updated
+                                onAction(
+                                    node.actionId,
+                                    mapOf(
+                                        "id" to node.id,
+                                        "optionId" to option.id,
+                                        "selected" to updated.joinToString(","),
+                                    ),
+                                )
+                            },
+                            label = { Text(option.label) },
+                        )
+                    }
+                    if (!node.multiSelect && node.options.size >= 4) {
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            contentPadding = if (edgeToEdgeChips) PaddingValues(horizontal = MdSpacing.md) else PaddingValues(),
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                        ) {
+                            itemsIndexed(node.options) { _, option -> chip(option) }
+                        }
+                    } else {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                        ) {
+                            node.options.forEach { chip(it) }
                         }
                     }
                 }

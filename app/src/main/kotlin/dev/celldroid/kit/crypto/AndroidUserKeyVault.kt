@@ -3,8 +3,10 @@ package dev.celldroid.kit.crypto
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import dev.celldroid.core.crypto.BinaryKeyBundleParser
 import dev.celldroid.core.crypto.KeyParseErrorKind
 import dev.celldroid.core.crypto.KeyParseException
+import dev.celldroid.core.crypto.KeyVaultCorruptedException
 import dev.celldroid.core.crypto.ScetoolKeyParser
 import dev.celldroid.core.crypto.UserKeySet
 import dev.celldroid.core.crypto.UserKeyVault
@@ -82,12 +84,42 @@ class AndroidUserKeyVault(
         var curvesBytes: ByteArray? = null
         var plain: ByteArray? = null
         var encrypted: ByteArray? = null
-        try {
+        return try {
             if (vaultFile.isFile && existing == null) {
-                throw IllegalStateException(context.getString(R.string.keys_error_vault_corrupted))
+                throw KeyVaultCorruptedException(context.getString(R.string.keys_error_vault_corrupted))
             }
             val incoming = ScetoolKeyParser.parse(rawText, curvesText).also { parsed = it }
-            val combined = mergeWithExisting(existing, incoming, curvesText).also { merged = it }
+            saveMergedLocked(existing, incoming, curvesText)
+        } finally {
+            existing?.clear()
+            parsed?.clear()
+        }
+    }
+
+    override fun saveKeySet(incoming: UserKeySet): UserKeyVaultStatus = synchronized(lock) {
+        val existing = load()
+        try {
+            if (vaultFile.isFile && existing == null) {
+                throw KeyVaultCorruptedException(context.getString(R.string.keys_error_vault_corrupted))
+            }
+            saveMergedLocked(existing, incoming, newCurvesText = null)
+        } finally {
+            existing?.clear()
+        }
+    }
+
+    private fun saveMergedLocked(
+        existing: UserKeySet?,
+        incoming: UserKeySet,
+        newCurvesText: String?,
+    ): UserKeyVaultStatus {
+        var merged: UserKeySet? = null
+        var keysBytes: ByteArray? = null
+        var curvesBytes: ByteArray? = null
+        var plain: ByteArray? = null
+        var encrypted: ByteArray? = null
+        try {
+            val combined = mergeWithExisting(existing, incoming, newCurvesText).also { merged = it }
             val (serializedKeys, serializedCurves) = serializeAndValidateMerged(
                 merged = combined,
                 keysTooLargeMsg = context.getString(R.string.keys_error_parse_keys_too_large),
@@ -128,8 +160,6 @@ class AndroidUserKeyVault(
             curvesBytes?.fill(0)
             plain?.fill(0)
             encrypted?.fill(0)
-            existing?.clear()
-            parsed?.clear()
             merged?.clear()
         }
     }
@@ -207,30 +237,34 @@ class AndroidUserKeyVault(
             newCurvesText: String?,
         ): UserKeySet {
             val mergedEntries = LinkedHashMap<String, dev.celldroid.core.crypto.ScetoolKeyEntry>()
-            existing?.scetoolKeys?.forEach { mergedEntries[it.name] = it.deepCopy() }
-            incoming.scetoolKeys.forEach { mergedEntries[it.name] = it.deepCopy() }
+            existing?.scetoolKeys?.forEach { mergedEntries.put(it.name, it.deepCopy())?.clear() }
+            incoming.scetoolKeys.forEach { mergedEntries.put(it.name, it.deepCopy())?.clear() }
 
             val mergedCurves = LinkedHashMap<Int, dev.celldroid.core.crypto.EcCurveParams>()
-            existing?.curves?.forEach { (k, v) -> mergedCurves[k] = v.deepCopy() }
+            existing?.curves?.forEach { (k, v) -> mergedCurves.put(k, v.deepCopy())?.clear() }
             if (!newCurvesText.isNullOrBlank() || incoming.curves.isNotEmpty()) {
-                incoming.curves.forEach { (k, v) -> mergedCurves[k] = v.deepCopy() }
+                incoming.curves.forEach { (k, v) -> mergedCurves.put(k, v.deepCopy())?.clear() }
             }
 
             val mergedNpdrm = LinkedHashMap<String, ByteArray>()
-            existing?.npdrmKeys?.forEach { (k, v) -> mergedNpdrm[k] = v.clone() }
-            incoming.npdrmKeys.forEach { (k, v) -> mergedNpdrm[k] = v.clone() }
+            existing?.npdrmKeys?.forEach { (k, v) -> mergedNpdrm.put(k, v.clone())?.fill(0) }
+            incoming.npdrmKeys.forEach { (k, v) -> mergedNpdrm.put(k, v.clone())?.fill(0) }
 
             val mergedKlics = LinkedHashMap<String, ByteArray>()
-            existing?.klics?.forEach { (k, v) -> mergedKlics[k] = v.clone() }
-            incoming.klics.forEach { (k, v) -> mergedKlics[k] = v.clone() }
+            existing?.klics?.forEach { (k, v) -> mergedKlics.put(k, v.clone())?.fill(0) }
+            incoming.klics.forEach { (k, v) -> mergedKlics.put(k, v.clone())?.fill(0) }
 
             val mergedRaps = LinkedHashMap<String, ByteArray>()
-            existing?.rapFiles?.forEach { (k, v) -> mergedRaps[k] = v.clone() }
-            incoming.rapFiles.forEach { (k, v) -> mergedRaps[k] = v.clone() }
+            existing?.rapFiles?.forEach { (k, v) -> mergedRaps.put(k, v.clone())?.fill(0) }
+            incoming.rapFiles.forEach { (k, v) -> mergedRaps.put(k, v.clone())?.fill(0) }
+
+            val sanitizedEntries = mergedEntries.values.map { entry ->
+                BinaryKeyBundleParser.sanitizeEntryPrivateKey(entry, mergedCurves)
+            }
 
             val mergedIdps = incoming.idps?.clone() ?: existing?.idps?.clone()
             return UserKeySet(
-                scetoolKeys = mergedEntries.values.toList(),
+                scetoolKeys = sanitizedEntries,
                 curves = mergedCurves,
                 npdrmKeys = mergedNpdrm,
                 klics = mergedKlics,

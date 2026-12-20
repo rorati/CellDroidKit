@@ -230,10 +230,14 @@ data class UserKeyVaultStatus(
     val corrupted: Boolean = false,
 )
 
+/** Exceção tipada quando o cofre local de chaves está corrompido ou ilegível. */
+class KeyVaultCorruptedException(message: String) : IllegalStateException(message)
+
 /** Contrato de armazenamento seguro para chaves fornecidas pelo usuário. */
 interface UserKeyVault {
     fun status(): UserKeyVaultStatus
     fun load(): UserKeySet?
     fun saveRawPayload(rawText: String, curvesText: String? = null): UserKeyVaultStatus
+    fun saveKeySet(incoming: UserKeySet): UserKeyVaultStatus
     fun clear()
 }

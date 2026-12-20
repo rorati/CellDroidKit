@@ -16,6 +16,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -398,6 +399,600 @@ class ConsoleFtpClientTest {
         }
     }
 
+    @Test
+    fun blockingPasvAcceptWithEpsv202FallbackWorksForMlsdAndRetrWithMaxBytes() = runBlocking {
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/home",
+            "/dev_hdd0/home/00000001",
+            "/dev_hdd0/home/00000001/savedata",
+            "/dev_hdd0/home/00000001/savedata/BLES00001-SAVE",
+        )
+        FakeLoopbackFtpServer(
+            supportEpsv = false,
+            epsvReplyCode = 202,
+            blockAcceptInPasv = true,
+            existingDirs = dirs,
+        ).use { server ->
+            val sfoBytes = ByteArray(1_024) { ((it * 19 + 5) and 0xFF).toByte() }
+            val dataBytes = ByteArray(90_000) { ((it * 7) and 0xFF).toByte() }
+            server.storedFiles["/dev_hdd0/home/00000001/savedata/BLES00001-SAVE/PARAM.SFO"] = sfoBytes
+            server.storedFiles["/dev_hdd0/home/00000001/savedata/BLES00001-SAVE/USR-DATA"] = dataBytes
+
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+            val listed = client.listDirectory(config, "/dev_hdd0/home/00000001/savedata/BLES00001-SAVE")
+
+            assertEquals(setOf("PARAM.SFO", "USR-DATA"), listed.map { it.name }.toSet())
+            val sfoEntry = listed.first { it.name == "PARAM.SFO" }
+            assertFalse(sfoEntry.isDirectory)
+            assertEquals(sfoBytes.size.toLong(), sfoEntry.sizeBytes)
+            assertEquals(1797689880L, sfoEntry.modifiedEpochSec)
+            assertTrue(server.commands.contains("EPSV"))
+            assertTrue(server.commands.contains("PASV"))
+            assertTrue(server.commands.contains("MLSD"))
+
+            // Baixa via RETR validando progresso e integridade binária sob accept() bloqueante no PASV.
+            val out = ByteArrayOutputStream()
+            val retrProgress = mutableListOf<FtpProgress>()
+            val downloadedCount = client.downloadFile(
+                config = config,
+                remotePath = "/dev_hdd0/home/00000001/savedata/BLES00001-SAVE/USR-DATA",
+                outputStream = out,
+                maxBytes = 100_000L,
+                onProgress = { retrProgress += it },
+            )
+            assertEquals(dataBytes.size.toLong(), downloadedCount)
+            assertArrayEquals(dataBytes, out.toByteArray())
+            assertTrue(retrProgress.isNotEmpty())
+            assertEquals(dataBytes.size.toLong(), retrProgress.last().bytesSent)
+
+            // Confirma que o servidor aceitou o socket TCP de dados DENTRO do handler PASV antes de MLSD/RETR.
+            assertTrue(server.pasvBlockingAcceptCount.get() >= 2)
+
+            // Rejeita arquivo maior que maxBytes com TOO_LARGE.
+            assertFtpError(FtpErrorCode.TOO_LARGE) {
+                client.downloadBytes(
+                    config = config,
+                    remotePath = "/dev_hdd0/home/00000001/savedata/BLES00001-SAVE/USR-DATA",
+                    maxBytes = 1_024L,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun listDirectoryFallsBackCleanlyToListWhenMlsdReturns502() = runBlocking {
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/savedata",
+            "/dev_hdd0/savedata/vmc",
+            "/dev_hdd0/savedata/vmc/SUBDIR",
+        )
+        FakeLoopbackFtpServer(
+            supportEpsv = false,
+            epsvReplyCode = 202,
+            blockAcceptInPasv = true,
+            supportMlsd = false,
+            existingDirs = dirs,
+        ).use { server ->
+            server.storedFiles["/dev_hdd0/savedata/vmc/CARD1.VM1"] = ByteArray(131_072) { 0x11.toByte() }
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+
+            val entries = client.listRemoteVmcs(config)
+            assertEquals(listOf("CARD1.VM1", "SUBDIR"), entries.map { it.name })
+            assertFalse(entries.first { it.name == "CARD1.VM1" }.isDirectory)
+            assertEquals(131_072L, entries.first { it.name == "CARD1.VM1" }.sizeBytes)
+            assertTrue(entries.first { it.name == "SUBDIR" }.isDirectory)
+            assertTrue(server.commands.contains("MLSD"))
+            assertTrue(server.commands.contains("LIST"))
+        }
+    }
+
+    @Test
+    fun allowlistStrictlyBlocksDevBlindDevFlashAndRequiresOptInForXRegistryReadOnly() = runBlocking {
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_flash2",
+            "/dev_flash2/etc",
+        )
+        FakeLoopbackFtpServer(
+            blockAcceptInPasv = true,
+            existingDirs = dirs,
+        ).use { server ->
+            val xRegPayload = "XREG_FAKE_HEADER".encodeToByteArray()
+            server.storedFiles[ConsoleFtpClient.XREGISTRY_REMOTE_PATH] = xRegPayload
+
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+
+            val forbiddenPaths = listOf(
+                "/dev_blind",
+                "/dev_blind/vsh/module/sys.sprx",
+                "/dev_flash/vsh/etc/version.txt",
+                "/dev_flash2/etc/other.sys",
+                "/dev_flash3/data",
+                "/dev_rewrite/vsh",
+                "/dev_usb000/SAVEDATA",
+                "/dev_hdd0/vsh/task.dat",
+                "/dev_hdd0/game/TEST00001",
+                "/dev_hdd0/home/not8digits/savedata",
+            )
+            for (forbidden in forbiddenPaths) {
+                assertFtpError(FtpErrorCode.ACCESS_DENIED_PATH) {
+                    client.listDirectory(config, forbidden)
+                }
+                assertFtpError(FtpErrorCode.ACCESS_DENIED_PATH) {
+                    client.downloadBytes(config.copy(allowXRegistryRead = true), forbidden)
+                }
+            }
+
+            // Sem opt-in explícito, até xRegistry.sys é bloqueado.
+            assertFtpError(FtpErrorCode.ACCESS_DENIED_PATH) {
+                client.downloadBytes(config, ConsoleFtpClient.XREGISTRY_REMOTE_PATH)
+            }
+
+            // Com opt-in explícito de leitura, xRegistry.sys é lido; mas escrita permanece bloqueada.
+            assertArrayEquals(xRegPayload, client.downloadXRegistrySys(config))
+            assertFtpError(FtpErrorCode.ACCESS_DENIED_PATH) {
+                client.uploadFiles(
+                    config = config.copy(remoteDir = "/dev_flash2/etc", allowXRegistryRead = true),
+                    files = listOf(FtpUploadItem("xRegistry.sys", 4L) { ByteArrayInputStream(ByteArray(4)) }),
+                )
+            }
+
+            // restoreDirectoryStaged nunca aceita mover a raiz do usuário ou a pasta inteira savedata.
+            assertFtpError(FtpErrorCode.ACCESS_DENIED_PATH) {
+                client.restoreDirectoryStaged(
+                    config = config,
+                    remoteTargetDir = "/dev_hdd0/home/00000001/savedata",
+                    files = listOf(FtpRestoreItem("PARAM.SFO", 4L) { ByteArrayInputStream(ByteArray(4)) }),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun listConsoleUsersAndListRemoteSavesReadUsernamesAndAllSaveCategories() = runBlocking {
+        val portableFolder = RemoteSaveCategory.PORTABLE.folderName
+        val classic2Folder = RemoteSaveCategory.CLASSIC_2.folderName
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/home",
+            "/dev_hdd0/home/00000001",
+            "/dev_hdd0/home/00000001/savedata",
+            "/dev_hdd0/home/00000001/savedata/BCES00100-AUTO",
+            "/dev_hdd0/home/00000001/$portableFolder",
+            "/dev_hdd0/home/00000001/$portableFolder/ULUS10001DATA00",
+            "/dev_hdd0/home/00000001/minis_savedata",
+            "/dev_hdd0/home/00000001/minis_savedata/NPUZ00010SAVE",
+            "/dev_hdd0/home/00000001/$classic2Folder",
+            "/dev_hdd0/home/00000001/$classic2Folder/SLUS20001",
+            "/dev_hdd0/home/00000002",
+            "/dev_hdd0/home/temp_ignored",
+        )
+        FakeLoopbackFtpServer(
+            epsvReplyCode = 202,
+            blockAcceptInPasv = true,
+            existingDirs = dirs,
+        ).use { server ->
+            server.storedFiles["/dev_hdd0/home/00000001/localusername"] = " Jogador Principal\u0000\n".encodeToByteArray()
+
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+
+            val users = client.listConsoleUsers(config)
+            assertEquals(2, users.size)
+            assertEquals("00000001", users[0].userId8)
+            assertEquals("Jogador Principal", users[0].localUsername)
+            assertEquals("00000002", users[1].userId8)
+            assertEquals("00000002", users[1].localUsername)
+
+            val saves = client.listRemoteSaves(config, "00000001")
+            assertEquals(4, saves.size)
+            assertEquals(
+                listOf(
+                    RemoteSaveCategory.CONSOLE to "BCES00100-AUTO",
+                    RemoteSaveCategory.PORTABLE to "ULUS10001DATA00",
+                    RemoteSaveCategory.PORTABLE_MINIS to "NPUZ00010SAVE",
+                    RemoteSaveCategory.CLASSIC_2 to "SLUS20001",
+                ),
+                saves.map { it.category to it.folderName },
+            )
+        }
+    }
+
+    @Test
+    fun restoreDirectoryStagedAvoidsWebmanUnlockSavedataCorruptionVerifiesSizeAndCleansBackup() = runBlocking {
+        val targetDir = "/dev_hdd0/home/00000001/savedata/BLES00500-SLOT1"
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/tmp",
+            "/dev_hdd0/home",
+            "/dev_hdd0/home/00000001",
+            "/dev_hdd0/home/00000001/savedata",
+            targetDir,
+            "$targetDir/NESTED",
+        )
+        FakeLoopbackFtpServer(
+            epsvReplyCode = 202,
+            blockAcceptInPasv = true,
+            simulateWebmanUnlockSavedata = true,
+            existingDirs = dirs,
+        ).use { server ->
+            // Pré-popula arquivos antigos no destino (que serão movidos para cdk_bak_ e depois limpos via DELE + RMD).
+            server.storedFiles["$targetDir/PARAM.SFO"] = "OLD_SFO".encodeToByteArray()
+            server.storedFiles["$targetDir/OLD_ONLY.BIN"] = byteArrayOf(9, 9, 9)
+            server.storedFiles["$targetDir/NESTED/LEGACY.DAT"] = byteArrayOf(8, 8)
+
+            val signedSfo = ByteArray(512) { idx -> (0xA5 xor (idx and 0xFF)).toByte() }
+            val signedPfd = ByteArray(32_768) { idx -> ((idx * 13 + 3) and 0xFF).toByte() }
+            val nestedPayload = "SUB_SAVE_PAYLOAD".encodeToByteArray()
+
+            // Confirma que tanto uploadFiles (via .cdk_tmp_ + RNFR/RNTO) quanto restoreDirectoryStaged evitam STOR direto em PARAM.SFO.
+            val directControlClient = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+            directControlClient.uploadFiles(
+                config = config.copy(remoteDir = "$targetDir/NESTED", overwriteExisting = true),
+                files = listOf(FtpUploadItem("PARAM.SFO", signedSfo.size.toLong()) { ByteArrayInputStream(signedSfo) }),
+            )
+            assertArrayEquals(
+                "uploadFiles com nome temporário também deve evitar a mutação STOR direta de unlock_savedata",
+                signedSfo,
+                server.storedFiles["$targetDir/NESTED/PARAM.SFO"],
+            )
+
+            // Agora executa restoreDirectoryStaged via /dev_hdd0/tmp/cdk_stg_<id> -> RNFR/RNTO.
+            val phases = mutableListOf<FtpRestorePhase>()
+            val result = directControlClient.restoreDirectoryStaged(
+                config = config,
+                remoteTargetDir = targetDir,
+                stagingId = "stg_ok_0001",
+                files = listOf(
+                    FtpRestoreItem(
+                        relativePath = "PARAM.SFO",
+                        sizeBytes = signedSfo.size.toLong(),
+                        modifiedEpochSec = 1_766_164_680L,
+                        openInputStream = { ByteArrayInputStream(signedSfo) },
+                    ),
+                    FtpRestoreItem(
+                        relativePath = "PARAM.PFD",
+                        sizeBytes = signedPfd.size.toLong(),
+                        modifiedEpochSec = 1_766_164_680L,
+                        openInputStream = { ByteArrayInputStream(signedPfd) },
+                    ),
+                    FtpRestoreItem(
+                        relativePath = "SUB/DATA.BIN",
+                        sizeBytes = nestedPayload.size.toLong(),
+                        modifiedEpochSec = 1_766_164_680L,
+                        openInputStream = { ByteArrayInputStream(nestedPayload) },
+                    ),
+                ),
+                onPhaseChanged = { phases += it },
+            )
+
+            assertTrue(result.hadExistingTarget)
+            assertTrue(result.backupCleanedUp)
+            assertEquals(3, result.mfmtAppliedCount)
+            assertEquals(FtpRestorePhase.COMPLETED, result.phaseReached)
+            assertTrue(phases.contains(FtpRestorePhase.STAGING_VERIFIED))
+            assertTrue(phases.contains(FtpRestorePhase.TARGET_MOVED_TO_BACKUP))
+            assertTrue(phases.contains(FtpRestorePhase.STAGING_PROMOTED))
+            assertTrue(phases.contains(FtpRestorePhase.CLEANED_UP))
+
+            // PARAM.SFO permanece 100% íntegro (hash PFD preservado) porque o STOR ocorreu em /dev_hdd0/tmp/cdk_stg_*.
+            assertArrayEquals(signedSfo, server.storedFiles["$targetDir/PARAM.SFO"])
+            assertArrayEquals(signedPfd, server.storedFiles["$targetDir/PARAM.PFD"])
+            assertArrayEquals(nestedPayload, server.storedFiles["$targetDir/SUB/DATA.BIN"])
+            assertFalse(server.storedFiles.containsKey("$targetDir/OLD_ONLY.BIN"))
+            assertFalse(server.storedFiles.containsKey("$targetDir/NESTED/LEGACY.DAT"))
+
+            // Nenhum resíduo de staging ou backup em /dev_hdd0/tmp.
+            assertTrue(server.storedFiles.keys.none { it.startsWith("/dev_hdd0/tmp/cdk_") })
+            assertTrue(server.existingDirs.none { it.startsWith("/dev_hdd0/tmp/cdk_") })
+        }
+    }
+
+    @Test fun lostBackupReplyRestoresDirectoryOnFreshSession() = runBlocking {
+        val dir = "/dev_hdd0/home/00000001/savedata/SLOT"
+        FakeLoopbackFtpServer(dropBackupReply = true).use { server ->
+            server.existingDirs += dir
+            server.storedFiles["$dir/data"] = byteArrayOf(9)
+            val config = FtpTargetConfig("127.0.0.1", port = server.port)
+            val failure = runCatching {
+                ConsoleFtpClient().restoreDirectoryStaged(config, dir,
+                    listOf(FtpRestoreItem("data", 1L) { byteArrayOf(1).inputStream() }))
+            }.exceptionOrNull() as ConsoleFtpException
+            assertEquals(FtpRestorePhase.ROLLED_BACK, failure.phaseReached)
+            assertTrue(server.commands.count { it.startsWith("USER ") } >= 2)
+            assertArrayEquals(byteArrayOf(9), server.storedFiles["$dir/data"])
+            assertTrue(server.existingDirs.none { it.startsWith("/dev_hdd0/tmp/cdk_") })
+        }
+    }
+
+    @Test fun cancelledAfterBackupRestoresFile() = checkInterruptedOverwrite(cancel = true)
+
+    @Test fun lostBackupReplyRestoresFile() = checkInterruptedOverwrite(cancel = false)
+
+    private fun checkInterruptedOverwrite(cancel: Boolean) = runBlocking {
+        val moved = CountDownLatch(1)
+        FakeLoopbackFtpServer(
+            refuseRntoOverExisting = true, dropBackupReply = !cancel,
+            pauseAfterBackup = if (cancel) moved else null,
+        ).use { server ->
+            val target = "/dev_hdd0/game.iso"
+            server.storedFiles[target] = byteArrayOf(7)
+            val config = FtpTargetConfig("127.0.0.1", port = server.port, remoteDir = "/dev_hdd0", overwriteExisting = true)
+            var failure: Throwable? = null
+            val job = launch(Dispatchers.IO) {
+                failure = runCatching {
+                    ConsoleFtpClient().uploadFiles(config, listOf(FtpUploadItem("game.iso", 1L) {
+                        byteArrayOf(1).inputStream()
+                    }))
+                }.exceptionOrNull()
+            }
+            if (cancel) {
+                assertTrue(moved.await(5, TimeUnit.SECONDS))
+                job.cancel()
+            }
+            withTimeout(5000) { job.join() }
+            if (cancel) assertTrue(failure is CancellationException)
+            else assertEquals(FtpErrorCode.PROTOCOL_ERROR, (failure as ConsoleFtpException).code)
+            assertTrue(server.commands.count { it.startsWith("USER ") } >= 2)
+            assertArrayEquals(byteArrayOf(7), server.storedFiles[target])
+            assertEquals(setOf(target), server.storedFiles.keys)
+        }
+    }
+
+    @Test fun ambiguous550RequiresParentListingAndBlocksUnsafeUploads() = runBlocking {
+        val dir = "/dev_hdd0/home/00000001"
+        val client = ConsoleFtpClient()
+        val cases = listOf(
+            Triple("550 Permission denied", false, RemoteTargetExistence.UNKNOWN),
+            Triple("550 File Error", true, RemoteTargetExistence.UNKNOWN),
+            Triple("550 File Error \"$dir/data\"", false, RemoteTargetExistence.NOT_FOUND),
+        )
+        for ((message, present, expected) in cases) {
+            val absent = expected == RemoteTargetExistence.NOT_FOUND
+            FakeLoopbackFtpServer(probeError = message, supportMlsd = !present).use { server ->
+                server.existingDirs += dir
+                if (present) {
+                    server.existingDirs += "$dir/child"
+                    server.storedFiles["$dir/data"] = byteArrayOf(7)
+                }
+                val config = FtpTargetConfig("127.0.0.1", port = server.port, remoteDir = dir)
+                assertEquals(expected, client.probeRemoteDirectoryExistence(config, "$dir/child"))
+                assertEquals(expected, client.probeRemoteFileExistence(config, dir, "data"))
+                if (!absent) {
+                    for (overwrite in listOf(false, true)) {
+                        assertFtpError(if (overwrite) FtpErrorCode.PROTOCOL_ERROR else FtpErrorCode.TRANSFER_FAILED) {
+                            client.uploadFiles(config.copy(overwriteExisting = overwrite),
+                                listOf(FtpUploadItem("data", 1L) { byteArrayOf(1).inputStream() }))
+                        }
+                    }
+                    assertTrue(server.commands.none { it.startsWith("STOR ") || it.startsWith("RNFR ") })
+                }
+                assertEquals(present || absent, "MLSD" in server.commands)
+            }
+        }
+    }
+
+    @Test fun partialOrUnrecognizedListCannotConfirmAbsenceOn550() = runBlocking {
+        val dir = "/dev_hdd0/home/00000001"
+        val client = ConsoleFtpClient()
+        FakeLoopbackFtpServer(
+            probeError = "550 File Error \"$dir/data\"",
+            supportMlsd = true,
+            customMlsdLines = listOf("error=550 data unavailable"),
+        ).use { server ->
+            server.existingDirs += dir
+            val config = FtpTargetConfig("127.0.0.1", port = server.port, remoteDir = dir)
+            assertEquals(RemoteTargetExistence.UNKNOWN, client.probeRemoteFileExistence(config, dir, "data"))
+            assertFtpError(FtpErrorCode.TRANSFER_FAILED) {
+                client.uploadFiles(
+                    config.copy(overwriteExisting = false),
+                    listOf(FtpUploadItem("data", 1L) { byteArrayOf(1).inputStream() }),
+                )
+            }
+            assertTrue(server.commands.none { it.startsWith("STOR ") || it.startsWith("RNFR ") })
+        }
+        FakeLoopbackFtpServer(
+            probeError = "550 File Error \"$dir/data\"",
+            supportMlsd = false,
+            customListLines = listOf(
+                "total 4",
+                "drwxrwxrwx 1 root  root              0 Dec 19 14:18 .",
+                "drwxrwxrwx 1 root  root              0 Dec 19 14:18 ..",
+                "UNRECOGNIZED_FORMAT_ENTRY data 2026-12-19",
+            ),
+        ).use { server ->
+            server.existingDirs += dir
+            val config = FtpTargetConfig("127.0.0.1", port = server.port, remoteDir = dir)
+            assertEquals(RemoteTargetExistence.UNKNOWN, client.probeRemoteFileExistence(config, dir, "data"))
+            assertEquals(RemoteTargetExistence.UNKNOWN, client.probeRemoteDirectoryExistence(config, "$dir/child"))
+            assertFtpError(FtpErrorCode.TRANSFER_FAILED) {
+                client.uploadFiles(
+                    config.copy(overwriteExisting = false),
+                    listOf(FtpUploadItem("data", 1L) { byteArrayOf(1).inputStream() }),
+                )
+            }
+            assertTrue(server.commands.none { it.startsWith("STOR ") || it.startsWith("RNFR ") })
+        }
+        FakeLoopbackFtpServer(
+            probeError = "550 File Error \"$dir/data\"",
+            supportMlsd = false,
+            customListLines = listOf(
+                "total 4",
+                "drwxrwxrwx 1 root  root              0 Dec 19 14:18 .",
+                "drwxrwxrwx 1 root  root              0 Dec 19 14:18 ..",
+                "-rw-rw-rw- 1 root  root              7 Dec 19 14:18 OTHER.BIN",
+            ),
+        ).use { server ->
+            server.existingDirs += dir
+            val config = FtpTargetConfig("127.0.0.1", port = server.port, remoteDir = dir)
+            assertEquals(RemoteTargetExistence.NOT_FOUND, client.probeRemoteFileExistence(config, dir, "data"))
+        }
+    }
+
+    @Test fun probesDistinguishMissingFromProtocolFailure() = runBlocking {
+        val client = ConsoleFtpClient()
+        val dir = "/dev_hdd0/home/00000001"
+        FakeLoopbackFtpServer().use { server ->
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+            server.existingDirs += dir
+            server.storedFiles["$dir/data"] = byteArrayOf(1)
+            assertEquals(RemoteTargetExistence.EXISTS, client.probeRemoteDirectoryExistence(config, dir))
+            assertEquals(RemoteTargetExistence.NOT_FOUND, client.probeRemoteDirectoryExistence(config, "$dir/absent"))
+            assertEquals(RemoteTargetExistence.EXISTS, client.probeRemoteFileExistence(config, dir, "data"))
+            assertEquals(RemoteTargetExistence.NOT_FOUND, client.probeRemoteFileExistence(config, dir, "absent"))
+            server.rejectProbes = true
+            assertEquals(RemoteTargetExistence.UNKNOWN, client.probeRemoteDirectoryExistence(config, dir))
+            assertEquals(RemoteTargetExistence.UNKNOWN, client.probeRemoteFileExistence(config, dir, "data"))
+        }
+    }
+
+    @Test fun lostControlConnectionDuringPromotionRestoresBackup() = runBlocking {
+        val dir = "/dev_hdd0/home/00000001/savedata/SLOT"
+        for (stall in listOf(false, true)) {
+            FakeLoopbackFtpServer(disconnectOnPromotion = !stall, stallOnPromotion = stall).use { server ->
+                server.existingDirs += dir
+                server.storedFiles["$dir/data"] = byteArrayOf(9)
+                val config = FtpTargetConfig(host = "127.0.0.1", port = server.port, readTimeoutMs = 1000)
+                val failure = runCatching {
+                    ConsoleFtpClient().restoreDirectoryStaged(config, dir,
+                        listOf(FtpRestoreItem("data", 1L) { ByteArrayInputStream(byteArrayOf(1)) }))
+                }.exceptionOrNull() as ConsoleFtpException
+                assertEquals(FtpRestorePhase.ROLLED_BACK, failure.phaseReached)
+                assertEquals(if (stall) FtpErrorCode.TIMEOUT else FtpErrorCode.PROTOCOL_ERROR, failure.code)
+                assertArrayEquals(byteArrayOf(9), server.storedFiles["$dir/data"])
+                assertTrue(server.commands.count { it.startsWith("USER ") } >= 2)
+            }
+        }
+    }
+
+    @Test fun reconnectsAfterMidSwapIoAndTimeout() = runBlocking {
+        val dir = "/dev_hdd0/home/00000001/savedata/SLOT"
+        for (failure in listOf(java.io.IOException(), java.net.SocketTimeoutException(), CancellationException())) {
+            FakeLoopbackFtpServer().use { server ->
+                val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+                server.existingDirs += dir
+                server.storedFiles["$dir/data"] = byteArrayOf(9)
+                val phases = mutableListOf<FtpRestorePhase>()
+                val result = runCatching {
+                    ConsoleFtpClient().restoreDirectoryStaged(config, dir,
+                        listOf(FtpRestoreItem("data", 1L) { ByteArrayInputStream(byteArrayOf(1)) }),
+                        onBeforeSwap = { _, _ -> assertEquals(FtpRestorePhase.STAGING_VERIFIED, phases.last()) },
+                        onPhaseChanged = {
+                            phases += it
+                            if (it == FtpRestorePhase.TARGET_MOVED_TO_BACKUP) throw failure
+                        })
+                }.exceptionOrNull()
+                if (failure is CancellationException) assertTrue(result is CancellationException)
+                else assertEquals(if (failure is java.net.SocketTimeoutException) FtpErrorCode.TIMEOUT
+                    else FtpErrorCode.TRANSFER_FAILED, (result as ConsoleFtpException).code)
+                assertEquals(FtpRestorePhase.ROLLED_BACK, phases.last())
+                assertTrue(server.commands.count { it.startsWith("USER ") } >= 2)
+                assertArrayEquals(byteArrayOf(9), server.storedFiles["$dir/data"])
+            }
+        }
+    }
+
+    @Test
+    fun restoreDirectoryStagedRollsBackImmediatelyWhenSecondRntoFailsAndPreservesOriginalSave() = runBlocking {
+        val targetDir = "/dev_hdd0/home/00000001/savedata/BLES00999-MAIN"
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/tmp",
+            "/dev_hdd0/home",
+            "/dev_hdd0/home/00000001",
+            "/dev_hdd0/home/00000001/savedata",
+            targetDir,
+        )
+        FakeLoopbackFtpServer(
+            epsvReplyCode = 202,
+            blockAcceptInPasv = true,
+            failPromoteStagingToTarget = true,
+            existingDirs = dirs,
+        ).use { server ->
+            val originalSfo = "ORIGINAL_SFO_BYTES".encodeToByteArray()
+            val originalData = "ORIGINAL_USER_SAVE".encodeToByteArray()
+            server.storedFiles["$targetDir/PARAM.SFO"] = originalSfo
+            server.storedFiles["$targetDir/SAVE.DAT"] = originalData
+
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+            val phases = mutableListOf<FtpRestorePhase>()
+
+            try {
+                client.restoreDirectoryStaged(
+                    config = config,
+                    remoteTargetDir = targetDir,
+                    stagingId = "stg_rb_0002",
+                    files = listOf(
+                        FtpRestoreItem("PARAM.SFO", 8L) { ByteArrayInputStream(ByteArray(8) { 1.toByte() }) },
+                        FtpRestoreItem("SAVE.DAT", 16L) { ByteArrayInputStream(ByteArray(16) { 2.toByte() }) },
+                    ),
+                    onPhaseChanged = { phases += it },
+                )
+                fail("Esperava ConsoleFtpException após falha simulada na promoção do staging")
+            } catch (e: ConsoleFtpException) {
+                assertEquals(FtpErrorCode.TRANSFER_FAILED, e.code)
+                assertEquals(FtpRestorePhase.ROLLED_BACK, e.phaseReached)
+            }
+
+            assertTrue(phases.contains(FtpRestorePhase.TARGET_MOVED_TO_BACKUP))
+            assertTrue(phases.contains(FtpRestorePhase.ROLLED_BACK))
+
+            // O save original do usuário foi integralmente restaurado e o staging foi removido com DELE + RMD.
+            assertArrayEquals(originalSfo, server.storedFiles["$targetDir/PARAM.SFO"])
+            assertArrayEquals(originalData, server.storedFiles["$targetDir/SAVE.DAT"])
+            assertTrue(server.storedFiles.keys.none { it.startsWith("/dev_hdd0/tmp/cdk_stg_") })
+            assertTrue(server.existingDirs.none { it.startsWith("/dev_hdd0/tmp/cdk_stg_") })
+        }
+    }
+
+    @Test
+    fun restoreDirectoryStagedAbortsBeforeSwapWhenSizeVerificationDetectsMismatch() = runBlocking {
+        val targetDir = "/dev_hdd0/home/00000001/savedata/BLES00777-SLOT"
+        val dirs = mutableSetOf(
+            "/dev_hdd0",
+            "/dev_hdd0/tmp",
+            "/dev_hdd0/home",
+            "/dev_hdd0/home/00000001",
+            "/dev_hdd0/home/00000001/savedata",
+            targetDir,
+        )
+        FakeLoopbackFtpServer(
+            blockAcceptInPasv = true,
+            corruptReportedSizeForFile = "PARAM.PFD",
+            existingDirs = dirs,
+        ).use { server ->
+            val untouched = "KEEP_SAFE".encodeToByteArray()
+            server.storedFiles["$targetDir/PARAM.SFO"] = untouched
+
+            val client = ConsoleFtpClient()
+            val config = FtpTargetConfig(host = "127.0.0.1", port = server.port)
+
+            assertFtpError(FtpErrorCode.SIZE_MISMATCH) {
+                client.restoreDirectoryStaged(
+                    config = config,
+                    remoteTargetDir = targetDir,
+                    stagingId = "stg_sz_0003",
+                    files = listOf(
+                        FtpRestoreItem("PARAM.SFO", 12L) { ByteArrayInputStream(ByteArray(12)) },
+                        FtpRestoreItem("PARAM.PFD", 32L) { ByteArrayInputStream(ByteArray(32)) },
+                    ),
+                )
+            }
+
+            assertArrayEquals(untouched, server.storedFiles["$targetDir/PARAM.SFO"])
+            assertTrue(server.commands.none { it.startsWith("RNFR ") })
+            assertTrue(server.storedFiles.keys.none { it.startsWith("/dev_hdd0/tmp/cdk_stg_") })
+            assertTrue(server.existingDirs.none { it.startsWith("/dev_hdd0/tmp/cdk_stg_") })
+        }
+    }
+
     private suspend fun assertFtpError(expected: FtpErrorCode, block: suspend () -> Unit) {
         try {
             block()
@@ -409,7 +1004,18 @@ class ConsoleFtpClientTest {
 
     private class FakeLoopbackFtpServer(
         private val supportEpsv: Boolean = false,
-        private val existingDirs: MutableSet<String> = mutableSetOf("/dev_hdd0"),
+        private val epsvReplyCode: Int = 502,
+        private val blockAcceptInPasv: Boolean = false,
+        private val supportMlsd: Boolean = true,
+        private val simulateWebmanUnlockSavedata: Boolean = false,
+        private val failPromoteStagingToTarget: Boolean = false,
+        private val dropBackupReply: Boolean = false,
+        private val pauseAfterBackup: CountDownLatch? = null,
+        private val probeError: String? = null,
+        private val disconnectOnPromotion: Boolean = false,
+        private val stallOnPromotion: Boolean = false,
+        private val corruptReportedSizeForFile: String? = null,
+        val existingDirs: MutableSet<String> = ConcurrentHashMap.newKeySet<String>().apply { add("/dev_hdd0") },
         private val mkdAlwaysReturns550AndCreatesDir: Boolean = false,
         private val overridePasvHost: String? = null,
         private val stallOnStor: Boolean = false,
@@ -417,14 +1023,19 @@ class ConsoleFtpClientTest {
         private val onClientDisconnected: (() -> Unit)? = null,
         private val refuseRntoOverExisting: Boolean = false,
         private val failTmpRntoAfterBackup: Boolean = false,
+        private val customMlsdLines: List<String>? = null,
+        private val customListLines: List<String>? = null,
     ) : Closeable {
         private val serverSocket = ServerSocket(0, 5, InetAddress.getByName("127.0.0.1"))
         private val closed = AtomicBoolean(false)
         private val activeSockets = CopyOnWriteArrayList<Closeable>()
 
+        @Volatile var rejectProbes = false
         val port: Int get() = serverSocket.localPort
         val commands = CopyOnWriteArrayList<String>()
         val storedFiles = ConcurrentHashMap<String, ByteArray>()
+        val modifiedTimestamps = ConcurrentHashMap<String, String>()
+        val pasvBlockingAcceptCount = AtomicInteger(0)
 
         private val thread = Thread({
             while (!closed.get()) {
@@ -445,6 +1056,25 @@ class ConsoleFtpClientTest {
             var renameFrom = ""
             var currentDir = "/"
             var dataServer: ServerSocket? = null
+            var acceptedDataSocket: Socket? = null
+
+            fun closePassiveResources() {
+                runCatching { acceptedDataSocket?.close() }
+                acceptedDataSocket = null
+                runCatching { dataServer?.close() }
+                dataServer = null
+            }
+
+            fun acquireDataConnection(): Socket? {
+                acceptedDataSocket?.let { preAccepted ->
+                    acceptedDataSocket = null
+                    return preAccepted
+                }
+                val ds = dataServer ?: return null
+                ds.soTimeout = 5_000
+                return ds.accept().also { activeSockets += it }
+            }
+
             try {
                 socket.soTimeout = 5_000
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
@@ -464,13 +1094,22 @@ class ConsoleFtpClientTest {
                     commands += line
                     val verb = line.substringBefore(' ').uppercase()
                     val arg = if (' ' in line) line.substringAfter(' ') else ""
+                    if (probeError != null && ((verb == "CWD" && arg.endsWith("/child")) ||
+                            (verb == "SIZE" && arg == "data"))) {
+                        send(probeError)
+                        continue
+                    }
+                    if (rejectProbes && verb == "CWD") {
+                        send("450 Busy")
+                        continue
+                    }
                     when (verb) {
                         "USER" -> send("331 Password required")
                         "PASS" -> send("230 Logged in")
                         "TYPE" -> send("200 Type set to $arg")
                         "CWD" -> {
-                            val normalized = normalizePath(arg)
-                            if (normalized in existingDirs) {
+                            val normalized = resolvePath(currentDir, arg)
+                            if (normalized == "/" || normalized in existingDirs) {
                                 currentDir = normalized
                                 send("250 Directory changed")
                             } else {
@@ -478,7 +1117,7 @@ class ConsoleFtpClientTest {
                             }
                         }
                         "MKD" -> {
-                            val normalized = normalizePath(arg)
+                            val normalized = resolvePath(currentDir, arg)
                             existingDirs += normalized
                             if (mkdAlwaysReturns550AndCreatesDir) {
                                 send("550 File exists")
@@ -486,11 +1125,24 @@ class ConsoleFtpClientTest {
                                 send("257 \"$normalized\" created")
                             }
                         }
+                        "RMD" -> {
+                            val normalized = resolvePath(currentDir, arg)
+                            val hasFilesInside = storedFiles.keys.any { it.startsWith("$normalized/") }
+                            val hasSubdirsInside = existingDirs.any { it != normalized && it.startsWith("$normalized/") }
+                            if (normalized !in existingDirs) {
+                                send("550 Directory not found")
+                            } else if (hasFilesInside || hasSubdirsInside) {
+                                send("550 Directory not empty")
+                            } else {
+                                existingDirs.remove(normalized)
+                                send("250 Directory removed")
+                            }
+                        }
                         "EPSV" -> {
                             if (!supportEpsv) {
-                                send("502 Command not implemented")
+                                send("$epsvReplyCode Command not implemented")
                             } else {
-                                runCatching { dataServer?.close() }
+                                closePassiveResources()
                                 val created = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).also {
                                     activeSockets += it
                                 }
@@ -499,7 +1151,7 @@ class ConsoleFtpClientTest {
                             }
                         }
                         "PASV" -> {
-                            runCatching { dataServer?.close() }
+                            closePassiveResources()
                             val created = ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).also {
                                 activeSockets += it
                             }
@@ -509,27 +1161,196 @@ class ConsoleFtpClientTest {
                             val p2 = p and 0xFF
                             val hostPart = overridePasvHost ?: "127,0,0,1"
                             send("227 Entering Passive Mode ($hostPart,$p1,$p2)")
+                            if (blockAcceptInPasv && overridePasvHost == null) {
+                                // Replica fielmente ftp.h:858 (webMAN MOD bloqueia em accept() dentro de PASV).
+                                created.soTimeout = 3_000
+                                acceptedDataSocket = created.accept().also { activeSockets += it }
+                                pasvBlockingAcceptCount.incrementAndGet()
+                            }
                         }
-                        "SIZE" -> send(storedFiles["$currentDir/$arg"]?.let { "213 ${it.size}" } ?: "550 Missing")
+                        "SIZE" -> {
+                            val key = resolvePath(currentDir, arg)
+                            val fileOnlyName = key.substringAfterLast('/')
+                            if (corruptReportedSizeForFile != null && fileOnlyName == corruptReportedSizeForFile && storedFiles.containsKey(key)) {
+                                send("213 999999")
+                            } else {
+                                send(storedFiles[key]?.let { "213 ${it.size}" } ?: "550 Missing")
+                            }
+                        }
+                        "MFMT" -> {
+                            val spaceIdx = arg.indexOf(' ')
+                            if (spaceIdx != 14) {
+                                send("501 Syntax error")
+                            } else {
+                                val stamp = arg.substring(0, 14)
+                                val targetFile = arg.substring(15)
+                                val key = resolvePath(currentDir, targetFile)
+                                if (storedFiles.containsKey(key)) {
+                                    modifiedTimestamps[key] = stamp
+                                    send("213 Modify=$stamp; $targetFile")
+                                } else {
+                                    send("550 File unavailable")
+                                }
+                            }
+                        }
                         "RNFR" -> {
-                            renameFrom = "$currentDir/$arg"
-                            send("350 Ready")
+                            val candidate = resolvePath(currentDir, arg)
+                            if (pauseAfterBackup != null && arg.startsWith(".cdk_tmp_") &&
+                                storedFiles.keys.any { it.contains(".cdk_bak_") }
+                            ) {
+                                pauseAfterBackup.countDown()
+                                reader.readLine()
+                                return
+                            }
+                            if (storedFiles.containsKey(candidate) || candidate in existingDirs) {
+                                renameFrom = candidate
+                                send("350 Ready")
+                            } else {
+                                renameFrom = ""
+                                send("550 RNFR Error")
+                            }
                         }
                         "RNTO" -> {
-                            val destKey = "$currentDir/$arg"
+                            if (renameFrom.startsWith("/dev_hdd0/tmp/cdk_stg_")) {
+                                if (disconnectOnPromotion) return
+                                if (stallOnPromotion) {
+                                    reader.readLine()
+                                    return
+                                }
+                            }
+                            val destKey = resolvePath(currentDir, arg)
                             val sourceName = renameFrom.substringAfterLast('/')
                             if (failTmpRntoAfterBackup && sourceName.startsWith(".cdk_tmp_") && arg == "game.iso" && storedFiles.keys.any { it.contains(".cdk_bak_") }) {
                                 send("550 Rename failed")
-                            } else if (refuseRntoOverExisting && storedFiles.containsKey(destKey)) {
+                            } else if (failPromoteStagingToTarget && renameFrom.startsWith("/dev_hdd0/tmp/cdk_stg_")) {
+                                send("550 Simulated promotion failure")
+                            } else if (refuseRntoOverExisting && (storedFiles.containsKey(destKey) || destKey in existingDirs)) {
                                 send("550 File exists")
-                            } else {
+                            } else if (storedFiles.containsKey(renameFrom)) {
                                 storedFiles[destKey] = requireNotNull(storedFiles.remove(renameFrom))
+                                modifiedTimestamps.remove(renameFrom)?.let { modifiedTimestamps[destKey] = it }
+                                if (arg.startsWith(".cdk_bak_")) {
+                                    if (dropBackupReply) return
+                                }
                                 send("250 Renamed")
+                            } else if (renameFrom in existingDirs) {
+                                val prefix = "$renameFrom/"
+                                val movedDirs = existingDirs.filter { it == renameFrom || it.startsWith(prefix) }
+                                existingDirs.removeAll(movedDirs.toSet())
+                                for (d in movedDirs) {
+                                    existingDirs += if (d == renameFrom) destKey else destKey + d.removePrefix(renameFrom)
+                                }
+                                val movedFiles = storedFiles.keys.filter { it.startsWith(prefix) }
+                                for (f in movedFiles) {
+                                    val newPath = destKey + f.removePrefix(renameFrom)
+                                    storedFiles[newPath] = requireNotNull(storedFiles.remove(f))
+                                    modifiedTimestamps.remove(f)?.let { modifiedTimestamps[newPath] = it }
+                                }
+                                if (dropBackupReply && arg.startsWith("/dev_hdd0/tmp/cdk_bak_")) return
+                                send("250 Directory renamed")
+                            } else {
+                                send("550 Source missing")
                             }
+                            renameFrom = ""
                         }
                         "DELE" -> {
-                            storedFiles.remove("$currentDir/$arg")
+                            storedFiles.remove(resolvePath(currentDir, arg))
                             send("250 Deleted")
+                        }
+                        "MLSD", "LIST" -> {
+                            if (verb == "MLSD" && !supportMlsd) {
+                                closePassiveResources()
+                                send("502 MLSD not implemented")
+                            } else {
+                                val data = acquireDataConnection()
+                                if (data == null) {
+                                    send("425 Use PASV first")
+                                } else {
+                                    val targetDir = if (arg.isBlank()) currentDir else resolvePath(currentDir, arg)
+                                    if (targetDir != "/" && targetDir !in existingDirs) {
+                                        closePassiveResources()
+                                        send("550 Directory unavailable")
+                                    } else {
+                                        send("150 Opening ASCII listing")
+                                        val prefix = if (targetDir == "/") "/" else "$targetDir/"
+                                        val childDirs = existingDirs
+                                            .filter { it != targetDir && it.startsWith(prefix) }
+                                            .map { it.removePrefix(prefix).substringBefore('/') }
+                                            .filter { it.isNotEmpty() }
+                                            .toSortedSet()
+                                        val childFiles = storedFiles.entries
+                                            .filter { (k, _) ->
+                                                k.startsWith(prefix) && '/' !in k.removePrefix(prefix)
+                                            }
+                                            .sortedBy { it.key }
+
+                                        data.use { conn ->
+                                            val out = BufferedWriter(OutputStreamWriter(conn.getOutputStream(), Charsets.UTF_8))
+                                            if (verb == "MLSD") {
+                                                val overrideMlsdLines = customMlsdLines
+                                                if (overrideMlsdLines != null) {
+                                                    for (line in overrideMlsdLines) {
+                                                        out.write("$line\r\n")
+                                                    }
+                                                } else {
+                                                    out.write("type=cdir;sizd=0;modify=20261219141800;UNIX.mode=0777;UNIX.uid=root;UNIX.gid=root; .\r\n")
+                                                    out.write("type=pdir;sizd=0;modify=20261219141800;UNIX.mode=0777;UNIX.uid=root;UNIX.gid=root; ..\r\n")
+                                                    for (d in childDirs) {
+                                                        out.write("type=dir;sizd=0;modify=20261219141800;UNIX.mode=0777;UNIX.uid=root;UNIX.gid=root; $d\r\n")
+                                                    }
+                                                    for ((k, bytes) in childFiles) {
+                                                        val fname = k.removePrefix(prefix)
+                                                        val stamp = modifiedTimestamps[k] ?: "20261219141800"
+                                                        out.write("type=file;size=${bytes.size};modify=$stamp;UNIX.mode=0666;UNIX.uid=root;UNIX.gid=root; $fname\r\n")
+                                                    }
+                                                }
+                                            } else {
+                                                val overrideLines = customListLines
+                                                if (overrideLines != null) {
+                                                    for (line in overrideLines) {
+                                                        out.write("$line\r\n")
+                                                    }
+                                                } else {
+                                                    out.write("drwxrwxrwx 1 root  root              0 Dec 19 14:18 .\r\n")
+                                                    out.write("drwxrwxrwx 1 root  root              0 Dec 19 14:18 ..\r\n")
+                                                    for (d in childDirs) {
+                                                        out.write("drwxrwxrwx 1 root  root              0 Dec 19 14:18 $d\r\n")
+                                                    }
+                                                    for ((k, bytes) in childFiles) {
+                                                        val fname = k.removePrefix(prefix)
+                                                        out.write("-rw-rw-rw- 1 root  root  %13d Dec 19 14:18 %s\r\n".format(bytes.size, fname))
+                                                    }
+                                                }
+                                            }
+                                            out.flush()
+                                        }
+                                        closePassiveResources()
+                                        send("226 [$targetDir] [OK]")
+                                    }
+                                }
+                            }
+                        }
+                        "RETR" -> {
+                            val data = acquireDataConnection()
+                            if (data == null) {
+                                send("425 Use PASV first")
+                            } else {
+                                val key = resolvePath(currentDir, arg)
+                                val bytes = storedFiles[key]
+                                if (bytes == null) {
+                                    runCatching { data.close() }
+                                    closePassiveResources()
+                                    send("550 File Error \"$key\"")
+                                } else {
+                                    send("150 OK")
+                                    data.use { conn ->
+                                        conn.getOutputStream().write(bytes)
+                                        conn.getOutputStream().flush()
+                                    }
+                                    closePassiveResources()
+                                    send("226 OK")
+                                }
+                            }
                         }
                         "STOR" -> {
                             if (stallOnStor) {
@@ -540,22 +1361,30 @@ class ConsoleFtpClientTest {
                                 }
                                 break
                             }
-                            val ds = dataServer
-                            if (ds == null) {
+                            val data = acquireDataConnection()
+                            if (data == null) {
                                 send("425 Use PASV first")
                             } else {
                                 send("150 Opening binary data connection")
-                                ds.soTimeout = 5_000
-                                val data = ds.accept()
-                                activeSockets += data
                                 val bytes = ByteArrayOutputStream()
                                 data.use { conn ->
                                     conn.getInputStream().copyTo(bytes)
                                 }
-                                runCatching { ds.close() }
-                                dataServer = null
-                                val key = if (currentDir == "/") "/$arg" else "$currentDir/$arg"
-                                storedFiles[key] = bytes.toByteArray()
+                                closePassiveResources()
+                                val key = resolvePath(currentDir, arg)
+                                val payload = bytes.toByteArray()
+                                if (
+                                    simulateWebmanUnlockSavedata &&
+                                    key.startsWith("/dev_hdd0/home/") &&
+                                    key.endsWith("/PARAM.SFO") &&
+                                    payload.size in 16 until 4096
+                                ) {
+                                    // Simula ftp.h:504 -> unlock_param_sfo zerando campos dentro de /dev_hdd0/home/.
+                                    for (i in (payload.size - 16) until payload.size) {
+                                        payload[i] = 0
+                                    }
+                                }
+                                storedFiles[key] = payload
                                 send("226 Transfer complete")
                             }
                         }
@@ -569,9 +1398,20 @@ class ConsoleFtpClientTest {
             } catch (_: Exception) {
                 // Socket closed by client or test teardown.
             } finally {
-                runCatching { dataServer?.close() }
+                closePassiveResources()
                 runCatching { socket.close() }
                 onClientDisconnected?.invoke()
+            }
+        }
+
+        private fun resolvePath(currentDir: String, arg: String): String {
+            val trimmed = arg.trim()
+            return if (trimmed.startsWith('/')) {
+                normalizePath(trimmed)
+            } else if (currentDir == "/") {
+                normalizePath("/$trimmed")
+            } else {
+                normalizePath("$currentDir/$trimmed")
             }
         }
 

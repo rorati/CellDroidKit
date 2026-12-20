@@ -3979,12 +3979,14 @@ class IsoToolsController(
             is TaskCancelledException, is CancellationException -> return str(R.string.pkg_msg_cancelled)
             is ConsoleFtpException -> when (t.code) {
                 FtpErrorCode.INVALID_TARGET, FtpErrorCode.NON_LOCAL_HOST, FtpErrorCode.PASV_HOST_MISMATCH -> R.string.iso_err_ftp_target
-                FtpErrorCode.INVALID_INPUT, FtpErrorCode.INVALID_REMOTE_PATH, FtpErrorCode.DIRECTORY_ERROR -> R.string.iso_err_ftp_input
+                FtpErrorCode.INVALID_INPUT, FtpErrorCode.INVALID_REMOTE_PATH, FtpErrorCode.DIRECTORY_ERROR,
+                FtpErrorCode.ACCESS_DENIED_PATH, FtpErrorCode.TOO_LARGE -> R.string.iso_err_ftp_input
                 FtpErrorCode.CONNECTION_FAILED -> R.string.iso_err_ftp_connection
                 FtpErrorCode.TIMEOUT -> R.string.iso_err_ftp_timeout
                 FtpErrorCode.AUTH_FAILED -> R.string.iso_err_ftp_auth
-                FtpErrorCode.PROTOCOL_ERROR -> R.string.iso_err_ftp_protocol
-                FtpErrorCode.TRANSFER_FAILED -> R.string.iso_err_ftp_transfer
+                FtpErrorCode.PROTOCOL_ERROR, FtpErrorCode.UNSUPPORTED_COMMAND -> R.string.iso_err_ftp_protocol
+                FtpErrorCode.TRANSFER_FAILED, FtpErrorCode.SIZE_MISMATCH,
+                FtpErrorCode.STAGING_ROLLBACK_FAILED -> R.string.iso_err_ftp_transfer
                 FtpErrorCode.SOURCE_UNAVAILABLE -> R.string.iso_err_ftp_source
             }
             is ChdUnsupportedCodecException -> R.string.iso_err_chd_codec

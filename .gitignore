@@ -53,3 +53,17 @@ eid*
 *.tmp
 *.bak
 *~
+
+# Saves reais e arquivos de chaves de saves (nunca versionar)
+referencias-ps3arch/
+SAVEDATA/
+savedata-usb/
+real_saves/
+PARAM.PFD
+PARAM.SFO
+*.pfd
+*.savekeys
+save_keys*
+CDK_SAVE_KEYS*
+global.conf
+saves_report.json

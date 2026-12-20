@@ -1131,7 +1131,8 @@
     <string name="keys_status_empty_desc">Importa tus propios archivos de claves para habilitar las herramientas de firma y cifrado.</string>
     <string name="keys_status_counts">%1$d entrada(s) · %2$d curva(s) · %3$d licencia(s)</string>
     <string name="keys_import_section">Importar claves</string>
-    <string name="keys_import_file">Importar archivo de claves</string>
+    <string name="keys_import_file">Importar archivo de claves (.txt / .zip)</string>
+    <string name="keys_import_folder">Importar carpeta de claves</string>
     <string name="keys_import_curves">Importar archivo de curvas</string>
     <string name="keys_paste_action">Pegar texto</string>
     <string name="keys_paste_title">Pegar entradas de claves</string>
@@ -1445,6 +1446,9 @@
     <string name="keys_error_parse_key_len">La clave %1$s debe tener 16 bytes.</string>
     <string name="keys_error_parse_invalid_hex">Valor hexadecimal no válido en los datos de claves.</string>
     <string name="keys_error_parse_invalid_ctype">Tipo de curva (ctype) no válido en la sección %1$s.</string>
+    <string name="keys_error_parse_invalid_bundle">No se encontraron claves ni curvas binarias válidas en el paquete seleccionado.</string>
+    <string name="keys_error_parse_bundle_too_large">El paquete de claves supera el límite de 16 MB o 512 archivos.</string>
+    <string name="keys_error_open_selected_folder">No se pudo leer la carpeta seleccionada.</string>
     <string name="pkg_err_output_inside_source">La carpeta de salida no puede estar dentro de la carpeta de origen.</string>
     <string name="pkg_err_autosign_symlink">No se permiten enlaces simbólicos en la firma automática: %1$s</string>
     <string name="pkg_err_saf_context_unavailable">Contexto no disponible para la operación SAF.</string>

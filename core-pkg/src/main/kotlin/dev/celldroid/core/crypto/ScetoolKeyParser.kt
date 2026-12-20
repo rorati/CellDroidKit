@@ -8,6 +8,8 @@ enum class KeyParseErrorKind {
     INVALID_KEY_LENGTH,
     INVALID_HEX,
     INVALID_CTYPE,
+    INVALID_BINARY_BUNDLE,
+    BUNDLE_TOO_LARGE,
 }
 
 class KeyParseException(

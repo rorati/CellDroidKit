@@ -103,6 +103,8 @@ fun StorageBrowserSheet(
     onSelectFolder: (File) -> Unit,
     onUseSystemPicker: () -> Unit,
     onDismiss: () -> Unit,
+    customTitle: String? = null,
+    customExtensions: Set<String>? = null,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -157,7 +159,7 @@ fun StorageBrowserSheet(
             val dl = downloadDir.isDirectory
             val out = File(defaultOutputDir).isDirectory
             val res = runCatching {
-                filterStorageEntries(storageAccessManager.listDirectory(currentDir), mode)
+                filterStorageEntries(storageAccessManager.listDirectory(currentDir), mode, customExtensions)
             }
             listOf(up, dl, out, res)
         }
@@ -191,7 +193,7 @@ fun StorageBrowserSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(text = stringResource(mode.titleRes), style = MaterialTheme.typography.titleLarge)
+                    Text(text = customTitle ?: stringResource(mode.titleRes), style = MaterialTheme.typography.titleLarge)
                     AnimatedContent(
                         targetState = currentDir.absolutePath,
                         transitionSpec = {
@@ -414,7 +416,18 @@ fun StorageBrowserSheet(
 private fun filterStorageEntries(
     list: List<StorageEntry>,
     mode: StoragePickerMode,
-): List<StorageEntry> = when (mode) {
+    customExtensions: Set<String>? = null,
+): List<StorageEntry> {
+    if (customExtensions != null && !mode.isFolderMode) {
+        val allowed = customExtensions.mapTo(HashSet()) { it.trim().trimStart('.').lowercase() }
+        return list.filter { entry ->
+            if (entry.isDirectory) return@filter true
+            val nameLower = entry.name.lowercase()
+            val ext = nameLower.substringAfterLast('.', "")
+            ext in allowed || nameLower in allowed
+        }
+    }
+    return when (mode) {
     StoragePickerMode.PICK_FIRST, StoragePickerMode.PICK_SECOND, StoragePickerMode.PICK_PKG ->
         list.filter { it.isDirectory || it.isPkg || it.isPkgSplitPart }
     StoragePickerMode.PICK_SFO ->
@@ -464,6 +477,7 @@ private fun filterStorageEntries(
     StoragePickerMode.PICK_FILE,
     StoragePickerMode.PICK_FOLDER,
     StoragePickerMode.PICK_OUTPUT_FOLDER -> list
+    }
 }
 
 private val DISC_OR_CLASSIC_EXTS = setOf(

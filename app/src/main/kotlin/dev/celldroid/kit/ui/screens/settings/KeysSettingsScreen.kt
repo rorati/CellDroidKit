@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileOpen
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Timeline
@@ -67,17 +69,24 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.celldroid.core.crypto.BinaryKeyBundleParser
 import dev.celldroid.core.crypto.KeyCapability
 import dev.celldroid.core.crypto.KeyParseErrorKind
 import dev.celldroid.core.crypto.KeyParseException
+import dev.celldroid.core.crypto.KeyVaultCorruptedException
+import dev.celldroid.core.crypto.UserKeySet
 import dev.celldroid.core.crypto.UserKeyVaultStatus
+import dev.celldroid.core.crypto.ZeroingByteAccumulator
 import dev.celldroid.kit.R
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.theme.MdSpacing
-import java.io.ByteArrayOutputStream
+import java.io.ByteArrayInputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -89,10 +98,12 @@ private const val MAX_PASTE_CHARS = 256 * 1024
 fun KeysSettingsScreen(
     status: UserKeyVaultStatus,
     onImportKeysText: suspend (rawText: String, curvesText: String?) -> Result<UserKeyVaultStatus>,
+    onImportKeySet: suspend (UserKeySet) -> Result<UserKeyVaultStatus>,
     onClearKeys: suspend () -> Unit,
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    extraSection: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -127,17 +138,98 @@ fun KeysSettingsScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         busy = true
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching {
-                    val text = readBoundedUtf8(context, uri)
-                    if (asCurves) {
-                        onImportKeysText("", text).getOrThrow()
-                    } else {
-                        onImportKeysText(text, null).getOrThrow()
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    val coroutineCtx = currentCoroutineContext()
+                    var rawBytes: ByteArray? = null
+                    try {
+                        val maxRead = if (asCurves) MAX_IMPORT_BYTES else BinaryKeyBundleParser.MAX_TOTAL_BYTES
+                        val bytes = readBoundedBytes(context, uri, maxRead) { coroutineCtx.ensureActive() }
+                            .also { rawBytes = it }
+                        coroutineCtx.ensureActive()
+                        val imported = when {
+                            !asCurves && BinaryKeyBundleParser.isZipMagic(bytes) -> {
+                                val parsed = BinaryKeyBundleParser.parseZip(ByteArrayInputStream(bytes))
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    onImportKeySet(parsed).getOrThrow()
+                                } finally {
+                                    parsed.clear()
+                                }
+                            }
+                            asCurves && BinaryKeyBundleParser.isBinaryCurveTableCandidate(bytes) -> {
+                                val curves = BinaryKeyBundleParser.parseCurvesBinary(bytes)
+                                val parsed = UserKeySet(curves = curves)
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    onImportKeySet(parsed).getOrThrow()
+                                } finally {
+                                    parsed.clear()
+                                }
+                            }
+                            else -> {
+                                if (bytes.size > MAX_IMPORT_BYTES) {
+                                    throw KeyImportUiException(R.string.keys_error_file_too_large)
+                                }
+                                val text = String(bytes, Charsets.UTF_8)
+                                coroutineCtx.ensureActive()
+                                if (asCurves) {
+                                    onImportKeysText("", text).getOrThrow()
+                                } else {
+                                    onImportKeysText(text, null).getOrThrow()
+                                }
+                            }
+                        }
+                        Result.success(imported)
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    } finally {
+                        rawBytes?.fill(0)
                     }
                 }
+            } finally {
+                busy = false
             }
-            busy = false
+            outcome.onSuccess {
+                onShowMessage(context.getString(R.string.keys_import_success))
+            }.onFailure { err ->
+                onShowMessage(localizeKeyImportError(context, err))
+            }
+        }
+    }
+
+    val openFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri: Uri? ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    val coroutineCtx = currentCoroutineContext()
+                    val entries = LinkedHashMap<String, ByteArray>()
+                    var parsed: UserKeySet? = null
+                    try {
+                        readBinaryKeyTree(context, treeUri, entries) { coroutineCtx.ensureActive() }
+                        coroutineCtx.ensureActive()
+                        val keySet = BinaryKeyBundleParser.parseBinaryEntries(entries).also { parsed = it }
+                        coroutineCtx.ensureActive()
+                        Result.success(onImportKeySet(keySet).getOrThrow())
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (t: Throwable) {
+                        Result.failure(t)
+                    } finally {
+                        parsed?.clear()
+                        entries.values.forEach { it.fill(0) }
+                        entries.clear()
+                    }
+                }
+            } finally {
+                busy = false
+            }
             outcome.onSuccess {
                 onShowMessage(context.getString(R.string.keys_import_success))
             }.onFailure { err ->
@@ -309,6 +401,18 @@ fun KeysSettingsScreen(
                             Text(stringResource(R.string.keys_import_file))
                         }
                         FilledTonalButton(
+                            onClick = { openFolderLauncher.launch(null) },
+                            enabled = !busy,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = MdSpacing.minTouchTarget),
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(MdSpacing.sm))
+                            Text(stringResource(R.string.keys_import_folder))
+                        }
+                        FilledTonalButton(
                             onClick = {
                                 pendingCurvesMode = true
                                 openFileLauncher.launch(arrayOf("*/*"))
@@ -384,6 +488,12 @@ fun KeysSettingsScreen(
                     }
                 }
             }
+
+            if (extraSection != null) {
+                item(key = "keys_extra_section") {
+                    extraSection()
+                }
+            }
         }
     }
 
@@ -430,10 +540,14 @@ fun KeysSettingsScreen(
                     showPasteDialog = false
                     busy = true
                     scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            if (pasteAsCurves) onImportKeysText("", snapshot) else onImportKeysText(snapshot, null)
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                currentCoroutineContext().ensureActive()
+                                if (pasteAsCurves) onImportKeysText("", snapshot) else onImportKeysText(snapshot, null)
+                            }
+                        } finally {
+                            busy = false
                         }
-                        busy = false
                         res.onSuccess {
                             onShowMessage(context.getString(R.string.keys_import_success))
                         }.onFailure { err ->
@@ -472,8 +586,11 @@ fun KeysSettingsScreen(
                     showClearConfirm = false
                     busy = true
                     scope.launch {
-                        withContext(Dispatchers.IO) { onClearKeys() }
-                        busy = false
+                        try {
+                            withContext(Dispatchers.IO) { onClearKeys() }
+                        } finally {
+                            busy = false
+                        }
                         onShowMessage(context.getString(R.string.keys_cleared_msg))
                     }
                 },
@@ -505,31 +622,142 @@ private fun capLabelRes(cap: KeyCapability): Int = when (cap) {
     KeyCapability.CREATE_C00_EDAT -> R.string.keys_cap_c00
 }
 
+private class KeyImportUiException(val messageResId: Int) : IllegalArgumentException()
+
+private fun sanitizeErrorDetail(raw: String?): String =
+    raw.orEmpty()
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .filter { it.isLetterOrDigit() || it in "_.:-" }
+        .take(48)
+        .ifBlank { "—" }
+
 private fun localizeKeyImportError(context: Context, err: Throwable): String = when (err) {
+    is KeyImportUiException -> context.getString(err.messageResId)
+    is KeyVaultCorruptedException -> context.getString(R.string.keys_error_vault_corrupted)
     is KeyParseException -> when (err.kind) {
         KeyParseErrorKind.KEYS_TOO_LARGE -> context.getString(R.string.keys_error_parse_keys_too_large)
         KeyParseErrorKind.CURVES_TOO_LARGE -> context.getString(R.string.keys_error_parse_curves_too_large)
-        KeyParseErrorKind.INVALID_RAP_LENGTH -> context.getString(R.string.keys_error_parse_rap_len, err.detail.orEmpty())
-        KeyParseErrorKind.INVALID_KLIC_LENGTH -> context.getString(R.string.keys_error_parse_klic_len, err.detail.orEmpty())
-        KeyParseErrorKind.INVALID_KEY_LENGTH -> context.getString(R.string.keys_error_parse_key_len, err.detail.orEmpty())
+        KeyParseErrorKind.INVALID_RAP_LENGTH -> context.getString(R.string.keys_error_parse_rap_len, sanitizeErrorDetail(err.detail))
+        KeyParseErrorKind.INVALID_KLIC_LENGTH -> context.getString(R.string.keys_error_parse_klic_len, sanitizeErrorDetail(err.detail))
+        KeyParseErrorKind.INVALID_KEY_LENGTH -> context.getString(R.string.keys_error_parse_key_len, sanitizeErrorDetail(err.detail))
         KeyParseErrorKind.INVALID_HEX -> context.getString(R.string.keys_error_parse_invalid_hex)
-        KeyParseErrorKind.INVALID_CTYPE -> context.getString(R.string.keys_error_parse_invalid_ctype, err.detail.orEmpty())
+        KeyParseErrorKind.INVALID_CTYPE -> context.getString(R.string.keys_error_parse_invalid_ctype, sanitizeErrorDetail(err.detail))
+        KeyParseErrorKind.INVALID_BINARY_BUNDLE -> context.getString(R.string.keys_error_parse_invalid_bundle)
+        KeyParseErrorKind.BUNDLE_TOO_LARGE -> context.getString(R.string.keys_error_parse_bundle_too_large)
     }
-    else -> err.message?.takeIf { it.isNotBlank() } ?: context.getString(R.string.keys_import_failed)
+    else -> context.getString(R.string.keys_import_failed)
 }
 
-private fun readBoundedUtf8(context: Context, uri: Uri): String {
+private fun readBoundedBytes(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit = {},
+): ByteArray {
     context.contentResolver.openInputStream(uri)?.use { input ->
-        val out = ByteArrayOutputStream()
+        val out = ZeroingByteAccumulator()
         val buf = ByteArray(8192)
         var total = 0
-        while (true) {
-            val n = input.read(buf)
-            if (n <= 0) break
-            total += n
-            require(total <= MAX_IMPORT_BYTES) { context.getString(R.string.keys_error_file_too_large) }
-            out.write(buf, 0, n)
+        try {
+            while (true) {
+                onCheckCancel()
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) {
+                    if (maxBytes > MAX_IMPORT_BYTES) {
+                        throw KeyParseException(
+                            kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                            message = context.getString(R.string.keys_error_parse_bundle_too_large),
+                        )
+                    }
+                    throw KeyImportUiException(R.string.keys_error_file_too_large)
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        } finally {
+            buf.fill(0)
+            out.clear()
         }
-        return String(out.toByteArray(), Charsets.UTF_8)
-    } ?: error(context.getString(R.string.keys_error_open_selected_file))
+    } ?: throw KeyImportUiException(R.string.keys_error_open_selected_file)
+}
+
+private fun readBinaryKeyTree(
+    context: Context,
+    treeUri: Uri,
+    outEntries: MutableMap<String, ByteArray>,
+    onCheckCancel: () -> Unit = {},
+) {
+    val resolver = context.contentResolver
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    var entryCount = 0
+    var totalBytes = 0L
+
+    fun visit(parentDocId: String, relPrefix: String, depth: Int) {
+        onCheckCancel()
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+        val cursor = try {
+            resolver.query(childrenUri, projection, null, null, null)
+        } catch (_: SecurityException) {
+            throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+        } ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+
+        cursor.use { c ->
+            val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+            val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+            while (c.moveToNext()) {
+                onCheckCancel()
+                entryCount++
+                if (entryCount > BinaryKeyBundleParser.MAX_ENTRY_COUNT) {
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = context.getString(R.string.keys_error_parse_bundle_too_large),
+                    )
+                }
+                val docId = if (idIdx >= 0) c.getString(idIdx) else null
+                val displayName = if (nameIdx >= 0) c.getString(nameIdx) else null
+                val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                if (docId.isNullOrBlank() || displayName.isNullOrBlank()) continue
+                val relPath = if (relPrefix.isEmpty()) displayName else "$relPrefix/$displayName"
+
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    if (depth < 1) {
+                        visit(docId, relPath, depth + 1)
+                    }
+                    continue
+                }
+                if (!BinaryKeyBundleParser.isRecognizedEntryFileName(displayName)) continue
+                val reportedSize = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
+                if (reportedSize > BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES) {
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = context.getString(R.string.keys_error_parse_bundle_too_large),
+                    )
+                }
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val bytes = readBoundedBytes(context, docUri, BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES, onCheckCancel)
+                totalBytes += bytes.size.toLong()
+                if (totalBytes > BinaryKeyBundleParser.MAX_TOTAL_BYTES) {
+                    bytes.fill(0)
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = context.getString(R.string.keys_error_parse_bundle_too_large),
+                    )
+                }
+                outEntries.put(relPath, bytes)?.fill(0)
+            }
+        }
+    }
+
+    visit(rootDocId, "", depth = 0)
 }

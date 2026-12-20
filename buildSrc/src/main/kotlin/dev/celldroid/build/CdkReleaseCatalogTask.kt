@@ -103,15 +103,24 @@ class CdkReleasePlugin : Plugin<Project> {
         project.subprojects.forEach { child ->
             child.pluginManager.withPlugin("dev.celldroid.cdk-module") {
                 val module = child.extensions.getByType(CdkModuleExtension::class.java)
-                if (firstModule) {
-                    keys.privateKeyPath.convention(module.privateKeyPath)
-                    keys.publicKeyPath.convention(module.publicKeyPath)
-                    firstModule = false
+                val registerInRelease = {
+                    if (module.includeInReleaseCatalog.get()) {
+                        if (firstModule) {
+                            keys.privateKeyPath.convention(module.privateKeyPath)
+                            keys.publicKeyPath.convention(module.publicKeyPath)
+                            firstModule = false
+                        }
+                        val pack = child.tasks.named("packageCdk", PackageCdkTask::class.java)
+                        release.configure {
+                            archives.from(pack.flatMap { it.archive })
+                            baseUrls.putAll(module.id.zip(module.downloadBaseUrl) { id, url -> mapOf(id to url) })
+                        }
+                    }
                 }
-                val pack = child.tasks.named("packageCdk", PackageCdkTask::class.java)
-                release.configure {
-                    archives.from(pack.flatMap { it.archive })
-                    baseUrls.putAll(module.id.zip(module.downloadBaseUrl) { id, url -> mapOf(id to url) })
+                if (child.state.executed) {
+                    registerInRelease()
+                } else {
+                    child.afterEvaluate { registerInRelease() }
                 }
             }
         }

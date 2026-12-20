@@ -11,7 +11,7 @@ internal object ProjectSources {
     val root = generateSequence(File(".").canonicalFile) { it.parentFile }
         .first { it.resolve("settings.gradle.kts").isFile && it.resolve("app").isDirectory }
     private val required = setOf("app", "core-pkg", "native-crypto", "iso-kit", "pkg-kit", "plugin-kit")
-    private val optional = setOf("core-runtime", "module-api", "cdk-smoke-module")
+    private val optional = setOf("core-runtime", "module-api", "cdk-smoke-module", "save-kit", "cdk-save-module")
     val modules = root.listFiles().orEmpty().filter {
         it.isDirectory && (it.name in required || it.name in optional ||
             it.resolve("build.gradle.kts").isFile || it.resolve("build.gradle").isFile)
@@ -20,9 +20,12 @@ internal object ProjectSources {
         check(missing.isEmpty()) { "Módulos ausentes: $missing" }
     }
 
-    fun kotlinFiles(module: File) = module.resolve("src/main/kotlin").walkTopDown()
-        .filter { it.isFile && it.extension == "kt" }
-        .toList().also { files ->
+    fun kotlinFiles(module: File) = listOf("src/main/kotlin", "src/withSaveTools/kotlin", "src/withoutSaveTools/kotlin")
+        .map { module.resolve(it) }
+        .filter { it.isDirectory }
+        .flatMap { dir ->
+            dir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        }.also { files ->
             check(module.name !in required || files.isNotEmpty()) { "Nenhum Kotlin em $module" }
         }
 }

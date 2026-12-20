@@ -31,6 +31,17 @@ class DebugReleaseAuditTest {
             isoToolsHost.contains("if (BuildConfig.DEBUG) {\n                                \"\${stringResource(preferences.performancePolicy.labelRes)} · \${preferences.nativeThreads}t\""),
         )
 
+        val saveToolsHostFile = ProjectSources.root.resolve(
+            "app/src/withSaveTools/kotlin/dev/celldroid/kit/ui/screens/savetools/SaveToolsHostScreen.kt",
+        )
+        if (saveToolsHostFile.isFile) {
+            val saveToolsHost = saveToolsHostFile.readText()
+            assertTrue(
+                "nativeThreads suffix in SaveToolsHostScreen subtitle must be gated by BuildConfig.DEBUG",
+                saveToolsHost.contains("if (BuildConfig.DEBUG) {\n                                    \"\${stringResource(preferences.performancePolicy.labelRes)} · \${preferences.nativeThreads}t\""),
+            )
+        }
+
         val about = appMain.resolve("ui/screens/settings/AboutScreen.kt").readText()
         assertTrue(
             "Diagnostics copy tile in AboutScreen must be gated by BuildConfig.DEBUG",

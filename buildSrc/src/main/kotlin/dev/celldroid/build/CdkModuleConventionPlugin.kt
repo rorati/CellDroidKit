@@ -44,6 +44,7 @@ abstract class CdkModuleExtension : CdkSigningKeys() {
     abstract val supportedExtensions: ListProperty<String>
     abstract val permissions: ListProperty<String>
     abstract val downloadBaseUrl: Property<String>
+    abstract val includeInReleaseCatalog: Property<Boolean>
 }
 
 class CdkModuleConventionPlugin : Plugin<Project> {
@@ -55,6 +56,7 @@ class CdkModuleConventionPlugin : Plugin<Project> {
             supportedExtensions.convention(emptyList())
             permissions.convention(emptyList())
             downloadBaseUrl.convention("https://github.com/rorati/celldroidkit-modules/releases/latest/download")
+            includeInReleaseCatalog.convention(true)
             privateKeyPath.convention(defaultCdkKey())
         }
         val embed = configurations.create("cdkEmbed") {

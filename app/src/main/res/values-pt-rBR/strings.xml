@@ -1131,7 +1131,8 @@
     <string name="keys_status_empty_desc">Importe seus próprios arquivos de chaves para liberar assinatura e criptografia.</string>
     <string name="keys_status_counts">%1$d entrada(s) · %2$d curva(s) · %3$d licença(s)</string>
     <string name="keys_import_section">Importar chaves</string>
-    <string name="keys_import_file">Importar arquivo de chaves</string>
+    <string name="keys_import_file">Importar arquivo de chaves (.txt / .zip)</string>
+    <string name="keys_import_folder">Importar pasta de chaves</string>
     <string name="keys_import_curves">Importar arquivo de curvas</string>
     <string name="keys_paste_action">Colar texto</string>
     <string name="keys_paste_title">Colar entradas de chaves</string>
@@ -1445,6 +1446,9 @@
     <string name="keys_error_parse_key_len">A chave %1$s deve ter 16 bytes.</string>
     <string name="keys_error_parse_invalid_hex">Valor hexadecimal inválido nos dados de chaves.</string>
     <string name="keys_error_parse_invalid_ctype">Tipo de curva (ctype) inválido na seção %1$s.</string>
+    <string name="keys_error_parse_invalid_bundle">Nenhuma chave ou curva binária válida foi encontrada no pacote selecionado.</string>
+    <string name="keys_error_parse_bundle_too_large">O pacote de chaves excede o limite de 16 MB ou 512 arquivos.</string>
+    <string name="keys_error_open_selected_folder">Não foi possível ler a pasta selecionada.</string>
     <string name="pkg_err_output_inside_source">A pasta de saída não pode ficar dentro da pasta de origem.</string>
     <string name="pkg_err_autosign_symlink">Link simbólico não é permitido na assinatura automática: %1$s</string>
     <string name="pkg_err_saf_context_unavailable">Contexto indisponível para operação SAF.</string>

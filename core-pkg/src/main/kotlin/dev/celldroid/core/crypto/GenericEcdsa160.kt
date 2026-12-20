@@ -38,6 +38,12 @@ object GenericEcdsa160 {
         val coordLen: Int,
     )
 
+    fun isValidCurve(curve: EcCurveParams): Boolean =
+        runCatching {
+            validateCurve(curve)
+            true
+        }.getOrDefault(false)
+
     fun derivePublicKey(curve: EcCurveParams, privateKeyBytes: ByteArray): ByteArray {
         val vc = validateCurve(curve)
         val d = validatePrivateScalar(privateKeyBytes, vc.n)

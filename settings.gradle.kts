@@ -21,4 +21,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "CellDroidKit"
-include(":module-api", ":core-runtime", ":core-pkg", ":native-crypto", ":pkg-kit", ":iso-kit", ":plugin-kit", ":cdk-smoke-module", ":app")
+include(":module-api", ":core-runtime", ":core-pkg", ":save-kit", ":native-crypto", ":pkg-kit", ":iso-kit", ":plugin-kit", ":cdk-smoke-module", ":cdk-save-module", ":app")
