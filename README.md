@@ -122,30 +122,6 @@ CellDroidKit includes a dedicated **wMANdroid** launch card on the Tools screen 
 
 ---
 
-## Visual Identity (`docs/brand/`)
-
-Official monochrome brand assets from the **CellDroidKit Media Kit** are available in [`docs/brand/`](docs/brand/):
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-horizontal-white.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/brand/logo-horizontal-black.svg">
-    <img alt="CellDroidKit Wordmark" src="docs/brand/logo-horizontal-black.svg" width="240">
-  </picture>
-</p>
-
-| File | Purpose |
-|---|---|
-| `banner-readme-light.svg` / `banner-readme-dark.svg` | English README header banners (light / dark themes) |
-| `banner-readme-pt-br-light.svg` / `banner-readme-pt-br-dark.svg` | Portuguese README header banners (light / dark themes) |
-| `github-social-light.svg` / `github-social-dark.svg` | `1280×640` GitHub social preview banners (light / dark) |
-| `logo-horizontal-white.svg` / `logo-horizontal-black.svg` | Horizontal logo with wordmark |
-| `logo-vertical-white.svg` / `logo-vertical-black.svg` | Stacked vertical logo with wordmark |
-| `symbol-white.svg` / `symbol-black.svg` | Compact standalone brand symbol |
-| `adaptive-foreground.svg` / `adaptive-monochrome.svg` / `app-icon.svg` | Android adaptive launcher layers and `512×512` app icon |
-
----
-
 ## License & Disclaimer
 
 Licensed under the **[GNU General Public License v3.0](LICENSE)**.
