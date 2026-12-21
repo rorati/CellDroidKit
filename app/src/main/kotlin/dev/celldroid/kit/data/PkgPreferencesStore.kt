@@ -16,6 +16,7 @@ import dev.celldroid.kit.model.AppLanguage
 import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ColorPalettePreset
 import dev.celldroid.kit.model.ConsoleProfile
+import dev.celldroid.kit.model.ModuleOrderRules
 import dev.celldroid.kit.model.PkgTaskState
 import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.ThemeMode
@@ -161,6 +162,7 @@ object PkgPreferencesRules {
             consolePort = activeConsole?.port ?: ConsoleProfile.DEFAULT_PORT,
             lanLoaderPort = if (prefs.lanLoaderPort in 1..65535) prefs.lanLoaderPort else 4299,
             lanLogPort = if (prefs.lanLogPort in 1..65535) prefs.lanLogPort else 18194,
+            moduleOrder = ModuleOrderRules.normalizeSavedOrder(prefs.moduleOrder),
         )
     }
 
@@ -235,6 +237,7 @@ internal data class PkgTaskRecord(
     val outputPath: String = "",
     val startedAtMillis: Long = 0L,
     val durationMillis: Long = 0L,
+    val source: String = "",
 ) {
     fun toUi(): PkgTaskUi = PkgTaskUi(
         id = id,
@@ -248,6 +251,7 @@ internal data class PkgTaskRecord(
         outputPath = outputPath,
         startedAtMillis = startedAtMillis,
         durationMillis = durationMillis,
+        source = source,
     )
 
     companion object {
@@ -263,6 +267,7 @@ internal data class PkgTaskRecord(
             outputPath = task.outputPath,
             startedAtMillis = task.startedAtMillis,
             durationMillis = task.durationMillis,
+            source = task.source,
         )
     }
 }
@@ -437,6 +442,7 @@ class DataStorePkgPreferencesStore internal constructor(
         val COMPLETION_NOTIFICATIONS = booleanPreferencesKey("completion_notifications")
         val SILENT_COMPLETION_NOTIFICATIONS = booleanPreferencesKey("silent_completion_notifications")
         val PURE_BLACK = booleanPreferencesKey("pure_black")
+        val MODULE_ORDER = stringPreferencesKey("module_order")
         val SAF_TREE_URI = stringPreferencesKey("saf_tree_uri")
         val RECENT_PATHS = stringPreferencesKey("recent_package_paths")
         val RECENT_ISO_PATHS = stringPreferencesKey("recent_iso_paths")
@@ -518,6 +524,7 @@ class DataStorePkgPreferencesStore internal constructor(
             completionNotificationsEnabled = p[Keys.COMPLETION_NOTIFICATIONS] ?: defaults.completionNotificationsEnabled,
             silentCompletionNotifications = p[Keys.SILENT_COMPLETION_NOTIFICATIONS] ?: defaults.silentCompletionNotifications,
             pureBlack = p[Keys.PURE_BLACK] ?: defaults.pureBlack,
+            moduleOrder = PkgHistoryCodec.decodeStrings(p[Keys.MODULE_ORDER]),
         ),
     )
 
@@ -571,6 +578,11 @@ class DataStorePkgPreferencesStore internal constructor(
         p[Keys.COMPLETION_NOTIFICATIONS] = next.completionNotificationsEnabled
         p[Keys.SILENT_COMPLETION_NOTIFICATIONS] = next.silentCompletionNotifications
         p[Keys.PURE_BLACK] = next.pureBlack
+        if (next.moduleOrder.isNotEmpty()) {
+            p[Keys.MODULE_ORDER] = PkgHistoryCodec.encodeStrings(next.moduleOrder)
+        } else {
+            p.remove(Keys.MODULE_ORDER)
+        }
     }
 
     override suspend fun setSafTreeUri(uri: String?) {

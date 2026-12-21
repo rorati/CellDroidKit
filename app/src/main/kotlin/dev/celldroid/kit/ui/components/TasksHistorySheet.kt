@@ -1,8 +1,12 @@
 package dev.celldroid.kit.ui.components
 
+import android.content.Context
+import android.os.Environment
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +30,7 @@ import androidx.compose.material.icons.rounded.Cancel
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material3.ButtonDefaults
@@ -43,12 +48,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -63,10 +73,13 @@ import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
 import dev.celldroid.kit.ui.theme.MdSpacing
+import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.expressivePressScale
+import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.Locale
 
 @Composable
 fun TasksHeaderIconButton(
@@ -142,7 +155,7 @@ fun TasksHeaderIconButton(
                 }
                 Icon(
                     imageVector = Icons.Rounded.History,
-                    contentDescription = stringResource(R.string.tasks_panel_title),
+                    contentDescription = stringResource(R.string.tasks_history_button_cd),
                     tint = tint,
                     modifier = Modifier.size(20.dp),
                 )
@@ -166,6 +179,9 @@ fun TasksHistoryBottomSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
+    val orderedHistory = remember(taskHistory) {
+        taskHistory.sortedByDescending { it.startedAtMillis }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -174,7 +190,7 @@ fun TasksHistoryBottomSheet(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 560.dp),
+                .heightIn(max = 580.dp),
             contentPadding = PaddingValues(
                 start = MdSpacing.md,
                 end = MdSpacing.md,
@@ -216,10 +232,17 @@ fun TasksHistoryBottomSheet(
                     } else {
                         stageText
                     }
+                    val volumeText = when {
+                        activeTask.totalBytes > 0L -> "${formatByteSize(activeTask.bytesProcessed.coerceAtLeast(0L))} / ${formatByteSize(activeTask.totalBytes)}"
+                        activeTask.bytesProcessed > 0L -> formatByteSize(activeTask.bytesProcessed)
+                        else -> null
+                    }
                     val speedBytes = activeMetrics?.speedBytesPerSec?.takeIf { it > 0.0 }
                         ?: (activeTask.speedMbPerSec.toDouble() * 1024.0 * 1024.0).takeIf { activeTask.speedMbPerSec > 0.05f }
                     val speedText = speedBytes?.let(::formatSpeedMb)
                     val etaText = activeMetrics?.etaSeconds?.let { formatEta(it) }?.takeIf { it != "—" }
+                    val cleanDetail = remember(activeTask.detail) { sanitizeHistoryText(activeTask.detail) }
+                    val cleanSource = remember(activeTask.source) { sanitizeHistoryText(activeTask.source) }
 
                     Surface(
                         shape = RoundedCornerShape(18.dp),
@@ -238,19 +261,28 @@ fun TasksHistoryBottomSheet(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = activeTask.title,
+                                        text = sanitizeHistoryText(activeTask.title),
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.Bold,
                                         color = scheme.onSurface,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (activeTask.detail.isNotBlank()) {
+                                    if (cleanSource.isNotBlank()) {
                                         Text(
-                                            text = activeTask.detail,
+                                            text = cleanSource,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = scheme.primary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    if (cleanDetail.isNotBlank()) {
+                                        Text(
+                                            text = cleanDetail,
                                             style = MaterialTheme.typography.bodySmall,
                                             color = scheme.onSurfaceVariant,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                     }
@@ -271,6 +303,7 @@ fun TasksHistoryBottomSheet(
 
                             val metaLine = listOfNotNull(
                                 stageWithCount,
+                                volumeText,
                                 speedText,
                                 etaText?.let { stringResource(R.string.tasks_eta_short, it) },
                                 if (queuedCount > 0) stringResource(R.string.tasks_queued, queuedCount) else null,
@@ -279,7 +312,7 @@ fun TasksHistoryBottomSheet(
                                 text = metaLine,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = scheme.onSurfaceVariant,
-                                maxLines = 2,
+                                maxLines = 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
 
@@ -328,7 +361,7 @@ fun TasksHistoryBottomSheet(
                         fontWeight = FontWeight.SemiBold,
                         color = scheme.primary,
                     )
-                    if (taskHistory.isNotEmpty()) {
+                    if (orderedHistory.isNotEmpty()) {
                         TextButton(
                             onClick = onClearHistory,
                             shapes = ButtonDefaults.shapes(),
@@ -346,7 +379,7 @@ fun TasksHistoryBottomSheet(
                 }
             }
 
-            if (taskHistory.isEmpty()) {
+            if (orderedHistory.isEmpty()) {
                 item(key = "history_empty") {
                     Text(
                         text = stringResource(R.string.tasks_empty_history),
@@ -356,7 +389,7 @@ fun TasksHistoryBottomSheet(
                     )
                 }
             } else {
-                items(items = taskHistory, key = { it.id }) { entry ->
+                items(items = orderedHistory, key = { it.id }) { entry ->
                     TaskHistoryEntryRow(
                         entry = entry,
                         onOpenOutputFolder = onOpenOutputFolder,
@@ -373,13 +406,26 @@ private fun TaskHistoryEntryRow(
     entry: PkgTaskUi,
     onOpenOutputFolder: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
+    val reducedMotion = rememberReducedMotion()
+    val motionScheme = MaterialTheme.motionScheme
+
+    var expanded by rememberSaveable(entry.id) { mutableStateOf(false) }
+    val chevronRotation by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = if (reducedMotion) snap() else motionScheme.fastSpatialSpec(),
+        label = "taskHistoryExpandChevron",
+    )
+
     val (statusIcon, statusTint, statusLabelRes) = when (entry.state) {
         PkgTaskState.COMPLETED -> Triple(Icons.Rounded.CheckCircle, Color(0xFF16A34A), R.string.tasks_status_completed)
         PkgTaskState.CANCELLED -> Triple(Icons.Rounded.Cancel, scheme.onSurfaceVariant, R.string.tasks_status_cancelled)
         PkgTaskState.FAILED -> Triple(Icons.Rounded.ErrorOutline, scheme.error, R.string.tasks_status_failed)
         PkgTaskState.RUNNING -> Triple(Icons.Rounded.History, scheme.primary, R.string.tasks_active_section)
     }
+    val statusLabel = stringResource(statusLabelRes)
+
     val hasOpenableOutput = remember(entry.outputPath) {
         entry.outputPath.isNotBlank() && File(entry.outputPath).let { it.exists() || it.parentFile?.isDirectory == true }
     }
@@ -390,23 +436,66 @@ private fun TaskHistoryEntryRow(
         val bytes = maxOf(entry.totalBytes, entry.bytesProcessed)
         if (bytes > 0L) formatByteSize(bytes) else null
     }
-    val timeLabel = remember(entry.startedAtMillis) {
+    val processedVolumeLabel = remember(entry.totalBytes, entry.bytesProcessed) {
+        when {
+            entry.totalBytes > 0L && entry.bytesProcessed > 0L && entry.bytesProcessed != entry.totalBytes ->
+                "${formatByteSize(entry.bytesProcessed)} / ${formatByteSize(entry.totalBytes)}"
+            entry.bytesProcessed > 0L -> formatByteSize(entry.bytesProcessed)
+            else -> null
+        }
+    }
+    val compactDateTimeLabel = remember(entry.startedAtMillis) {
         if (entry.startedAtMillis > 0L) {
-            DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(entry.startedAtMillis))
+            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(entry.startedAtMillis))
         } else {
             null
         }
+    }
+    val fullDateTimeLabel = remember(entry.startedAtMillis) {
+        if (entry.startedAtMillis > 0L) {
+            DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(entry.startedAtMillis))
+        } else {
+            null
+        }
+    }
+    val sourceLabel = remember(entry.source) {
+        sanitizeHistoryText(entry.source).takeIf { it.isNotBlank() }
+    }
+    val displayTitle = remember(entry.title) {
+        sanitizeHistoryText(entry.title).ifBlank { entry.title }
+    }
+    val displayDetail = remember(entry.detail, entry.state) {
+        formatTaskDetailForDisplay(context, entry)
+    }
+    val readableOutputPath = remember(entry.outputPath) {
+        formatReadableOutputPath(entry.outputPath)
+    }
+    val speedLabel = remember(entry.state, entry.speedMbPerSec) {
+        if (entry.state == PkgTaskState.COMPLETED && entry.speedMbPerSec > 0.05f) {
+            String.format(Locale.ROOT, "%.1f MB/s", entry.speedMbPerSec)
+        } else {
+            null
+        }
+    }
+    val stageLabel = remember(entry.stage) {
+        PkgTaskService.stageLabel(context, entry.stage)
     }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = scheme.surfaceContainerLow,
-        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.25f)),
-        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (expanded) scheme.primary.copy(alpha = 0.35f) else scheme.outlineVariant.copy(alpha = 0.25f),
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable { expanded = !expanded },
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -419,68 +508,300 @@ private fun TaskHistoryEntryRow(
                     tint = statusTint,
                     modifier = Modifier.size(18.dp),
                 )
-                Text(
-                    text = entry.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = scheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = displayTitle,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = scheme.onSurface,
+                        maxLines = if (expanded) 3 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (sourceLabel != null) {
+                        Text(
+                            text = sourceLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = scheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 Surface(
                     shape = CircleShape,
                     color = statusTint.copy(alpha = 0.14f),
                 ) {
                     Text(
-                        text = stringResource(statusLabelRes),
+                        text = statusLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = statusTint,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
+                Icon(
+                    imageVector = Icons.Rounded.ExpandMore,
+                    contentDescription = stringResource(
+                        if (expanded) R.string.tasks_collapse_cd else R.string.tasks_expand_cd,
+                    ),
+                    tint = scheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .graphicsLayer { rotationZ = chevronRotation },
+                )
             }
-            if (entry.detail.isNotBlank()) {
+
+            if (!expanded && displayDetail.isNotBlank()) {
                 Text(
-                    text = entry.detail,
+                    text = displayDetail,
                     style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant,
+                    color = if (entry.state == PkgTaskState.FAILED) scheme.error else scheme.onSurfaceVariant,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            val meta = listOfNotNull(durationLabel, sizeLabel, timeLabel).joinToString(" · ")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = meta,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = scheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                if (hasOpenableOutput && entry.state == PkgTaskState.COMPLETED) {
-                    TextButton(
-                        onClick = { onOpenOutputFolder(entry.outputPath) },
-                        shapes = ButtonDefaults.shapes(),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(30.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FolderOpen,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
+
+            val meta = listOfNotNull(compactDateTimeLabel, durationLabel, sizeLabel).joinToString(" · ")
+            if (meta.isNotBlank() || (!expanded && hasOpenableOutput && entry.state == PkgTaskState.COMPLETED)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (meta.isNotBlank()) {
                         Text(
-                            text = stringResource(R.string.tasks_open_folder),
+                            text = meta,
                             style = MaterialTheme.typography.labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
                         )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                    if (!expanded && hasOpenableOutput && entry.state == PkgTaskState.COMPLETED) {
+                        TextButton(
+                            onClick = { onOpenOutputFolder(entry.outputPath) },
+                            shapes = ButtonDefaults.shapes(),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(R.string.tasks_open_folder),
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = expanded,
+                enter = PkgStudioMotion.revealEnter(reducedMotion, motionScheme),
+                exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    HorizontalDivider(color = scheme.outlineVariant.copy(alpha = 0.35f))
+
+                    if (displayDetail.isNotBlank()) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_details),
+                            value = displayDetail,
+                            valueColor = if (entry.state == PkgTaskState.FAILED) scheme.error else scheme.onSurface,
+                        )
+                    }
+                    if (sourceLabel != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_source),
+                            value = sourceLabel,
+                        )
+                    }
+                    TaskDetailFieldRow(
+                        label = stringResource(R.string.tasks_detail_status),
+                        value = statusLabel,
+                        valueColor = statusTint,
+                    )
+                    if (entry.state != PkgTaskState.COMPLETED) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_stage),
+                            value = stageLabel,
+                        )
+                    }
+                    if (fullDateTimeLabel != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_started),
+                            value = fullDateTimeLabel,
+                        )
+                    }
+                    if (durationLabel != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_duration),
+                            value = durationLabel,
+                        )
+                    }
+                    if (sizeLabel != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_size),
+                            value = sizeLabel,
+                        )
+                    }
+                    if (processedVolumeLabel != null && processedVolumeLabel != sizeLabel) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_processed),
+                            value = processedVolumeLabel,
+                        )
+                    }
+                    if (speedLabel != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_speed),
+                            value = speedLabel,
+                        )
+                    }
+                    if (readableOutputPath != null) {
+                        TaskDetailFieldRow(
+                            label = stringResource(R.string.tasks_detail_output),
+                            value = readableOutputPath,
+                        )
+                    }
+
+                    if (hasOpenableOutput && entry.state == PkgTaskState.COMPLETED) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            OutlinedButton(
+                                onClick = { onOpenOutputFolder(entry.outputPath) },
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.tasks_open_folder),
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TaskDetailFieldRow(
+    label: String,
+    value: String,
+    valueColor: Color = MaterialTheme.colorScheme.onSurface,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodySmall,
+            color = valueColor,
+        )
+    }
+}
+
+private val MODULE_VERSION_TOKEN_REGEX = Regex("""(?i)\bv\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?\b""")
+private val SENSITIVE_PARAM_REGEX = Regex("""(?i)(bearer\s+\S+|(?:token|password|passwd|pwd|secret|authorization|auth|apikey|api_key)\s*[:=]\s*\S+)""")
+private val URL_CREDENTIAL_REGEX = Regex("""(?i)\bhttps?://[^\s/]+:[^\s/@]+@[^\s]+""")
+
+internal fun sanitizeHistoryText(raw: String): String {
+    if (raw.isBlank()) return ""
+    var cleaned = raw.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+    cleaned = URL_CREDENTIAL_REGEX.replace(cleaned, "")
+    cleaned = SENSITIVE_PARAM_REGEX.replace(cleaned, "")
+    cleaned = MODULE_VERSION_TOKEN_REGEX.replace(cleaned, "")
+    cleaned = cleaned.replace("  ", " ").trim(' ', '·', '-', ':')
+    return cleaned
+}
+
+private fun looksTechnicalOrSensitive(raw: String): Boolean {
+    val lower = raw.lowercase(Locale.ROOT)
+    val markers = listOf(
+        "exception",
+        "stacktrace",
+        "java.",
+        "javax.",
+        "kotlin.",
+        "android.",
+        "dev.celldroid.",
+        "at ",
+        "bearer ",
+        "token",
+        "password",
+        "passwd",
+        "pwd=",
+        "secret",
+        "authorization",
+        "http://",
+        "https://",
+        "http 4",
+        "http 5",
+        "errno",
+        "caused by",
+    )
+    return markers.any { it in lower } || raw.contains('\n')
+}
+
+internal fun formatTaskDetailForDisplay(context: Context, entry: PkgTaskUi): String {
+    val raw = entry.detail.trim()
+    if (entry.state != PkgTaskState.FAILED) {
+        return sanitizeHistoryText(raw)
+    }
+    val lower = raw.lowercase(Locale.ROOT)
+    return when {
+        listOf("espaço insuficiente", "no space", "enospc", "not enough space", "storage full").any { it in lower } ->
+            context.getString(R.string.tasks_err_storage_full)
+        listOf("permiss", "eacces", "access denied", "denied", "securityexception", "read-only", "somente leitura").any { it in lower } ->
+            context.getString(R.string.tasks_err_permission)
+        listOf("não encontrado", "not found", "enoent", "does not exist", "no such file").any { it in lower } ->
+            context.getString(R.string.tasks_err_not_found)
+        listOf("timeout", "timed out", "unknownhost", "connect", "socket", "network", "ftp", "http").any { it in lower } ->
+            context.getString(R.string.tasks_err_network)
+        listOf("corromp", "corrupt", "sha", "hash", "cmac", "assinatura", "signature", "ed25519", "inválid", "invalid", "magic").any { it in lower } ->
+            context.getString(R.string.tasks_err_integrity)
+        raw.isBlank() || looksTechnicalOrSensitive(raw) ->
+            context.getString(R.string.tasks_err_generic)
+        else ->
+            sanitizeHistoryText(raw).ifBlank { context.getString(R.string.tasks_err_generic) }
+    }
+}
+
+private fun formatReadableOutputPath(rawPath: String): String? {
+    val clean = rawPath.trim()
+    if (clean.isEmpty()) return null
+    if (clean.contains("token", ignoreCase = true) || clean.contains("password", ignoreCase = true)) {
+        return null
+    }
+    val root = runCatching { Environment.getExternalStorageDirectory().absolutePath }.getOrNull()
+        ?: "/storage/emulated/0"
+    return when {
+        clean == root -> root
+        clean.startsWith("$root/") -> clean.removePrefix("$root/")
+        else -> clean
     }
 }

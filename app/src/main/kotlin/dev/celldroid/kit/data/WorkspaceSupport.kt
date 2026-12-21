@@ -97,8 +97,9 @@ internal class WorkspaceRuntime(
         stage: TaskStage,
         totalBytes: Long = 0L,
         outputPath: String = "",
+        source: String = "",
         block: PkgTaskBlock<T>,
-    ): T = taskCoordinator.run(title, detail, stage, totalBytes, outputPath) { listener, token ->
+    ): T = taskCoordinator.run(title, detail, stage, totalBytes, outputPath, source) { listener, token ->
         loadTelemetry()
         try {
             block(listener, token)

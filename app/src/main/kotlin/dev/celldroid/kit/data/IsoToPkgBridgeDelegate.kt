@@ -131,7 +131,7 @@ internal class IsoToPkgBridgeDelegate(
     suspend fun buildClassic2PkgFromIso(
         source: File, outputFile: File, discKey16: ByteArray? = null, title: String, titleId: String, contentId: String,
         config: File? = null, icon0: ByteArray? = null, pic1: ByteArray? = null, safTreeUri: Uri? = null,
-    ) = runtime.runGovernedTask("ISO → PKG", source.name, TaskStage.PACKING, outputPath = outputFile.path) { listener, token ->
+    ) = runtime.runGovernedTask("ISO → PKG", source.name, TaskStage.PACKING, outputPath = outputFile.path, source = "ISO Tools") { listener, token ->
         if (!source.extension.equals("enc", true)) require(discKey16?.size == 16)
         val doc = SfoTemplateFactory.createPreset(SfoPresetKind.CLASSIC_CON2, title, titleId)
         fun write(image: File) = pack(buildList {
@@ -221,7 +221,7 @@ internal class IsoToPkgBridgeDelegate(
     suspend fun convertDiscToDigitalPkg(
         sourceFolderOrIso: File, outputFile: File, contentId: String, updateFolderOrPkg: File? = null,
         resignEboot: Boolean = false, keyVault: UserKeyVault? = null,
-    ) = runtime.runGovernedTask("ISO → PKG", sourceFolderOrIso.name, TaskStage.PACKING, outputPath = outputFile.path) { listener, token ->
+    ) = runtime.runGovernedTask("ISO → PKG", sourceFolderOrIso.name, TaskStage.PACKING, outputPath = outputFile.path, source = "ISO Tools") { listener, token ->
         val keys = (keyVault ?: userKeyVault)?.load()
         try {
             val report = audit(sourceFolderOrIso, updateFolderOrPkg, keys, contentId, resignEboot)

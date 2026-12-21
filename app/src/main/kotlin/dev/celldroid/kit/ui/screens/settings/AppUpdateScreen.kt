@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -37,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -57,8 +59,17 @@ import dev.celldroid.kit.update.AppUpdateCheckResult
 import java.io.File
 import kotlin.math.roundToInt
 
+enum class AppUpdateCheckStatus {
+    IDLE,
+    NO_INTERNET,
+    SERVER_ERROR,
+    UP_TO_DATE,
+    UPDATE_AVAILABLE,
+}
+
 data class AppUpdateUiState(
     val isChecking: Boolean = false,
+    val checkStatus: AppUpdateCheckStatus = AppUpdateCheckStatus.IDLE,
     val result: AppUpdateCheckResult? = null,
     val isDownloading: Boolean = false,
     val downloadProgress: Float? = null,
@@ -83,7 +94,19 @@ fun AppUpdateScreen(
 ) {
     val scheme = MaterialTheme.colorScheme
     val release = state.result?.latestRelease
-    val hasUpdate = state.result?.hasUpdate == true && release != null
+    val hasUpdate = state.checkStatus == AppUpdateCheckStatus.UPDATE_AVAILABLE &&
+        state.result?.hasUpdate == true &&
+        release != null
+
+    LaunchedEffect(Unit) {
+        if (!state.isChecking &&
+            !state.isDownloading &&
+            state.downloadedApkFile == null &&
+            state.checkStatus == AppUpdateCheckStatus.IDLE
+        ) {
+            onCheckNow()
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -310,29 +333,45 @@ fun AppUpdateScreen(
                                     Text(stringResource(R.string.app_update_open_release_page))
                                 }
                             }
+
+                            if (!state.errorMessage.isNullOrBlank()) {
+                                Surface(
+                                    shape = PkgStudioShapes.medium,
+                                    color = scheme.errorContainer,
+                                    contentColor = scheme.onErrorContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Text(
+                                            text = state.errorMessage,
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                            }
                         }
 
-                        else -> {
+                        state.checkStatus == AppUpdateCheckStatus.NO_INTERNET -> {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Icon(
-                                    Icons.Rounded.CheckCircle,
+                                    Icons.Rounded.WifiOff,
                                     contentDescription = null,
-                                    tint = scheme.primary,
+                                    tint = scheme.error,
                                 )
                                 Text(
-                                    text = stringResource(R.string.app_update_up_to_date_title, currentVersion),
+                                    text = stringResource(R.string.app_update_no_internet),
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                            Text(
-                                text = stringResource(R.string.app_update_up_to_date_body),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = scheme.onSurfaceVariant,
-                            )
                             Button(
                                 onClick = onCheckNow,
                                 shapes = ButtonDefaults.shapes(),
@@ -343,25 +382,70 @@ fun AppUpdateScreen(
                                 Text(stringResource(R.string.app_update_check_now))
                             }
                         }
-                    }
 
-                    if (!state.errorMessage.isNullOrBlank()) {
-                        Surface(
-                            shape = PkgStudioShapes.medium,
-                            color = scheme.errorContainer,
-                            contentColor = scheme.onErrorContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
+                        state.checkStatus == AppUpdateCheckStatus.SERVER_ERROR -> {
                             Row(
-                                modifier = Modifier.padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(Icons.Rounded.ErrorOutline, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Text(
-                                    text = state.errorMessage,
-                                    style = MaterialTheme.typography.bodySmall,
+                                Icon(
+                                    Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = scheme.error,
                                 )
+                                Text(
+                                    text = stringResource(R.string.app_update_server_error),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Button(
+                                onClick = onCheckNow,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(MdSpacing.xs))
+                                Text(stringResource(R.string.app_update_check_now))
+                            }
+                        }
+
+                        state.checkStatus == AppUpdateCheckStatus.UP_TO_DATE -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                )
+                                Text(
+                                    text = stringResource(R.string.app_update_up_to_date_simple),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                            Button(
+                                onClick = onCheckNow,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(MdSpacing.xs))
+                                Text(stringResource(R.string.app_update_check_now))
+                            }
+                        }
+
+                        else -> {
+                            Button(
+                                onClick = onCheckNow,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(MdSpacing.xs))
+                                Text(stringResource(R.string.app_update_check_now))
                             }
                         }
                     }

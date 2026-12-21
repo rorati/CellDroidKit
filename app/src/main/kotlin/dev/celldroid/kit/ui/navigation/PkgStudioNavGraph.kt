@@ -124,6 +124,7 @@ import dev.celldroid.kit.di.AppContainer
 import dev.celldroid.kit.model.AppLanguage
 import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ConsoleProfile
+import dev.celldroid.kit.model.ModuleOrderRules
 import dev.celldroid.kit.model.PkgTaskState
 import dev.celldroid.kit.module.CdkCatalogFetchResult
 import dev.celldroid.kit.module.InstalledModuleRecord
@@ -137,11 +138,13 @@ import dev.celldroid.kit.ui.components.CompactPushState
 import dev.celldroid.kit.ui.components.ConsoleStatusBottomSheet
 import dev.celldroid.kit.ui.components.ConsoleSwitcherSheet
 import dev.celldroid.kit.ui.components.FloatingPillTabItem
+import dev.celldroid.kit.ui.components.LocalConsoleSelectorVisualState
 import dev.celldroid.kit.ui.components.LocalModalOverlayHost
 import dev.celldroid.kit.ui.components.StorageBrowserSheet
 import dev.celldroid.kit.ui.components.StoragePickerMode
 import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
 import dev.celldroid.kit.ui.components.TasksHistoryBottomSheet
+import dev.celldroid.kit.ui.components.rememberConsoleSelectorVisualState
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.kit.ui.modules.ModuleCardStatus
 import dev.celldroid.kit.ui.modules.ModuleHostScreen
@@ -149,6 +152,7 @@ import dev.celldroid.kit.ui.modules.ModuleHubItemUi
 import dev.celldroid.kit.ui.modules.ModulesHubUiState
 import dev.celldroid.kit.ui.modules.ModulesScreen
 import dev.celldroid.kit.ui.modules.PrivateCatalogTokenDialog
+import dev.celldroid.kit.ui.modules.resolveModuleIcon
 import dev.celldroid.kit.ui.modules.toModuleHubItemUi
 import dev.celldroid.kit.ui.screens.connect.ConnectConsoleScreen
 import dev.celldroid.kit.ui.screens.hub.HubEmbeddedApp
@@ -164,10 +168,13 @@ import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioHostScreen
 import dev.celldroid.kit.ui.screens.pkgstudio.PkgStudioTab
 import dev.celldroid.kit.ui.screens.savetools.ROUTE_SAVE_TOOLS
 import dev.celldroid.kit.ui.screens.settings.AboutScreen
+import dev.celldroid.kit.ui.screens.settings.AppUpdateCheckStatus
 import dev.celldroid.kit.ui.screens.settings.AppUpdateScreen
 import dev.celldroid.kit.ui.screens.settings.AppUpdateUiState
 import dev.celldroid.kit.ui.screens.settings.AppearanceSettingsScreen
 import dev.celldroid.kit.ui.screens.settings.KeysSettingsScreen
+import dev.celldroid.kit.ui.screens.settings.ModuleOrderEntry
+import dev.celldroid.kit.ui.screens.settings.ModuleOrderSettingsScreen
 import dev.celldroid.kit.ui.screens.settings.NotificationSettingsScreen
 import dev.celldroid.kit.ui.screens.settings.SettingsScreen
 import dev.celldroid.kit.ui.theme.MdSpacing
@@ -192,12 +199,13 @@ private const val ROUTE_ISO_TOOLS = "iso_tools"
 private const val ROUTE_MODULE_HOST = "module_host/{moduleId}?nonce={nonce}&uri={uri}"
 private const val ROUTE_SETTINGS_APPEARANCE = "settings_appearance"
 private const val ROUTE_SETTINGS_NOTIFICATIONS = "settings_notifications"
+private const val ROUTE_SETTINGS_MODULE_ORDER = "settings_module_order"
 private const val ROUTE_SETTINGS_PERFORMANCE = "settings_performance"
 private const val ROUTE_SETTINGS_KEYS = "settings_keys"
 private const val ROUTE_SETTINGS_ABOUT = "settings_about"
 private const val ROUTE_APP_UPDATE = "app_update"
-private const val PKG_STUDIO_BUILTIN_ID = "builtin-pkg-studio"
-private const val ISO_TOOLS_BUILTIN_ID = "builtin-iso-tools"
+private const val PKG_STUDIO_BUILTIN_ID = ModuleOrderRules.BUILTIN_PKG_STUDIO_ID
+private const val ISO_TOOLS_BUILTIN_ID = ModuleOrderRules.BUILTIN_ISO_TOOLS_ID
 private const val ROUTE_DEBUG_PERFORMANCE = "debug_performance"
 
 private sealed interface ConnectTarget {
@@ -243,6 +251,7 @@ private class NavGraphLiveState(
     var hubBeyondViewportCount by mutableIntStateOf(0)
     var overlaysClear by mutableStateOf(true)
     var hubInstalledModules by mutableStateOf<List<ModuleHubItemUi>>(emptyList())
+    var orderedModuleEntries by mutableStateOf<List<ModuleOrderEntry>>(emptyList())
     var isWmanInstalled by mutableStateOf(false)
     var availableAppUpdateVersion by mutableStateOf<String?>(null)
     var engineLabel by mutableStateOf("")
@@ -262,6 +271,7 @@ private class NavGraphLiveState(
     var onLaunchWmanApp: () -> Unit = {}
     var onRefreshModulesCatalog: (Boolean) -> Unit = {}
     var onStartFilePicker: (HubPickerTarget) -> Unit = {}
+    var onStartSystemCdkPicker: () -> Unit = {}
     var onInstallOrUpdateCatalogModule: (String) -> Unit = {}
     var onUninstallModule: (String) -> Unit = {}
     var onDismissCatalogError: () -> Unit = {}
@@ -710,8 +720,15 @@ fun PkgStudioNavGraph(
 
     fun onModuleInstalled(record: InstalledModuleRecord) {
         val (title, _) = resolveModuleDisplayStrings(record)
-        val msg = context.getString(R.string.cdk_imported, title, record.manifest.version)
+        val msg = context.getString(R.string.cdk_imported, title)
         catalogStatusMessage = msg
+        coroutineScope.launch {
+            container.preferencesStore.updatePreferences { prefs ->
+                prefs.copy(
+                    moduleOrder = ModuleOrderRules.appendIfCustomized(prefs.moduleOrder, record.manifest.id),
+                )
+            }
+        }
         showCompactPush(
             title = title,
             body = msg,
@@ -826,6 +843,11 @@ fun PkgStudioNavGraph(
                 val removedMsg = context.getString(R.string.cdk_removed, label)
                 catalogErrorMessage = null
                 catalogStatusMessage = removedMsg
+                container.preferencesStore.updatePreferences { prefs ->
+                    prefs.copy(
+                        moduleOrder = ModuleOrderRules.removeModuleId(prefs.moduleOrder, moduleId),
+                    )
+                }
                 showCompactPush(
                     title = label,
                     body = removedMsg,
@@ -858,6 +880,19 @@ fun PkgStudioNavGraph(
         if (appUpdateState.isChecking || appUpdateState.isDownloading) return
         coroutineScope.launch {
             appUpdateState = appUpdateState.copy(isChecking = true, errorMessage = null)
+            val hasInternet = withContext(Dispatchers.IO) {
+                AppUpdateClient.hasValidatedInternetAccess(context)
+            }
+            if (!hasInternet) {
+                appUpdateState = appUpdateState.copy(
+                    isChecking = false,
+                    checkStatus = if (silentErrors) AppUpdateCheckStatus.IDLE else AppUpdateCheckStatus.NO_INTERNET,
+                    result = if (silentErrors) appUpdateState.result else null,
+                    downloadedApkFile = if (silentErrors) appUpdateState.downloadedApkFile else null,
+                    errorMessage = null,
+                )
+                return@launch
+            }
             val preferredAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
             val outcome = withContext(Dispatchers.IO) {
                 runCatching {
@@ -869,16 +904,35 @@ fun PkgStudioNavGraph(
                 }
             }
             outcome.onSuccess { checkResult ->
+                val latest = checkResult.latestRelease
+                val hasValidPublishedVersion = latest != null &&
+                    AppUpdateClient.isValidPublishedVersion(latest.versionName) &&
+                    AppUpdateClient.isValidPublishedVersion(BuildConfig.VERSION_NAME)
+                if (!hasValidPublishedVersion) {
+                    appUpdateState = appUpdateState.copy(
+                        isChecking = false,
+                        checkStatus = if (silentErrors) AppUpdateCheckStatus.IDLE else AppUpdateCheckStatus.SERVER_ERROR,
+                        result = if (silentErrors) appUpdateState.result else null,
+                        downloadedApkFile = if (silentErrors) appUpdateState.downloadedApkFile else null,
+                        errorMessage = null,
+                    )
+                    return@onSuccess
+                }
+                val nextStatus = if (checkResult.hasUpdate) {
+                    AppUpdateCheckStatus.UPDATE_AVAILABLE
+                } else {
+                    AppUpdateCheckStatus.UP_TO_DATE
+                }
                 appUpdateState = appUpdateState.copy(
                     isChecking = false,
+                    checkStatus = nextStatus,
                     downloadedApkFile = appUpdateState.downloadedApkFile?.takeIf {
                         checkResult.hasUpdate && appUpdateState.result?.latestRelease?.tagName ==
-                            checkResult.latestRelease?.tagName
+                            latest?.tagName
                     },
                     result = checkResult,
                     errorMessage = null,
                 )
-                val latest = checkResult.latestRelease
                 if (checkResult.hasUpdate && latest != null) {
                     showCompactPush(
                         title = context.getString(R.string.hub_app_update_banner_title),
@@ -890,13 +944,20 @@ fun PkgStudioNavGraph(
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
+                val stillHasInternet = withContext(Dispatchers.IO) {
+                    AppUpdateClient.hasValidatedInternetAccess(context)
+                }
+                val failStatus = when {
+                    silentErrors -> AppUpdateCheckStatus.IDLE
+                    !stillHasInternet -> AppUpdateCheckStatus.NO_INTERNET
+                    else -> AppUpdateCheckStatus.SERVER_ERROR
+                }
                 appUpdateState = appUpdateState.copy(
                     isChecking = false,
-                    errorMessage = if (silentErrors) {
-                        null
-                    } else {
-                        context.getString(R.string.app_update_check_failed, err.message ?: "HTTP")
-                    },
+                    checkStatus = failStatus,
+                    result = if (silentErrors) appUpdateState.result else null,
+                    downloadedApkFile = if (silentErrors) appUpdateState.downloadedApkFile else null,
+                    errorMessage = null,
                 )
             }
         }
@@ -954,10 +1015,7 @@ fun PkgStudioNavGraph(
                 appUpdateState = appUpdateState.copy(
                     isDownloading = false,
                     downloadProgress = null,
-                    errorMessage = context.getString(
-                        R.string.app_update_download_failed,
-                        err.message ?: "I/O",
-                    ),
+                    errorMessage = context.getString(R.string.app_update_download_failed_simple),
                 )
             }
         }
@@ -1179,6 +1237,7 @@ fun PkgStudioNavGraph(
         moduleDownloadProgress,
         saveToolsTitle,
         saveToolsModuleDesc,
+        preferences.moduleOrder,
     ) {
         val installedById = installedModules.associateBy { it.manifest.id }
         val catalogEntries = catalogDocument?.modules.orEmpty()
@@ -1278,13 +1337,46 @@ fun PkgStudioNavGraph(
                 )
             }
         }
-        merged
+        val savedOrder = preferences.moduleOrder
+        if (savedOrder.isEmpty()) {
+            merged
+        } else {
+            val installedSection = merged.filter {
+                it.status == ModuleCardStatus.INCLUDED ||
+                    it.status == ModuleCardStatus.INSTALLED ||
+                    it.status == ModuleCardStatus.UPDATE_AVAILABLE
+            }
+            val availableSection = merged.filter { it.status == ModuleCardStatus.AVAILABLE }
+            ModuleOrderRules.sortBySavedOrder(installedSection, savedOrder) { it.id } + availableSection
+        }
     }
 
     val hubInstalledModules = remember(modulesItems) {
         modulesItems.filter {
             it.status == ModuleCardStatus.INSTALLED || it.status == ModuleCardStatus.UPDATE_AVAILABLE
         }
+    }
+
+    val orderedModuleEntries = remember(modulesItems) {
+        modulesItems
+            .filter {
+                it.status == ModuleCardStatus.INCLUDED ||
+                    it.status == ModuleCardStatus.INSTALLED ||
+                    it.status == ModuleCardStatus.UPDATE_AVAILABLE
+            }
+            .map { item ->
+                val icon = when (item.id) {
+                    PKG_STUDIO_BUILTIN_ID -> Icons.Rounded.Inventory2
+                    ISO_TOOLS_BUILTIN_ID -> Icons.Rounded.Album
+                    container.saveToolsFeature.builtInModuleId -> Icons.Rounded.SaveAlt
+                    else -> resolveModuleIcon(item.iconName)
+                }
+                ModuleOrderEntry(
+                    id = item.id,
+                    title = item.title,
+                    icon = icon,
+                )
+            }
     }
 
     val nativePrefixLocalized = stringResource(R.string.engine_native)
@@ -1411,6 +1503,7 @@ fun PkgStudioNavGraph(
     liveState.hubBeyondViewportCount = hubBeyondViewportCount
     liveState.overlaysClear = overlaysClear
     liveState.hubInstalledModules = hubInstalledModules
+    liveState.orderedModuleEntries = orderedModuleEntries
     liveState.isWmanInstalled = isWmanInstalled
     liveState.availableAppUpdateVersion = availableAppUpdateVersion
     liveState.engineLabel = engineLabel
@@ -1429,6 +1522,7 @@ fun PkgStudioNavGraph(
     liveState.onLaunchWmanApp = ::launchWmanApp
     liveState.onRefreshModulesCatalog = ::refreshModulesCatalog
     liveState.onStartFilePicker = ::startFilePicker
+    liveState.onStartSystemCdkPicker = { startSystemPicker(HubPickerTarget.LOCAL_CDK) }
     liveState.onInstallOrUpdateCatalogModule = ::installOrUpdateCatalogModule
     liveState.onUninstallModule = ::uninstallModule
     liveState.onDismissCatalogError = { catalogErrorMessage = null }
@@ -1566,6 +1660,29 @@ fun PkgStudioNavGraph(
                             true,
                         )
                     },
+                )
+            }
+
+            composable(route = ROUTE_SETTINGS_MODULE_ORDER) {
+                ModuleOrderSettingsScreen(
+                    entries = liveState.orderedModuleEntries,
+                    isCustomized = liveState.preferences.moduleOrder.isNotEmpty(),
+                    onSaveOrder = { orderedIds ->
+                        coroutineScope.launch {
+                            container.preferencesStore.updatePreferences {
+                                it.copy(moduleOrder = orderedIds)
+                            }
+                        }
+                    },
+                    onRestoreDefault = {
+                        coroutineScope.launch {
+                            container.preferencesStore.updatePreferences {
+                                it.copy(moduleOrder = emptyList())
+                            }
+                        }
+                        liveState.onShowSnackbar(context.getString(R.string.module_order_restored))
+                    },
+                    onBack = { liveState.onSafePopBackStack() },
                 )
             }
 
@@ -1790,12 +1907,17 @@ fun PkgStudioNavGraph(
                     val outcome = withContext(Dispatchers.IO) {
                         runCatching {
                             val module = container.cdkModuleRegistry.loadModule(moduleId)
-                            val host = container.createModuleHostServices(moduleId, picker::pick) { file ->
-                                coroutineScope.launch {
-                                    container.pkgStudioController.openLocalPackage(file)
-                                    liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
-                                }
-                            }
+                            val host = container.createModuleHostServices(
+                                moduleId = moduleId,
+                                pick = picker::pick,
+                                inspect = { file ->
+                                    coroutineScope.launch {
+                                        container.pkgStudioController.openLocalPackage(file)
+                                        liveState.onNavigateSingleTop(ROUTE_PKG_STUDIO)
+                                    }
+                                },
+                                moduleDisplayName = moduleTitle,
+                            )
                             module.createScreen(host, launchUri)
                         }
                     }
@@ -1813,6 +1935,12 @@ fun PkgStudioNavGraph(
                         title = moduleTitle,
                         controller = activeController,
                         onBack = { liveState.onSafePopBackStack() },
+                        activeConsole = liveState.preferences.activeConsole,
+                        consoleState = liveState.consoleState,
+                        onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
+                        activeTaskFlow = container.realRepository.activeTask,
+                        activeMetricsFlow = container.realRepository.activeTaskMetrics,
+                        onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                     )
                 } else {
                     Scaffold(
@@ -1868,7 +1996,11 @@ fun PkgStudioNavGraph(
         }
     }
 
-    CompositionLocalProvider(LocalModalOverlayHost provides modalOverlayHost) {
+    val consoleVisualState = rememberConsoleSelectorVisualState(consoleState)
+    CompositionLocalProvider(
+        LocalModalOverlayHost provides modalOverlayHost,
+        LocalConsoleSelectorVisualState provides consoleVisualState,
+    ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
@@ -1973,7 +2105,7 @@ fun PkgStudioNavGraph(
                                                     embeddedApps = buildList {
                                                         add(
                                                             HubEmbeddedApp(
-                                                                id = "pkg-studio",
+                                                                id = PKG_STUDIO_BUILTIN_ID,
                                                                 title = stringResource(R.string.pkg_studio_title),
                                                                 subtitle = stringResource(R.string.hub_pkg_studio_subtitle),
                                                                 icon = Icons.Rounded.Inventory2,
@@ -1985,7 +2117,7 @@ fun PkgStudioNavGraph(
                                                         )
                                                         add(
                                                             HubEmbeddedApp(
-                                                                id = "iso-tools",
+                                                                id = ISO_TOOLS_BUILTIN_ID,
                                                                 title = stringResource(R.string.hub_iso_tools_title),
                                                                 subtitle = stringResource(R.string.hub_iso_tools_subtitle),
                                                                 icon = Icons.Rounded.Album,
@@ -1998,7 +2130,7 @@ fun PkgStudioNavGraph(
                                                         if (container.saveToolsFeature.isIncluded) {
                                                             add(
                                                                 HubEmbeddedApp(
-                                                                    id = "save-tools",
+                                                                    id = container.saveToolsFeature.builtInModuleId,
                                                                     title = container.saveToolsFeature.hubCardTitle(),
                                                                     subtitle = container.saveToolsFeature.hubCardSubtitle(),
                                                                     icon = Icons.Rounded.SaveAlt,
@@ -2025,13 +2157,14 @@ fun PkgStudioNavGraph(
                                                     onOpenMoreModules = { liveState.onSelectTab(TopTab.MODULES) },
                                                     onOpenAppUpdate = { liveState.onNavigateSingleTop(ROUTE_APP_UPDATE) },
                                                     onOpenTaskProgress = { liveState.onOpenTasksPanel() },
+                                                    moduleOrder = prefs.moduleOrder,
                                                     onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                                                 )
 
                                                 TopTab.MODULES -> ModulesScreen(
                                                     state = liveState.modulesHubState,
                                                     onRefreshCatalog = { liveState.onRefreshModulesCatalog(true) },
-                                                    onImportLocalCdk = { liveState.onStartFilePicker(HubPickerTarget.LOCAL_CDK) },
+                                                    onImportLocalCdk = { liveState.onStartSystemCdkPicker() },
                                                     onInstallOrUpdate = { moduleId -> liveState.onInstallOrUpdateCatalogModule(moduleId) },
                                                     onOpenModule = { moduleId -> liveState.onOpenModuleHost(moduleId) },
                                                     onUninstallModule = { moduleId -> liveState.onUninstallModule(moduleId) },
@@ -2051,6 +2184,9 @@ fun PkgStudioNavGraph(
                                                     onLaunchWman = { liveState.onLaunchWmanApp() },
                                                     onDismissError = { liveState.onDismissCatalogError() },
                                                     onDismissStatus = { liveState.onDismissCatalogStatus() },
+                                                    activeTaskFlow = container.realRepository.activeTask,
+                                                    activeMetricsFlow = container.realRepository.activeTaskMetrics,
+                                                    onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                                                     showTechnicalDetails = BuildConfig.DEBUG,
                                                 )
 
@@ -2065,6 +2201,7 @@ fun PkgStudioNavGraph(
                                                     engineLabel = liveState.engineLabel,
                                                     onOpenAppearance = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_APPEARANCE) },
                                                     onOpenNotifications = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_NOTIFICATIONS) },
+                                                    onOpenModuleOrder = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_MODULE_ORDER) },
                                                     onOpenPerformance = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_PERFORMANCE) },
                                                     onOpenKeys = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_KEYS) },
                                                     keyVaultStatus = liveState.keyVaultStatus,
@@ -2098,6 +2235,9 @@ fun PkgStudioNavGraph(
                                                     },
                                                     onOpenAbout = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_ABOUT) },
                                                     onOpenPrivateTokenDialog = { liveState.onShowDebugTokenDialog() },
+                                                    activeTaskFlow = container.realRepository.activeTask,
+                                                    activeMetricsFlow = container.realRepository.activeTaskMetrics,
+                                                    onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                                                 )
                                             }
                                         }

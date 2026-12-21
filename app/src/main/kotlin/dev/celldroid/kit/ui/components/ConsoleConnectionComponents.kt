@@ -1,15 +1,18 @@
 package dev.celldroid.kit.ui.components
 
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,7 +27,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -34,10 +36,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Air
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Refresh
@@ -49,8 +52,6 @@ import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Warning
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -72,6 +73,8 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -80,12 +83,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -101,38 +107,133 @@ import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.ui.theme.MdSpacing
+import dev.celldroid.kit.ui.theme.expressivePressScale
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.util.Locale
 import kotlinx.coroutines.delay
 
+enum class ConsoleVisualKind {
+    IDLE,
+    BUSY,
+    CONNECTED,
+    ERROR,
+}
+
+private data class ConsoleVisualKey(
+    val kind: ConsoleVisualKind,
+    val identity: String,
+)
+
+private fun ConsoleConnectionState.toVisualKey(): ConsoleVisualKey = when (this) {
+    is ConsoleConnectionState.Disconnected -> ConsoleVisualKey(ConsoleVisualKind.IDLE, "idle")
+    is ConsoleConnectionState.Scanning -> ConsoleVisualKey(ConsoleVisualKind.BUSY, "busy")
+    is ConsoleConnectionState.Connecting -> ConsoleVisualKey(ConsoleVisualKind.BUSY, "busy")
+    is ConsoleConnectionState.Connected -> ConsoleVisualKey(
+        ConsoleVisualKind.CONNECTED,
+        "$profileId|$host:$port",
+    )
+    is ConsoleConnectionState.Offline -> ConsoleVisualKey(
+        ConsoleVisualKind.ERROR,
+        "$host|$message",
+    )
+}
+
 /**
- * Chip clicável da barra superior espelhando exatamente o `ConsoleSelectorChip` do wMANdroid.
+ * Estado compartilhado de animação do botão de conexão com o Console entre todas as telas.
+ * Permite que a varredura de 360° ou o pulso laranja continue do ponto exato ao abrir ferramentas
+ * ou módulos, sem reiniciar por recomposição ou atualizações de temperatura.
  */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Stable
+class ConsoleSelectorVisualState {
+    var currentKind by mutableStateOf(ConsoleVisualKind.IDLE)
+        internal set
+
+    val sweepProgress = Animatable(0f)
+    val pulseProgress = Animatable(0f)
+
+    internal var initialized: Boolean = false
+    internal var lastCompletedKey: Any? = null
+}
+
+val LocalConsoleSelectorVisualState = compositionLocalOf<ConsoleSelectorVisualState?> { null }
+
+@Composable
+fun rememberConsoleSelectorVisualState(
+    connectionState: ConsoleConnectionState,
+): ConsoleSelectorVisualState {
+    val reducedMotion = rememberReducedMotion()
+    val visualState = remember { ConsoleSelectorVisualState() }
+    val visualKey = remember(connectionState) { connectionState.toVisualKey() }
+
+    LaunchedEffect(visualKey, reducedMotion) {
+        val wasInitialized = visualState.initialized
+        visualState.initialized = true
+        visualState.currentKind = visualKey.kind
+
+        when (visualKey.kind) {
+            ConsoleVisualKind.IDLE -> {
+                visualState.lastCompletedKey = null
+                visualState.pulseProgress.snapTo(0f)
+                visualState.sweepProgress.snapTo(0f)
+            }
+
+            ConsoleVisualKind.BUSY -> {
+                visualState.lastCompletedKey = null
+                visualState.sweepProgress.snapTo(0f)
+                if (reducedMotion) {
+                    visualState.pulseProgress.snapTo(1f)
+                } else {
+                    visualState.pulseProgress.snapTo(0f)
+                    visualState.pulseProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+                            repeatMode = RepeatMode.Reverse,
+                        ),
+                    )
+                }
+            }
+
+            ConsoleVisualKind.CONNECTED, ConsoleVisualKind.ERROR -> {
+                visualState.pulseProgress.snapTo(0f)
+                val alreadyCompleted = visualState.lastCompletedKey == visualKey
+                if (reducedMotion || alreadyCompleted || (!wasInitialized && visualState.sweepProgress.value == 0f)) {
+                    visualState.sweepProgress.snapTo(1f)
+                    visualState.lastCompletedKey = visualKey
+                } else {
+                    visualState.sweepProgress.snapTo(0f)
+                    visualState.sweepProgress.animateTo(
+                        targetValue = 1f,
+                        animationSpec = tween(durationMillis = 650, easing = FastOutSlowInEasing),
+                    )
+                    visualState.lastCompletedKey = visualKey
+                }
+            }
+        }
+    }
+
+    return visualState
+}
+
+/**
+ * Botão circular compacto e animado de conexão com o Console, usado em todas as larguras de tela
+ * na tela inicial, ferramentas integradas e módulos opcionais.
+ */
 @Composable
 fun ConsoleSelectorChip(
     activeConsole: ConsoleProfile?,
     connectionState: ConsoleConnectionState,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false,
+    @Suppress("UNUSED_PARAMETER") compact: Boolean = true,
 ) {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    val hasProfile = activeConsole != null
-    val isConnected = connectionState is ConsoleConnectionState.Connected
-    val isBusy = (hasProfile && connectionState is ConsoleConnectionState.Connecting) ||
-        connectionState is ConsoleConnectionState.Scanning
-
-    val targetDotColor = when {
-        isConnected -> if (isDark) Color(0xFF22C55E) else Color(0xFF16A34A)
-        isBusy -> if (isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
-        else -> if (isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
-    }
-    val statusWord = when {
-        isConnected -> stringResource(R.string.console_chip_status_connected)
-        isBusy -> stringResource(R.string.console_chip_status_connecting)
-        else -> stringResource(R.string.console_chip_status_disconnected)
-    }
+    val scheme = MaterialTheme.colorScheme
+    val isDark = scheme.surface.luminance() < 0.5f
+    val reducedMotion = rememberReducedMotion()
+    val visualState = LocalConsoleSelectorVisualState.current
+        ?: rememberConsoleSelectorVisualState(connectionState)
+    val kind = visualState.currentKind
+    val interaction = remember { MutableInteractionSource() }
 
     val labelText = when {
         activeConsole != null -> activeConsole.name.ifBlank { activeConsole.host }
@@ -141,112 +242,148 @@ fun ConsoleSelectorChip(
         else -> stringResource(R.string.console_chip_connect)
     }
 
-    val reducedMotion = rememberReducedMotion()
-    val animatedDotColor by animateColorAsState(
-        targetValue = targetDotColor,
-        animationSpec = if (reducedMotion) snap() else MaterialTheme.motionScheme.fastEffectsSpec(),
-        label = "consoleSelectorDotColor",
-    )
-    val dotAlpha = if (isBusy && !reducedMotion) {
-        val pulseTransition = rememberInfiniteTransition(label = "consoleSelectorPulse")
-        val pulsed by pulseTransition.animateFloat(
-            initialValue = 1f,
-            targetValue = 0.4f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 700),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "consoleSelectorDotAlpha",
-        )
-        pulsed
-    } else {
-        1f
+    val statusWord = when (kind) {
+        ConsoleVisualKind.CONNECTED -> stringResource(R.string.console_chip_status_connected)
+        ConsoleVisualKind.BUSY -> stringResource(R.string.console_chip_status_connecting)
+        ConsoleVisualKind.ERROR -> stringResource(R.string.console_chip_status_failed)
+        ConsoleVisualKind.IDLE -> stringResource(R.string.console_chip_status_idle)
     }
 
-    val accessibilityStatus = if (!hasProfile && !isConnected && !isBusy) {
+    val accessibilityStatus = if (activeConsole == null && kind == ConsoleVisualKind.IDLE) {
         stringResource(R.string.console_chip_none_cd)
     } else {
         stringResource(R.string.console_chip_active_cd, labelText, statusWord)
     }
 
-    if (compact) {
-        val scheme = MaterialTheme.colorScheme
+    val neutralBorderColor = scheme.outlineVariant.copy(alpha = if (isDark) 0.32f else 0.26f)
+    val neutralFillColor = scheme.onBackground.copy(alpha = if (isDark) 0.09f else 0.06f)
+    val busyRingColor = if (isDark) Color(0xFFFB923C) else Color(0xFFEA580C)
+    val busyIconTint = if (isDark) Color(0xFFFACC15) else Color(0xFFCA8A04)
+    val connectedColor = if (isDark) Color(0xFF22C55E) else Color(0xFF16A34A)
+    val errorColor = if (isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
+
+    Box(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interaction,
+                indication = LocalIndication.current,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .semantics { contentDescription = accessibilityStatus },
+        contentAlignment = Alignment.Center,
+    ) {
         Box(
-            modifier = modifier
-                .minimumInteractiveComponentSize()
+            modifier = Modifier
+                .size(40.dp)
+                .expressivePressScale(interactionSource = interaction, pressedScale = 0.92f)
                 .clip(CircleShape)
-                .clickable(role = Role.Button, onClick = onClick)
-                .semantics { contentDescription = accessibilityStatus },
+                .background(neutralFillColor),
             contentAlignment = Alignment.Center,
         ) {
-            Surface(
-                shape = CircleShape,
-                color = scheme.onBackground.copy(alpha = if (isDark) 0.09f else 0.06f),
-                contentColor = scheme.onSurface,
-                border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = if (isDark) 0.30f else 0.24f)),
-                modifier = Modifier.size(40.dp),
-            ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val baseStrokePx = 1.dp.toPx()
+                val activeStrokePx = 2.dp.toPx()
+                val glowStrokePx = 4.5.dp.toPx()
+
+                fun drawRingArc(color: Color, sweepFraction: Float, ringAlpha: Float, glowAlpha: Float) {
+                    val clampedSweep = sweepFraction.coerceIn(0f, 1f)
+                    if (clampedSweep <= 0f) return
+                    val sweepAngle = 360f * clampedSweep
+                    val glowInset = glowStrokePx / 2f
+                    val glowSize = Size(size.width - glowStrokePx, size.height - glowStrokePx)
+                    drawArc(
+                        color = color.copy(alpha = glowAlpha),
+                        startAngle = -90f,
+                        sweepAngle = sweepAngle,
+                        useCenter = false,
+                        topLeft = Offset(glowInset, glowInset),
+                        size = glowSize,
+                        style = Stroke(width = glowStrokePx, cap = StrokeCap.Round),
+                    )
+                    val ringInset = activeStrokePx / 2f
+                    val ringSize = Size(size.width - activeStrokePx, size.height - activeStrokePx)
+                    drawArc(
+                        color = color.copy(alpha = ringAlpha),
+                        startAngle = -90f,
+                        sweepAngle = sweepAngle,
+                        useCenter = false,
+                        topLeft = Offset(ringInset, ringInset),
+                        size = ringSize,
+                        style = Stroke(width = activeStrokePx, cap = StrokeCap.Round),
+                    )
+                }
+
+                // Borda base discreta e neutra sempre presente sem preencher o interior
+                val baseInset = baseStrokePx / 2f
+                drawOval(
+                    color = neutralBorderColor,
+                    topLeft = Offset(baseInset, baseInset),
+                    size = Size(size.width - baseStrokePx, size.height - baseStrokePx),
+                    style = Stroke(width = baseStrokePx),
+                )
+
+                when (kind) {
+                    ConsoleVisualKind.IDLE -> Unit
+
+                    ConsoleVisualKind.BUSY -> {
+                        val pulse = if (reducedMotion) 0.75f else visualState.pulseProgress.value
+                        val ringAlpha = 0.55f + 0.45f * pulse
+                        val glowAlpha = 0.12f + 0.24f * pulse
+                        drawRingArc(
+                            color = busyRingColor,
+                            sweepFraction = 1f,
+                            ringAlpha = ringAlpha,
+                            glowAlpha = glowAlpha,
+                        )
+                    }
+
+                    ConsoleVisualKind.CONNECTED -> {
+                        val sweep = if (reducedMotion) 1f else visualState.sweepProgress.value
+                        drawRingArc(
+                            color = connectedColor,
+                            sweepFraction = sweep,
+                            ringAlpha = 0.96f,
+                            glowAlpha = 0.28f,
+                        )
+                    }
+
+                    ConsoleVisualKind.ERROR -> {
+                        val sweep = if (reducedMotion) 1f else visualState.sweepProgress.value
+                        drawRingArc(
+                            color = errorColor,
+                            sweepFraction = sweep,
+                            ringAlpha = 0.96f,
+                            glowAlpha = 0.28f,
+                        )
+                    }
+                }
+            }
+
+            Crossfade(
+                targetState = kind,
+                animationSpec = if (reducedMotion) snap() else tween(durationMillis = 220),
+                label = "consoleSelectorIconCrossfade",
+            ) { targetKind ->
+                val (iconVector, iconTint) = when (targetKind) {
+                    ConsoleVisualKind.IDLE -> Icons.Rounded.SportsEsports to scheme.onSurface
+                    ConsoleVisualKind.BUSY -> Icons.Rounded.Warning to busyIconTint
+                    ConsoleVisualKind.CONNECTED -> Icons.Rounded.Check to connectedColor
+                    ConsoleVisualKind.ERROR -> Icons.Rounded.Close to errorColor
+                }
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Icon(
-                        imageVector = Icons.Rounded.SportsEsports,
+                        imageVector = iconVector,
                         contentDescription = null,
+                        tint = iconTint,
                         modifier = Modifier.size(20.dp),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 6.dp, end = 6.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(animatedDotColor.copy(alpha = dotAlpha)),
                     )
                 }
             }
         }
-        return
     }
-
-    AssistChip(
-        onClick = onClick,
-        modifier = modifier
-            .heightIn(min = 40.dp)
-            .widthIn(max = 124.dp)
-            .semantics { contentDescription = accessibilityStatus },
-        shape = CircleShape,
-        leadingIcon = {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(animatedDotColor.copy(alpha = dotAlpha)),
-            )
-        },
-        label = {
-            Text(
-                text = labelText,
-                style = MaterialTheme.typography.labelLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clearAndSetSemantics {},
-            )
-        },
-        trailingIcon = {
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-            )
-        },
-        colors = AssistChipDefaults.assistChipColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            labelColor = MaterialTheme.colorScheme.onSurface,
-            trailingIconContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ),
-        border = AssistChipDefaults.assistChipBorder(
-            enabled = true,
-            borderColor = MaterialTheme.colorScheme.outlineVariant,
-        ),
-    )
 }
 
 /**

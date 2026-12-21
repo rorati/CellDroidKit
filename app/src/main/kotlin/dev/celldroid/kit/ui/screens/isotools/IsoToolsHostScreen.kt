@@ -563,7 +563,7 @@ fun IsoToolsHostScreen(
                             activeConsole = activeConsole,
                             connectionState = consoleState,
                             onClick = onOpenConsoleConnect,
-                            compact = !isWideScreen,
+                            compact = true,
                         )
                         TasksHeaderIconButton(
                             activeTask = activeTask,

@@ -651,7 +651,7 @@
     <string name="sfo_attribute_disc">Disc / network playback</string>
     <string name="sfo_attribute_screenshot">Screenshot / album</string>
 
-    <string name="cdk_imported">Module %1$s (%2$s) installed.</string>
+    <string name="cdk_imported">Module %1$s installed.</string>
     <string name="cdk_import_failed">Could not verify or install this module.</string>
     <string name="cdk_removed">Module %1$s removed.</string>
     <string name="cdk_open_failed">Could not open module %1$s.</string>
@@ -684,7 +684,7 @@
     <string name="modules_test_token">Test token</string>
     <string name="modules_status_included">Included in app</string>
     <string name="modules_status_installed">Installed</string>
-    <string name="modules_status_update">Update</string>
+    <string name="modules_status_update">Update available</string>
     <string name="modules_status_available">Available</string>
     <string name="pkg_studio_module_desc">Open, build, convert, merge and prepare PKG packages for FAT32 drives</string>
     <string name="modules_catalog_card_title">Expand with optional modules</string>
@@ -838,7 +838,7 @@
     <string name="hub_app_update_banner_title">CellDroidKit update</string>
     <string name="hub_app_update_banner_body">v%1$s available · Tap to update</string>
     <string name="hub_module_update_banner_title">Update: %1$s</string>
-    <string name="hub_module_update_banner_body">v%1$s ready · Tap to update</string>
+    <string name="hub_module_update_banner_body">Update available · Tap to update</string>
     <string name="hub_task_banner_sub">%1$d%% · Tap to view progress</string>
 
     <string name="wman_shortcut_title">wMANdroid</string>
@@ -1475,7 +1475,7 @@
     <string name="tasks_eta_short">ETA %1$s</string>
     <string name="tasks_status_completed">Done</string>
     <string name="tasks_status_cancelled">Cancelled</string>
-    <string name="tasks_status_failed">Error</string>
+    <string name="tasks_status_failed">Failed</string>
 
     <!-- ISO Tools (Included in app) -->
     <string name="action_refresh">Refresh</string>
@@ -1790,4 +1790,47 @@
     <string name="iso_err_access">Permission denied. Check file access.</string>
     <string name="iso_err_io">Could not read or write the file.</string>
     <string name="iso_err_operation">Operation failed. Check the selected files and options.</string>
+
+    <!-- CellDroidKit 1.3.0 -->
+    <string name="console_chip_status_failed">connection failed</string>
+    <string name="console_chip_status_idle">not connected</string>
+    <string name="app_update_no_internet">Your device has no internet connection.</string>
+    <string name="app_update_server_error">Could not connect to the update server.</string>
+    <string name="app_update_up_to_date_simple">Your app is up to date.</string>
+    <string name="app_update_download_failed_simple">Could not download the update.</string>
+    <string name="settings_module_order_title">Module order</string>
+    <string name="settings_module_order_desc_default">Default sequence on home and Modules</string>
+    <string name="settings_module_order_desc_custom">Custom sequence active</string>
+    <string name="module_order_subtitle">Drag the handle to reorder tools on the home screen and Modules tab.</string>
+    <string name="module_order_drag_handle_cd">Drag to reorder %1$s</string>
+    <string name="module_order_move_up">Move up</string>
+    <string name="module_order_move_down">Move down</string>
+    <string name="module_order_restore_default">Restore default order</string>
+    <string name="module_order_restore_confirm_title">Restore default order?</string>
+    <string name="module_order_restore_confirm_body">This only resets the sequence of tools. Your installed modules, shortcuts and other preferences will stay unchanged.</string>
+    <string name="module_order_restored">Default order restored.</string>
+    <string name="language_selector_label">Language</string>
+    <string name="language_selector_system_with_device">System default (%1$s)</string>
+    <string name="language_selector_en_us_option">English (US)</string>
+    <string name="language_selector_no_results">No language found</string>
+    <string name="language_selector_toggle_cd">Toggle language list</string>
+    <string name="tasks_history_button_cd">Task history</string>
+    <string name="tasks_detail_source">Source</string>
+    <string name="tasks_detail_status">Status</string>
+    <string name="tasks_detail_stage">Stage</string>
+    <string name="tasks_detail_started">Date &amp; time</string>
+    <string name="tasks_detail_duration">Duration</string>
+    <string name="tasks_detail_size">Size</string>
+    <string name="tasks_detail_processed">Processed</string>
+    <string name="tasks_detail_speed">Average speed</string>
+    <string name="tasks_detail_output">Output</string>
+    <string name="tasks_detail_details">Details</string>
+    <string name="tasks_expand_cd">Show operation details</string>
+    <string name="tasks_collapse_cd">Hide operation details</string>
+    <string name="tasks_err_storage_full">Not enough free storage space to complete the operation.</string>
+    <string name="tasks_err_permission">Storage access permission is required to read or save this file.</string>
+    <string name="tasks_err_not_found">The selected file or folder could not be found.</string>
+    <string name="tasks_err_network">Connection failed while transferring data. Check your network and try again.</string>
+    <string name="tasks_err_integrity">File verification failed. The file may be corrupted or incompatible.</string>
+    <string name="tasks_err_generic">The operation could not be completed. Check the selected files and try again.</string>
 </resources>

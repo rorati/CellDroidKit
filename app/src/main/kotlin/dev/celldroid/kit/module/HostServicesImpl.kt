@@ -68,6 +68,7 @@ class HostServicesImpl(
         context.getSharedPreferences(preferencesName(moduleId), Context.MODE_PRIVATE),
     private val pickDocument: suspend (Boolean) -> String? = { null },
     private val inspectPackage: (File) -> Unit = { error("PKG Studio") },
+    private val moduleDisplayName: String = moduleId,
 ) : ModuleServicesV2, dev.celldroid.api.ThemePackageService {
     override fun packTheme(source: File, output: File, contentId: String, finalized: Boolean) {
         require(moduleId == "theme-editor")
@@ -310,7 +311,12 @@ class HostServicesImpl(
         ): T {
             val coordinator = taskCoordinator
                 ?: return withContext(Dispatchers.Default) { block { _, _ -> } }
-            return coordinator.run(title = title, detail = detail, stage = TaskStage.PREPARING) { listener, _ ->
+            return coordinator.run(
+                title = title,
+                detail = detail,
+                stage = TaskStage.PREPARING,
+                source = moduleDisplayName.ifBlank { moduleId },
+            ) { listener, _ ->
                 block { fraction, message ->
                     val determinate = fraction != null
                     val scaled = ((fraction ?: 0f).coerceIn(0f, 1f) * PROGRESS_SCALE).toLong()

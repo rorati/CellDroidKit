@@ -10,12 +10,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -28,11 +26,11 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Reorder
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.Widgets
@@ -45,7 +43,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -61,19 +58,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.AppLanguage
 import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ColorPalettePreset
+import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.ThemeMode
+import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
@@ -81,11 +80,14 @@ import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
 import dev.celldroid.kit.ui.components.CellDroidSegmentedGroup
 import dev.celldroid.kit.ui.components.CellDroidSettingsRowItem
+import dev.celldroid.kit.ui.components.LanguageSelectorDropdown
+import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.components.labelRes
 import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.io.File
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -100,6 +102,7 @@ fun SettingsScreen(
     engineLabel: String,
     onOpenAppearance: () -> Unit,
     onOpenNotifications: () -> Unit,
+    onOpenModuleOrder: () -> Unit = {},
     onOpenPerformance: () -> Unit,
     onOpenKeys: () -> Unit = {},
     keyVaultStatus: UserKeyVaultStatus = UserKeyVaultStatus(),
@@ -115,17 +118,21 @@ fun SettingsScreen(
     onSaveManifestChange: (Boolean) -> Unit,
     onOpenAbout: () -> Unit,
     onOpenPrivateTokenDialog: () -> Unit,
+    activeTaskFlow: StateFlow<PkgTaskUi?>? = null,
+    activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
+    onOpenTasksPanel: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val reducedMotion = rememberReducedMotion()
     val motionScheme = MaterialTheme.motionScheme
     val scheme = MaterialTheme.colorScheme
     val isDark = CellDroidCardTokens.isDarkSurface()
+    val activeTask = activeTaskFlow?.collectAsStateWithLifecycle()?.value
+    val activeMetrics = activeMetricsFlow?.collectAsStateWithLifecycle()?.value
 
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showStorageDialog by rememberSaveable { mutableStateOf(false) }
-    var showLanguageDialog by rememberSaveable { mutableStateOf(false) }
 
     val q = searchQuery.trim()
     fun matches(vararg parts: String): Boolean =
@@ -169,13 +176,23 @@ fun SettingsScreen(
             onClick = onOpenNotifications,
         ),
         CellDroidSettingsRowItem(
-            key = "language",
-            icon = Icons.Rounded.Translate,
-            title = stringResource(R.string.settings_language_title),
-            subtitle = stringResource(preferences.appLanguage.labelRes()),
-            onClick = { showLanguageDialog = true },
+            key = "module_order",
+            icon = Icons.Rounded.Reorder,
+            title = stringResource(R.string.settings_module_order_title),
+            subtitle = if (preferences.moduleOrder.isNotEmpty()) {
+                stringResource(R.string.settings_module_order_desc_custom)
+            } else {
+                stringResource(R.string.settings_module_order_desc_default)
+            },
+            onClick = onOpenModuleOrder,
         ),
     ).filter { matches(it.title, it.subtitle.orEmpty()) }
+
+    val showLanguageSelector = matches(
+        stringResource(R.string.settings_language_title),
+        stringResource(R.string.language_selector_label),
+        stringResource(preferences.appLanguage.labelRes()),
+    )
 
     val performanceRows = listOf(
         CellDroidSettingsRowItem(
@@ -346,18 +363,30 @@ fun SettingsScreen(
                     Text(
                         text = stringResource(R.string.settings_screen_title),
                         fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 },
                 actions = {
-                    CellDroidHeaderIconButton(
-                        onClick = {
-                            searchOpen = !searchOpen
-                            if (!searchOpen) searchQuery = ""
-                        },
-                        icon = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
-                        contentDescription = stringResource(R.string.settings_search_hint),
-                        modifier = Modifier.padding(end = 10.dp),
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(end = 8.dp),
+                    ) {
+                        TasksHeaderIconButton(
+                            activeTask = activeTask,
+                            activeMetrics = activeMetrics,
+                            onClick = onOpenTasksPanel,
+                        )
+                        CellDroidHeaderIconButton(
+                            onClick = {
+                                searchOpen = !searchOpen
+                                if (!searchOpen) searchQuery = ""
+                            },
+                            icon = if (searchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                            contentDescription = stringResource(R.string.settings_search_hint),
+                        )
+                    }
                 },
             )
         },
@@ -365,7 +394,8 @@ fun SettingsScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .imePadding(),
             contentPadding = PaddingValues(
                 start = MdSpacing.md,
                 top = MdSpacing.xs,
@@ -401,14 +431,33 @@ fun SettingsScreen(
                 }
             }
 
-            if (personalizationRows.isNotEmpty()) {
+            if (personalizationRows.isNotEmpty() || showLanguageSelector) {
                 item(key = "sec_personalization", contentType = "section") {
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         CellDroidSectionHeader(
                             icon = Icons.Rounded.Tune,
                             title = stringResource(R.string.settings_section_personalization),
                         )
-                        CellDroidSegmentedGroup(personalizationRows)
+                        if (personalizationRows.isNotEmpty()) {
+                            CellDroidSegmentedGroup(personalizationRows)
+                        }
+                        if (showLanguageSelector) {
+                            Surface(
+                                shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                                color = CellDroidCardTokens.cardFill(),
+                                contentColor = scheme.onSurface,
+                                border = CellDroidCardTokens.cardBorder(),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Box(modifier = Modifier.padding(14.dp)) {
+                                    LanguageSelectorDropdown(
+                                        selectedLanguage = preferences.appLanguage,
+                                        onSelectLanguage = onLanguageChange,
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -487,6 +536,7 @@ fun SettingsScreen(
 
             if (
                 personalizationRows.isEmpty() &&
+                !showLanguageSelector &&
                 performanceRows.isEmpty() &&
                 filesRows.isEmpty() &&
                 integrationsRows.isEmpty() &&
@@ -597,51 +647,6 @@ fun SettingsScreen(
                 shapes = ButtonDefaults.shapes(),
             ) {
                 Text(stringResource(R.string.action_cancel))
-            }
-        },
-    )
-
-    CellDroidAnimatedDialog(
-        visible = showLanguageDialog,
-        onDismissRequest = { showLanguageDialog = false },
-        icon = { Icon(Icons.Rounded.Translate, contentDescription = null, tint = scheme.primary) },
-        title = { Text(stringResource(R.string.settings_language_title)) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                AppLanguage.entries.forEach { lang ->
-                    val selected = preferences.appLanguage == lang
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = MdSpacing.minTouchTarget)
-                            .clip(RoundedCornerShape(12.dp))
-                            .selectable(
-                                selected = selected,
-                                role = Role.RadioButton,
-                                onClick = {
-                                    showLanguageDialog = false
-                                    onLanguageChange(lang)
-                                },
-                            )
-                            .padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = selected, onClick = null)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = stringResource(lang.labelRes()),
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { showLanguageDialog = false },
-                shapes = ButtonDefaults.shapes(),
-            ) {
-                Text(stringResource(R.string.action_close))
             }
         },
     )

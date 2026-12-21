@@ -11,7 +11,9 @@ import dev.celldroid.kit.ui.components.CellDroidFloatingPillBar
 import dev.celldroid.kit.ui.components.FloatingPillTabItem
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.launch
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
@@ -31,6 +33,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -39,8 +42,15 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.celldroid.api.ModuleScreenController
 import dev.celldroid.kit.R
+import dev.celldroid.kit.console.ConsoleConnectionState
+import dev.celldroid.kit.model.ConsoleProfile
+import dev.celldroid.kit.model.PkgTaskUi
+import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
+import dev.celldroid.kit.ui.components.ConsoleSelectorChip
+import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.theme.MdSpacing
+import kotlinx.coroutines.flow.StateFlow
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -48,8 +58,16 @@ fun ModuleHostScreen(
     title: String,
     controller: ModuleScreenController,
     onBack: () -> Unit,
+    activeConsole: ConsoleProfile? = null,
+    consoleState: ConsoleConnectionState = ConsoleConnectionState.Disconnected,
+    onOpenConsoleConnect: (() -> Unit)? = null,
+    activeTaskFlow: StateFlow<PkgTaskUi?>? = null,
+    activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
+    onOpenTasksPanel: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
+    val activeTask = activeTaskFlow?.collectAsStateWithLifecycle()?.value
+    val activeMetrics = activeMetricsFlow?.collectAsStateWithLifecycle()?.value
     val pages = controller as? PagedModuleController
     val titles = pages?.pageTitles.orEmpty()
     val pager = rememberPagerState { titles.size.coerceAtLeast(1) }
@@ -132,12 +150,33 @@ fun ModuleHostScreen(
                     )
                 },
                 actions = {
-                    if (spec.isBusy) {
-                        LoadingIndicator(
-                            modifier = Modifier
-                                .padding(horizontal = MdSpacing.sm)
-                                .size(24.dp),
-                        )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(end = 8.dp),
+                    ) {
+                        if (spec.isBusy) {
+                            LoadingIndicator(
+                                modifier = Modifier
+                                    .padding(horizontal = MdSpacing.xs)
+                                    .size(22.dp),
+                            )
+                        }
+                        if (onOpenConsoleConnect != null) {
+                            ConsoleSelectorChip(
+                                activeConsole = activeConsole,
+                                connectionState = consoleState,
+                                onClick = onOpenConsoleConnect,
+                                compact = true,
+                            )
+                        }
+                        if (onOpenTasksPanel != null) {
+                            TasksHeaderIconButton(
+                                activeTask = activeTask,
+                                activeMetrics = activeMetrics,
+                                onClick = onOpenTasksPanel,
+                            )
+                        }
                     }
                 },
             )
