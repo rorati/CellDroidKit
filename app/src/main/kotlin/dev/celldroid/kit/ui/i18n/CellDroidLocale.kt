@@ -41,32 +41,6 @@ object CellDroidLocale {
         if (!list.isEmpty) list[0] else Locale.getDefault()
     }.getOrElse { Locale.getDefault() }
 
-    /**
-     * Retorna o nome legível do idioma atual do sistema Android no idioma ativo do app,
-     * para exibição ao lado de "Padrão do sistema".
-     */
-    fun formatSystemLanguageDisplayName(displayLocale: Locale): String {
-        val sys = resolveSystemLocale()
-        val lang = sys.language.lowercase(Locale.ROOT)
-        val country = sys.country.uppercase(Locale.ROOT)
-        val displayLang = displayLocale.language.lowercase(Locale.ROOT)
-        if (lang == "pt" && country == "BR") {
-            return when (displayLang) {
-                "pt" -> "Português do Brasil"
-                "es" -> "Portugués de Brasil"
-                else -> "Portuguese (Brazil)"
-            }
-        }
-        val rawName = runCatching {
-            sys.getDisplayName(displayLocale).takeIf { it.isNotBlank() }
-                ?: sys.getDisplayLanguage(displayLocale)
-        }.getOrNull().orEmpty().trim()
-        if (rawName.isEmpty()) return sys.toLanguageTag()
-        return rawName.replaceFirstChar { ch ->
-            if (ch.isLowerCase()) ch.titlecase(displayLocale) else ch.toString()
-        }
-    }
-
     fun resolveLocale(language: AppLanguage): Locale = when (language) {
         AppLanguage.PT_BR -> Locale.forLanguageTag("pt-BR")
         AppLanguage.EN_US -> Locale.US

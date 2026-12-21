@@ -151,23 +151,6 @@ internal class PkgOperationsDelegate(
     private val _folderDraft = MutableStateFlow<PkgFolderDraft?>(null)
     val folderDraft: StateFlow<PkgFolderDraft?> = _folderDraft.asStateFlow()
 
-    private suspend fun <T> runPkgTask(
-        title: String,
-        detail: String,
-        stage: TaskStage,
-        totalBytes: Long = 0L,
-        outputPath: String = "",
-        block: dev.celldroid.kit.service.PkgTaskBlock<T>,
-    ): T = runtime.runGovernedTask(
-        title = title,
-        detail = detail,
-        stage = stage,
-        totalBytes = totalBytes,
-        outputPath = outputPath,
-        source = "PKG Studio",
-        block = block,
-    )
-
     // ------------------------------------------------------------------ Inspeção
 
     private fun str(resId: Int, fallback: String, vararg args: Any): String =
@@ -333,7 +316,7 @@ internal class PkgOperationsDelegate(
     suspend fun computeCurrentPackageHashes(): FileDigestResult {
         val state = _inspection.value ?: throw IOException("Nenhum pacote aberto para calcular hash.")
         val srcPath = state.sourcePath
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_hash, "Calcular SHA-256 / SHA-1"),
             detail = state.summary.fileName,
             stage = TaskStage.VERIFYING,
@@ -363,7 +346,7 @@ internal class PkgOperationsDelegate(
         _integrityStates.update { it + (key to PkgIntegrityState.CHECKING) }
         return try {
             val totalSize = withContext(runtime.ioDispatcher) { runtime.packageSize(file) }
-            val report = runPkgTask(
+            val report = runtime.runGovernedTask(
                 title = str(R.string.task_title_verify, "Verificar integridade"),
                 detail = file.name,
                 stage = TaskStage.VERIFYING,
@@ -399,7 +382,7 @@ internal class PkgOperationsDelegate(
         return try {
             val ctx = runtime.requireContext()
             val estBytes = withContext(runtime.ioDispatcher) { safUriLength(docUri) }
-            val report = runPkgTask(
+            val report = runtime.runGovernedTask(
                 title = str(R.string.task_title_verify, "Verificar integridade"),
                 detail = displayName,
                 stage = TaskStage.VERIFYING,
@@ -436,7 +419,7 @@ internal class PkgOperationsDelegate(
     ): UnpackResult {
         val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
         val totalSize = withContext(runtime.ioDispatcher) { runtime.packageSize(pkgFile) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (selectedPaths == null && preset == UnpackPreset.ALL) {
                 str(R.string.task_title_extract, "Extrair pacote")
             } else {
@@ -473,7 +456,7 @@ internal class PkgOperationsDelegate(
         val ctx = runtime.requireContext()
         val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
         val totalSize = withContext(runtime.ioDispatcher) { runtime.packageSize(pkgFile) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_extract, "Extrair pacote"),
             detail = pkgFile.name,
             stage = TaskStage.UNPACKING,
@@ -504,7 +487,7 @@ internal class PkgOperationsDelegate(
         val ctx = runtime.requireContext()
         val writeManifest = runtime.preferencesStore.preferences.value.saveRepackManifest
         val estBytes = withContext(runtime.ioDispatcher) { safUriLength(docUri) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_extract, "Extrair pacote"),
             detail = displayName,
             stage = TaskStage.UNPACKING,
@@ -623,7 +606,7 @@ internal class PkgOperationsDelegate(
             packageType = options.packageType ?: inferred?.packageType,
             installDirectory = options.installDirectory ?: inferred?.installDirectory,
         )
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (finalOptions.finalized == true) {
                 str(R.string.task_title_pack_finalized, "Empacotar (Finalizado)")
             } else {
@@ -657,7 +640,7 @@ internal class PkgOperationsDelegate(
         maxPkgBytes: Long = dev.celldroid.core.service.PkgFolderChunkPlanner.DEFAULT_MAX_PKG_BYTES,
     ): PkgMultiPartPackResult {
         val options = toPackOptions(request)
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_pack_multipart, "Criar pacotes divididos FAT32"),
             detail = sourceDir.name,
             stage = TaskStage.PACKING,
@@ -698,7 +681,7 @@ internal class PkgOperationsDelegate(
         userId: String = "00000001",
     ): PackResult {
         require(files.isNotEmpty()) { "Selecione ao menos um arquivo." }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_pack_atomic, "Criar pacote"),
             detail = files.first().name,
             stage = TaskStage.PACKING,
@@ -751,7 +734,7 @@ internal class PkgOperationsDelegate(
         val hasCustomTarget = options.profile == FolderProfile.CUSTOM_PATH &&
             !options.customHddTargetPath.isNullOrBlank() &&
             !File(sourceDir, FolderValidator.CUSTOM_ROOT).isDirectory
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (options.finalized == true) {
                 str(R.string.task_title_pack_finalized, "Empacotar (Finalizado)")
             } else {
@@ -791,7 +774,7 @@ internal class PkgOperationsDelegate(
     ): ResignResult {
         val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
         val size = withContext(runtime.ioDispatcher) { runtime.packageSize(sourceFile) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (finalized) {
                 str(R.string.task_title_convert_finalized, "Converter para Modo Finalizado")
             } else {
@@ -829,7 +812,7 @@ internal class PkgOperationsDelegate(
         val ctx = runtime.requireContext()
         val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
         val size = withContext(runtime.ioDispatcher) { runtime.packageSize(sourceFile) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (finalized) {
                 str(R.string.task_title_convert_finalized, "Converter para Finalizado")
             } else {
@@ -862,7 +845,7 @@ internal class PkgOperationsDelegate(
         val ctx = runtime.requireContext()
         val finalized = targetMode == PkgOutputMode.FINALIZED_HAN
         val estBytes = withContext(runtime.ioDispatcher) { safUriLength(docUri) }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (finalized) {
                 str(R.string.task_title_convert_finalized, "Converter para Finalizado")
             } else {
@@ -903,7 +886,7 @@ internal class PkgOperationsDelegate(
         outputFile: File,
         replacements: List<PkgVirtualEntry> = emptyList(),
         removals: Set<String> = emptySet(),
-    ): PackResult = runPkgTask(
+    ): PackResult = runtime.runGovernedTask(
         title = str(R.string.task_title_patch, "Aplicar alterações ao PKG"), detail = sourceFile.name,
         stage = TaskStage.PACKING, outputPath = outputFile.absolutePath,
     ) { listener, token ->
@@ -963,7 +946,7 @@ internal class PkgOperationsDelegate(
         val totalInputBytes = withContext(runtime.ioDispatcher) {
             sourcePackages.sumOf { runtime.packageSize(it) }
         }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (options.finalized) {
                 str(R.string.task_title_merge_finalized, "Mesclar pacotes (Finalizado)")
             } else {
@@ -1000,7 +983,7 @@ internal class PkgOperationsDelegate(
         val totalInputBytes = withContext(runtime.ioDispatcher) {
             sourcePackages.sumOf { runtime.packageSize(it) }
         }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = if (options.finalized) {
                 str(R.string.task_title_merge_finalized, "Mesclar pacotes (Finalizado)")
             } else {
@@ -1047,7 +1030,7 @@ internal class PkgOperationsDelegate(
         }
     }
 
-    suspend fun batchVerifyFolder(dir: File): PkgBatchReport<PkgVerificationReport> = runPkgTask(
+    suspend fun batchVerifyFolder(dir: File): PkgBatchReport<PkgVerificationReport> = runtime.runGovernedTask(
         title = str(R.string.task_title_batch_verify, "Verificar lote"), detail = dir.name, stage = TaskStage.VERIFYING,
     ) { listener, token ->
         val files = packagesIn(dir)
@@ -1061,7 +1044,7 @@ internal class PkgOperationsDelegate(
         dir: File,
         outputDir: File,
         targetMode: PkgOutputMode,
-    ): PkgBatchReport<ResignResult> = runPkgTask(
+    ): PkgBatchReport<ResignResult> = runtime.runGovernedTask(
         title = str(R.string.task_title_batch_convert, "Converter lote"), detail = dir.name,
         stage = TaskStage.SIGNING, outputPath = outputDir.absolutePath,
     ) { listener, token ->
@@ -1089,7 +1072,7 @@ internal class PkgOperationsDelegate(
         preset: UnpackPreset = UnpackPreset.ALL,
         naming: UnpackFolderNaming = UnpackFolderNaming.PACKAGE_NAME,
         cumulativeIntoSingleFolder: Boolean = false,
-    ): PkgBatchReport<UnpackResult> = runPkgTask(
+    ): PkgBatchReport<UnpackResult> = runtime.runGovernedTask(
         title = str(R.string.task_title_batch_extract, "Extrair vários pacotes"),
         detail = dir.name,
         stage = TaskStage.UNPACKING,
@@ -1124,7 +1107,7 @@ internal class PkgOperationsDelegate(
         deleteSourceAfter: Boolean = false,
     ): List<File> {
         val total = withContext(runtime.ioDispatcher) { source.length() }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_fat32_split, "Dividir para FAT32"),
             detail = source.name,
             stage = TaskStage.SPLITTING,
@@ -1157,7 +1140,7 @@ internal class PkgOperationsDelegate(
             if (found.isEmpty()) throw IOException("Nenhuma parte .66600 encontrada para ${firstPart.name}")
             found to found.sumOf { it.length() }
         }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_fat32_join, "Juntar partes FAT32"),
             detail = firstPart.name,
             stage = TaskStage.JOINING,
@@ -1181,7 +1164,7 @@ internal class PkgOperationsDelegate(
         val estBytes = withContext(runtime.ioDispatcher) {
             sourceFile?.length() ?: sourceUri?.let(::safUriLength) ?: 0L
         }
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_fat32_split, "Dividir para FAT32"),
             detail = sourceName,
             stage = TaskStage.SPLITTING,
@@ -1224,7 +1207,7 @@ internal class PkgOperationsDelegate(
         sourceDocUri: Uri? = null,
     ): String {
         val ctx = runtime.requireContext()
-        return runPkgTask(
+        return runtime.runGovernedTask(
             title = str(R.string.task_title_fat32_join, "Juntar partes FAT32"),
             detail = firstPartName,
             stage = TaskStage.JOINING,

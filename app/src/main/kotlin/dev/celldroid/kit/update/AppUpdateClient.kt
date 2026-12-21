@@ -2,8 +2,6 @@ package dev.celldroid.kit.update
 
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -238,39 +236,6 @@ class AppUpdateClient(
 
         internal fun normalizeVersion(raw: String): String =
             raw.trim().removePrefix("v").removePrefix("V")
-
-        /**
-         * Verifica se [raw] representa uma versão publicada válida para comparação SemVer
-         * (ao menos `major.minor` numéricos e sufixos válidos).
-         */
-        fun isValidPublishedVersion(raw: String?): Boolean {
-            if (raw.isNullOrBlank()) return false
-            val clean = normalizeVersion(raw).substringBefore('+')
-            if (clean.isEmpty()) return false
-            val corePart = clean.substringBefore('-')
-            val segments = corePart.split('.')
-            if (segments.size < 2) return false
-            if (segments.any { it.isEmpty() || it.any { ch -> !ch.isDigit() } }) return false
-            val prePart = clean.substringAfter('-', missingDelimiterValue = "")
-            if ('-' in clean && prePart.isEmpty()) return false
-            if (prePart.isNotEmpty() && prePart.any { ch -> !ch.isLetterOrDigit() && ch != '.' && ch != '-' }) {
-                return false
-            }
-            return true
-        }
-
-        /**
-         * Verifica se o aparelho tem acesso validado à internet (estar apenas em Wi-Fi sem saída
-         * externa retorna `false`).
-         */
-        fun hasValidatedInternetAccess(context: Context): Boolean = runCatching {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false
-            val network = cm.activeNetwork ?: return false
-            val caps = cm.getNetworkCapabilities(network) ?: return false
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        }.getOrDefault(false)
 
         internal fun sanitizeApkFileName(name: String): String {
             val leaf = name.substringAfterLast('/').substringAfterLast('\\').ifBlank { "celldroidkit-update.apk" }

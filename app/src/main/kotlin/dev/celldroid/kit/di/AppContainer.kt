@@ -304,13 +304,11 @@ class AppContainer(
         moduleId: String,
         pick: suspend (Boolean) -> String? = { null },
         inspect: (File) -> Unit = { pkgStudioController.openLocalPackage(it) },
-        moduleDisplayName: String = moduleId,
     ): HostServicesImpl {
         syncLocaleTag()
         return HostServicesImpl(
             pickDocument = pick,
             inspectPackage = inspect,
-            moduleDisplayName = moduleDisplayName,
             context = context.applicationContext,
             moduleId = moduleId,
             cryptoProvider = cryptoProvider,

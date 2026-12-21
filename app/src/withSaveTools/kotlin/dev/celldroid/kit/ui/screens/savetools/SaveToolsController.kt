@@ -5690,7 +5690,6 @@ class SaveToolsController(
         outputPath: String = "",
         block: PkgTaskBlock<T>,
     ): T = taskCoordinator.run(
-        source = "Save Tools",
         title = sanitizeInternalStoragePaths(title),
         detail = sanitizeInternalStoragePaths(detail),
         stage = stage,

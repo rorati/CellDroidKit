@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.3.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.3.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.2.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.2.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
@@ -41,8 +41,6 @@ Baixe o **[APK assinado](https://github.com/rorati/CellDroidKit/releases/latest)
 ---
 
 ## Destaques
-
-Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arraste as ferramentas para definir a ordem e pesquise um idioma ou siga o idioma do sistema. O botão de pasta na aba Módulos importa arquivos `.cdk` locais.
 
 - **Central de ferramentas**
   - Cards de acesso rápido para o **PKG Studio**, o **ISO Tools**, o **Save Tools**, os módulos instalados, o atalho do **wMANdroid** e **Mais módulos**.
@@ -93,7 +91,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
 
 ## Ferramentas opcionais
 
-Estes módulos usam a API 2 do CellDroidKit 1.3.0. PKG Studio, ISO Tools e Save Tools já vêm no app.
+Estes módulos usam a API 2 do CellDroidKit 1.2.0. PKG Studio, ISO Tools e Save Tools já vêm no app.
 
 | Módulo | O que você pode fazer | Acesso |
 |---|---|---|

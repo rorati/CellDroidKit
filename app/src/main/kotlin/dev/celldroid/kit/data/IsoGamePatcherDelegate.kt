@@ -97,7 +97,6 @@ internal class IsoGamePatcherDelegate(
         detail = gameFolder.name,
         stage = TaskStage.PREPARING,
         outputPath = gameFolder.absolutePath,
-        source = "ISO Tools",
     ) { listener, token ->
         checkSafePathLocal(gameFolder)
         require(gameFolder.isDirectory) { "Pasta de jogo não encontrada: ${gameFolder.name}" }
@@ -304,7 +303,6 @@ internal class IsoGamePatcherDelegate(
             detail = "${requests.size} pasta(s)",
             stage = TaskStage.PACKING,
             outputPath = requests.first().outputFile.absoluteFile.parentFile?.absolutePath.orEmpty(),
-            source = "ISO Tools",
         ) { listener, token ->
             val results = ArrayList<BatchIsoItemResult>(requests.size)
             for ((idx, req) in requests.withIndex()) {

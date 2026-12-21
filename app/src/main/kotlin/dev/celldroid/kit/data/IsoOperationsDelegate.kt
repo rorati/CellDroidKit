@@ -39,23 +39,6 @@ internal class IsoOperationsDelegate(
     private val bridge = IsoToPkgBridgeDelegate(runtime, userKeyVault)
     val recentIsoPaths = runtime.preferencesStore.recentIsoPaths
 
-    private suspend fun <T> runIsoTask(
-        title: String,
-        detail: String,
-        stage: TaskStage,
-        totalBytes: Long = 0L,
-        outputPath: String = "",
-        block: dev.celldroid.kit.service.PkgTaskBlock<T>,
-    ): T = runtime.runGovernedTask(
-        title = title,
-        detail = detail,
-        stage = stage,
-        totalBytes = totalBytes,
-        outputPath = outputPath,
-        source = "ISO Tools",
-        block = block,
-    )
-
     private fun newSink(file: File) = DeferredOutputSink { SingleFileOutputSink(file, failIfExists = true) }
 
     private fun folderSize(folder: File) = java.nio.file.Files.walk(folder.toPath()).use { paths ->
@@ -73,7 +56,7 @@ internal class IsoOperationsDelegate(
         output: File? = null,
         size: () -> Long = { imageSize(source) },
         block: (TaskProgressListener, CancellationToken) -> T,
-    ) = runIsoTask(title, source.name, TaskStage.PREPARING, outputPath = output?.absolutePath.orEmpty()) { listener, token ->
+    ) = runtime.runGovernedTask(title, source.name, TaskStage.PREPARING, outputPath = output?.absolutePath.orEmpty()) { listener, token ->
         token.throwIfCancelled()
         if (output != null) {
             val location = if (output.isDirectory) output else requireNotNull(output.absoluteFile.parentFile)
@@ -204,7 +187,7 @@ internal class IsoOperationsDelegate(
         sanitizeForWebman: Boolean = false,
         allowExtendedAscii: Boolean = false,
         maxPartBytes: Long = FAT32_ISO_SPLIT_SIZE,
-    ): IsoBuildResult = runIsoTask(
+    ): IsoBuildResult = runtime.runGovernedTask(
         title = "Criar imagem ISO",
         detail = sourceDir.name,
         stage = TaskStage.PACKING,
@@ -264,7 +247,7 @@ internal class IsoOperationsDelegate(
         options: IsoExtractOptions = IsoExtractOptions(),
     ): IsoExtractResult {
         val detail = isoFile?.name ?: safFolderName ?: "imagem.iso"
-        return runIsoTask(
+        return runtime.runGovernedTask(
             title = "Extrair imagem ISO",
             detail = detail,
             stage = TaskStage.UNPACKING,
@@ -301,7 +284,7 @@ internal class IsoOperationsDelegate(
         localOutputBase: File?,
         safTreeUri: Uri?,
         maxPartBytes: Long = FAT32_ISO_SPLIT_SIZE,
-    ): List<String> = runIsoTask(
+    ): List<String> = runtime.runGovernedTask(
         title = "Dividir ISO para FAT32",
         detail = sourceName,
         stage = TaskStage.SPLITTING,
@@ -333,7 +316,7 @@ internal class IsoOperationsDelegate(
         safOutTreeUri: Uri?,
         safOutName: String?,
     ): String {
-        return runIsoTask(
+        return runtime.runGovernedTask(
             title = "Juntar partes ISO FAT32",
             detail = firstPartName ?: firstPartFile?.name.orEmpty(),
             stage = TaskStage.JOINING,
@@ -391,7 +374,7 @@ internal class IsoOperationsDelegate(
         localCopyOut: File?,
         safOutTreeUri: Uri?,
         safOutName: String?,
-    ): IsoPatchResult = runIsoTask(
+    ): IsoPatchResult = runtime.runGovernedTask(
         title = "Ajustar versão mínima da ISO",
         detail = "${isoFile?.name ?: safOutName ?: "ISO"} → $targetVersion",
         stage = TaskStage.PACKING,
@@ -433,7 +416,7 @@ internal class IsoOperationsDelegate(
         encrypt: Boolean,
         maxPartBytes: Long = FAT32_ISO_SPLIT_SIZE,
     ): IsoCryptoResult {
-        return runIsoTask(
+        return runtime.runGovernedTask(
             title = if (encrypt) "Criptografar imagem ISO" else "Descriptografar imagem ISO",
             detail = isoFile?.name ?: safOutName ?: "imagem.iso",
             stage = if (encrypt) TaskStage.SIGNING else TaskStage.UNPACKING,
@@ -493,14 +476,14 @@ internal class IsoOperationsDelegate(
         dev.celldroid.isokit.sanitizeWebmanName(name, allowExtendedAscii)
 
     suspend fun hashIso(uri: Uri, displayName: String, treeUri: Uri? = null) =
-        runIsoTask("Hash ISO", displayName, TaskStage.PREPARING) { listener, token ->
+        runtime.runGovernedTask("Hash ISO", displayName, TaskStage.PREPARING) { listener, token ->
             SafSourceOpener.openSingleOrSplitSource(runtime.requireContext(), uri, treeUri, displayName).first.use {
                 IsoHashEngine.hash(it, displayName, listener, token)
             }
         }
 
     suspend fun patchIsoSfoDocument(uri: Uri, newSfoBytes: ByteArray, safOutTreeUri: Uri, safOutName: String, treeUri: Uri? = null) =
-        runIsoTask("PARAM.SFO", safOutName, TaskStage.PACKING, outputPath = safOutName) { listener, token ->
+        runtime.runGovernedTask("PARAM.SFO", safOutName, TaskStage.PACKING, outputPath = safOutName) { listener, token ->
             openIsoSource(null, uri, treeUri).use { source ->
                 val sink = DeferredOutputSink { SafOutputSink(runtime.requireContext(), safOutTreeUri, safOutName) }
                 IsoSfoDocumentResult.Copy(IsoSfoPatcher.patchSfoDocumentToSink(source, sink, newSfoBytes, listener, token))
@@ -757,7 +740,7 @@ internal class IsoOperationsDelegate(
         file: File,
         config: FtpTargetConfig,
         wmtmpSidecars: List<File> = emptyList(),
-    ) = runIsoTask("FTP", file.name, TaskStage.PREPARING) { listener, token ->
+    ) = runtime.runGovernedTask("FTP", file.name, TaskStage.PREPARING) { listener, token ->
         val parts = if (IsoSplitFiles.isPartName(file.name)) IsoSplitFiles.discoverParts(file) else listOf(file)
         val items = buildList {
             parts.forEach { part ->

@@ -70,7 +70,6 @@ import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.ConsoleProfile
-import dev.celldroid.kit.model.ModuleOrderRules
 import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.ui.components.ConsoleSelectorChip
@@ -133,7 +132,6 @@ fun HubHomeScreen(
     onOpenMoreModules: () -> Unit,
     onOpenAppUpdate: () -> Unit,
     onOpenTaskProgress: () -> Unit,
-    moduleOrder: List<String> = emptyList(),
     activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
     onOpenTasksPanel: () -> Unit = onOpenTaskProgress,
     modifier: Modifier = Modifier,
@@ -179,24 +177,6 @@ fun HubHomeScreen(
         }
         if (q.isEmpty()) installedOnly else installedOnly.filter {
             it.title.contains(q, ignoreCase = true) || it.description.contains(q, ignoreCase = true)
-        }
-    }
-    val hasCustomOrder = moduleOrder.isNotEmpty()
-    val customOrderedCards = remember(hasCustomOrder, moduleOrder, filteredEmbedded, filteredInstalled) {
-        if (!hasCustomOrder) {
-            emptyList()
-        } else {
-            val combined = buildList<Any>(filteredEmbedded.size + filteredInstalled.size) {
-                addAll(filteredEmbedded)
-                addAll(filteredInstalled)
-            }
-            ModuleOrderRules.sortBySavedOrder(combined, moduleOrder) { entry ->
-                when (entry) {
-                    is HubEmbeddedApp -> entry.id
-                    is ModuleHubItemUi -> entry.id
-                    else -> ""
-                }
-            }
         }
     }
     val moreTitle = stringResource(R.string.hub_more_modules_title)
@@ -259,7 +239,7 @@ fun HubHomeScreen(
                             activeConsole = activeConsole,
                             connectionState = consoleState,
                             onClick = onOpenConsoleConnect,
-                            compact = true,
+                            compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 410,
                         )
 
                         TasksHeaderIconButton(
@@ -414,164 +394,335 @@ fun HubHomeScreen(
                     HubAlertBannerCard(
                         icon = Icons.Rounded.CloudDownload,
                         title = stringResource(R.string.hub_module_update_banner_title, moduleUpdateItem.title),
-                        body = stringResource(R.string.hub_module_update_banner_body),
+                        body = stringResource(
+                            R.string.hub_module_update_banner_body,
+                            moduleUpdateItem.catalogVersion ?: moduleUpdateItem.installedVersion.orEmpty(),
+                        ),
                         onClick = onOpenMoreModules,
                         onDismiss = { snoozedModuleKey = currentModuleKey },
                     )
                 }
             }
 
-            if (hasCustomOrder) {
-                if (customOrderedCards.isNotEmpty()) {
-                    items(
-                        items = customOrderedCards,
-                        key = { entry ->
-                            when (entry) {
-                                is HubEmbeddedApp -> "embedded_${entry.id}"
-                                is ModuleHubItemUi -> "hub_mod_${entry.id}"
-                                else -> entry.hashCode()
-                            }
-                        },
-                        contentType = { entry ->
-                            if (entry is HubEmbeddedApp) "embedded_app" else "hub_module"
-                        },
-                    ) { entry ->
-                        when (entry) {
-                            is HubEmbeddedApp -> HubEmbeddedToolCard(
-                                app = entry,
-                                modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                            )
-                            is ModuleHubItemUi -> HubInstalledModuleCard(
-                                mod = entry,
-                                onOpen = { onOpenModule(entry.id) },
-                                modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                            )
-                        }
-                    }
-                } else if (!showWmanCard && q.isEmpty()) {
-                    item(key = "hub_no_tools_yet", contentType = "empty_home") {
-                        Card(
-                            shape = PkgStudioShapes.large,
-                            colors = CardDefaults.cardColors(
-                                containerColor = scheme.surfaceContainer,
-                                contentColor = scheme.onSurface,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
+            if (filteredEmbedded.isNotEmpty()) {
+                items(
+                    items = filteredEmbedded,
+                    key = { "embedded_${it.id}" },
+                    contentType = { "embedded_app" },
+                ) { app ->
+                    val interaction = remember { MutableInteractionSource() }
+                    Card(
+                        onClick = app.onOpen,
+                        interactionSource = interaction,
+                        shape = PkgStudioShapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = scheme.primaryContainer,
+                            contentColor = scheme.onPrimaryContainer,
+                        ),
+                        modifier = expressiveItemModifier(
+                            Modifier
+                                .fillMaxWidth()
+                                .expressivePressScale(interaction),
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
+                                .padding(
+                                    horizontal = HubLaunchCardTokens.HorizontalPadding,
+                                    vertical = HubLaunchCardTokens.VerticalPadding,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
                         ) {
+                            ExpressiveIconContainer(
+                                icon = app.icon,
+                                containerColor = scheme.onPrimaryContainer.copy(alpha = 0.14f),
+                                contentColor = scheme.onPrimaryContainer,
+                                shape = PkgStudioExpressiveShapes.cookie6Sided(),
+                                containerSize = HubLaunchCardTokens.BadgeSize,
+                                iconSize = HubLaunchCardTokens.BadgeIconSize,
+                            )
                             Column(
-                                modifier = Modifier.padding(MdSpacing.md),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
                             ) {
                                 Text(
-                                    text = stringResource(R.string.hub_empty_installed_title),
-                                    style = MaterialTheme.typography.titleSmall,
+                                    text = app.title,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontSize = HubLaunchCardTokens.TitleFontSize,
+                                        lineHeight = HubLaunchCardTokens.TitleLineHeight,
+                                    ),
                                     fontWeight = FontWeight.Bold,
                                 )
                                 Text(
-                                    text = stringResource(R.string.hub_empty_installed_body),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
+                                    text = app.subtitle,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = HubLaunchCardTokens.SubtitleFontSize,
+                                        lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
+                                    ),
+                                    color = scheme.onPrimaryContainer.copy(alpha = 0.86f),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = scheme.onPrimaryContainer.copy(alpha = 0.8f),
+                                modifier = Modifier.size(24.dp),
+                            )
                         }
                     }
                 }
+            }
 
-                if (showWmanCard) {
-                    item(key = "hub_wman_shortcut", contentType = "wman_shortcut") {
-                        HubWmanShortcutCard(
-                            isDark = isDark,
-                            title = wmanTitle,
-                            subtitle = wmanSub,
-                            onClick = onOpenWmanShortcut,
-                            modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                        )
-                    }
-                }
-            } else {
-                if (filteredEmbedded.isNotEmpty()) {
-                    items(
-                        items = filteredEmbedded,
-                        key = { "embedded_${it.id}" },
-                        contentType = { "embedded_app" },
-                    ) { app ->
-                        HubEmbeddedToolCard(
-                            app = app,
-                            modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                        )
-                    }
-                }
-
-                if (showWmanCard) {
-                    item(key = "hub_wman_shortcut", contentType = "wman_shortcut") {
-                        HubWmanShortcutCard(
-                            isDark = isDark,
-                            title = wmanTitle,
-                            subtitle = wmanSub,
-                            onClick = onOpenWmanShortcut,
-                            modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                        )
-                    }
-                }
-
-                if (filteredInstalled.isNotEmpty()) {
-                    item(key = "hub_modules_header", contentType = "section_header") {
+            if (showWmanCard) {
+                item(key = "hub_wman_shortcut", contentType = "wman_shortcut") {
+                    val interaction = remember { MutableInteractionSource() }
+                    Card(
+                        onClick = onOpenWmanShortcut,
+                        interactionSource = interaction,
+                        shape = PkgStudioShapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = scheme.surfaceContainerHigh,
+                            contentColor = scheme.onSurface,
+                        ),
+                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.7f)),
+                        modifier = expressiveItemModifier(
+                            Modifier
+                                .fillMaxWidth()
+                                .expressivePressScale(interaction),
+                        ),
+                    ) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
+                                .padding(
+                                    horizontal = HubLaunchCardTokens.HorizontalPadding,
+                                    vertical = HubLaunchCardTokens.VerticalPadding,
+                                ),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(top = 2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
                         ) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = scheme.surfaceContainerHighest,
+                                border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.55f)),
+                                modifier = Modifier.size(HubLaunchCardTokens.BadgeSize),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Image(
+                                        painter = painterResource(
+                                            if (isDark) R.drawable.ic_wmandroid_symbol_dark else R.drawable.ic_wmandroid_symbol_light,
+                                        ),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(HubLaunchCardTokens.BadgeLogoSize),
+                                    )
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = wmanTitle,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = HubLaunchCardTokens.TitleFontSize,
+                                            lineHeight = HubLaunchCardTokens.TitleLineHeight,
+                                        ),
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = scheme.tertiaryContainer,
+                                        contentColor = scheme.onTertiaryContainer,
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.wman_shortcut_badge),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = wmanSub,
+                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                        fontSize = HubLaunchCardTokens.SubtitleFontSize,
+                                        lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
+                                    ),
+                                    color = scheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                             Icon(
-                                imageVector = Icons.Rounded.Extension,
+                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
                                 contentDescription = null,
-                                tint = scheme.primary,
-                                modifier = Modifier.size(16.dp),
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (filteredInstalled.isNotEmpty()) {
+                item(key = "hub_modules_header", contentType = "section_header") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(top = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Extension,
+                            contentDescription = null,
+                            tint = scheme.primary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.hub_installed_modules, filteredInstalled.size),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = scheme.primary,
+                        )
+                    }
+                }
+
+                items(
+                    items = filteredInstalled,
+                    key = { "hub_mod_${it.id}" },
+                    contentType = { "hub_module" },
+                ) { mod ->
+                    val interaction = remember { MutableInteractionSource() }
+                    val tagText = if (mod.status == ModuleCardStatus.UPDATE_AVAILABLE && !mod.catalogVersion.isNullOrBlank()) {
+                        "v${mod.catalogVersion} ↑"
+                    } else {
+                        mod.installedVersion?.takeIf { it.isNotBlank() }?.let { "v$it" }.orEmpty()
+                    }
+                    val isUpdate = mod.status == ModuleCardStatus.UPDATE_AVAILABLE
+                    Card(
+                        onClick = { onOpenModule(mod.id) },
+                        interactionSource = interaction,
+                        shape = PkgStudioShapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = scheme.surfaceContainerHigh,
+                            contentColor = scheme.onSurface,
+                        ),
+                        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.65f)),
+                        modifier = expressiveItemModifier(
+                            Modifier
+                                .fillMaxWidth()
+                                .expressivePressScale(interaction),
+                        ),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
+                                .padding(
+                                    horizontal = HubLaunchCardTokens.HorizontalPadding,
+                                    vertical = HubLaunchCardTokens.VerticalPadding,
+                                ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
+                        ) {
+                            ExpressiveIconContainer(
+                                icon = resolveModuleIcon(mod.iconName),
+                                containerColor = scheme.primaryContainer,
+                                contentColor = scheme.onPrimaryContainer,
+                                shape = if (isUpdate) PkgStudioExpressiveShapes.slanted() else PkgStudioExpressiveShapes.cookie6Sided(),
+                                containerSize = HubLaunchCardTokens.BadgeSize,
+                                iconSize = HubLaunchCardTokens.BadgeIconSize,
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = mod.title,
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = HubLaunchCardTokens.TitleFontSize,
+                                            lineHeight = HubLaunchCardTokens.TitleLineHeight,
+                                        ),
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (tagText.isNotBlank()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (isUpdate) scheme.tertiaryContainer else scheme.primaryContainer,
+                                            contentColor = if (isUpdate) scheme.onTertiaryContainer else scheme.onPrimaryContainer,
+                                        ) {
+                                            Text(
+                                                text = tagText,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                if (mod.description.isNotBlank()) {
+                                    Text(
+                                        text = mod.description,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontSize = HubLaunchCardTokens.SubtitleFontSize,
+                                            lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
+                                        ),
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+                }
+            } else if (filteredEmbedded.isEmpty() && !showWmanCard && q.isEmpty()) {
+                item(key = "hub_no_tools_yet", contentType = "empty_home") {
+                    Card(
+                        shape = PkgStudioShapes.large,
+                        colors = CardDefaults.cardColors(
+                            containerColor = scheme.surfaceContainer,
+                            contentColor = scheme.onSurface,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(MdSpacing.md),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.hub_empty_installed_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = stringResource(R.string.hub_installed_modules, filteredInstalled.size),
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = scheme.primary,
+                                text = stringResource(R.string.hub_empty_installed_body),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
                             )
-                        }
-                    }
-
-                    items(
-                        items = filteredInstalled,
-                        key = { "hub_mod_${it.id}" },
-                        contentType = { "hub_module" },
-                    ) { mod ->
-                        HubInstalledModuleCard(
-                            mod = mod,
-                            onOpen = { onOpenModule(mod.id) },
-                            modifier = expressiveItemModifier(Modifier.fillMaxWidth()),
-                        )
-                    }
-                } else if (filteredEmbedded.isEmpty() && !showWmanCard && q.isEmpty()) {
-                    item(key = "hub_no_tools_yet", contentType = "empty_home") {
-                        Card(
-                            shape = PkgStudioShapes.large,
-                            colors = CardDefaults.cardColors(
-                                containerColor = scheme.surfaceContainer,
-                                contentColor = scheme.onSurface,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(MdSpacing.md),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.hub_empty_installed_title),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                Text(
-                                    text = stringResource(R.string.hub_empty_installed_body),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = scheme.onSurfaceVariant,
-                                )
-                            }
                         }
                     }
                 }
@@ -723,270 +874,6 @@ private fun HubAlertBannerCard(
                     modifier = Modifier.size(16.dp),
                 )
             }
-        }
-    }
-}
-
-@Composable
-private fun HubEmbeddedToolCard(
-    app: HubEmbeddedApp,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    Card(
-        onClick = app.onOpen,
-        interactionSource = interaction,
-        shape = PkgStudioShapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = scheme.primaryContainer,
-            contentColor = scheme.onPrimaryContainer,
-        ),
-        modifier = modifier.expressivePressScale(interaction),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
-                .padding(
-                    horizontal = HubLaunchCardTokens.HorizontalPadding,
-                    vertical = HubLaunchCardTokens.VerticalPadding,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
-        ) {
-            ExpressiveIconContainer(
-                icon = app.icon,
-                containerColor = scheme.onPrimaryContainer.copy(alpha = 0.14f),
-                contentColor = scheme.onPrimaryContainer,
-                shape = PkgStudioExpressiveShapes.cookie6Sided(),
-                containerSize = HubLaunchCardTokens.BadgeSize,
-                iconSize = HubLaunchCardTokens.BadgeIconSize,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
-            ) {
-                Text(
-                    text = app.title,
-                    style = MaterialTheme.typography.titleMedium.copy(
-                        fontSize = HubLaunchCardTokens.TitleFontSize,
-                        lineHeight = HubLaunchCardTokens.TitleLineHeight,
-                    ),
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = app.subtitle,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = HubLaunchCardTokens.SubtitleFontSize,
-                        lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
-                    ),
-                    color = scheme.onPrimaryContainer.copy(alpha = 0.86f),
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = scheme.onPrimaryContainer.copy(alpha = 0.8f),
-                modifier = Modifier.size(24.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun HubWmanShortcutCard(
-    isDark: Boolean,
-    title: String,
-    subtitle: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    Card(
-        onClick = onClick,
-        interactionSource = interaction,
-        shape = PkgStudioShapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = scheme.surfaceContainerHigh,
-            contentColor = scheme.onSurface,
-        ),
-        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.7f)),
-        modifier = modifier.expressivePressScale(interaction),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
-                .padding(
-                    horizontal = HubLaunchCardTokens.HorizontalPadding,
-                    vertical = HubLaunchCardTokens.VerticalPadding,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
-        ) {
-            Surface(
-                shape = RoundedCornerShape(18.dp),
-                color = scheme.surfaceContainerHighest,
-                border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.55f)),
-                modifier = Modifier.size(HubLaunchCardTokens.BadgeSize),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Image(
-                        painter = painterResource(
-                            if (isDark) R.drawable.ic_wmandroid_symbol_dark else R.drawable.ic_wmandroid_symbol_light,
-                        ),
-                        contentDescription = null,
-                        modifier = Modifier.size(HubLaunchCardTokens.BadgeLogoSize),
-                    )
-                }
-            }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = HubLaunchCardTokens.TitleFontSize,
-                            lineHeight = HubLaunchCardTokens.TitleLineHeight,
-                        ),
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = scheme.tertiaryContainer,
-                        contentColor = scheme.onTertiaryContainer,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.wman_shortcut_badge),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontSize = HubLaunchCardTokens.SubtitleFontSize,
-                        lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
-                    ),
-                    color = scheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-                contentDescription = null,
-                tint = scheme.onSurfaceVariant,
-                modifier = Modifier.size(22.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun HubInstalledModuleCard(
-    mod: ModuleHubItemUi,
-    onOpen: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val scheme = MaterialTheme.colorScheme
-    val interaction = remember { MutableInteractionSource() }
-    val isUpdate = mod.status == ModuleCardStatus.UPDATE_AVAILABLE
-    Card(
-        onClick = onOpen,
-        interactionSource = interaction,
-        shape = PkgStudioShapes.large,
-        colors = CardDefaults.cardColors(
-            containerColor = scheme.surfaceContainerHigh,
-            contentColor = scheme.onSurface,
-        ),
-        border = BorderStroke(1.dp, scheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = modifier.expressivePressScale(interaction),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = HubLaunchCardTokens.CardMinHeight)
-                .padding(
-                    horizontal = HubLaunchCardTokens.HorizontalPadding,
-                    vertical = HubLaunchCardTokens.VerticalPadding,
-                ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.ContentGap),
-        ) {
-            ExpressiveIconContainer(
-                icon = resolveModuleIcon(mod.iconName),
-                containerColor = scheme.primaryContainer,
-                contentColor = scheme.onPrimaryContainer,
-                shape = if (isUpdate) PkgStudioExpressiveShapes.slanted() else PkgStudioExpressiveShapes.cookie6Sided(),
-                containerSize = HubLaunchCardTokens.BadgeSize,
-                iconSize = HubLaunchCardTokens.BadgeIconSize,
-            )
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(HubLaunchCardTokens.TextGap),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = mod.title,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontSize = HubLaunchCardTokens.TitleFontSize,
-                            lineHeight = HubLaunchCardTokens.TitleLineHeight,
-                        ),
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (isUpdate) {
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = scheme.tertiaryContainer,
-                            contentColor = scheme.onTertiaryContainer,
-                        ) {
-                            Text(
-                                text = stringResource(R.string.modules_status_update),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            )
-                        }
-                    }
-                }
-                if (mod.description.isNotBlank()) {
-                    Text(
-                        text = mod.description,
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = HubLaunchCardTokens.SubtitleFontSize,
-                            lineHeight = HubLaunchCardTokens.SubtitleLineHeight,
-                        ),
-                        color = scheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = scheme.onSurfaceVariant,
-                modifier = Modifier.size(24.dp),
-            )
         }
     }
 }

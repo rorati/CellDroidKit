@@ -8,7 +8,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionCode = 27
+val appVersionCode = 26
 val includeSaveTools = (findProperty("celldroid.includeSaveTools") as String?)?.toBooleanStrictOrNull() ?: true
 
 android {
@@ -63,7 +63,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
-        versionName = "1.3.0"
+        versionName = "1.2.0"
         resourceConfigurations += listOf("pt-rBR", "en", "es")
         buildConfigField("Boolean", "INCLUDE_SAVE_TOOLS", includeSaveTools.toString())
         buildConfigField("String", "CDK_TRUSTED_PUBKEY_HEX", "\"$cdkTrustedPubKeyHex\"")

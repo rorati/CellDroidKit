@@ -68,7 +68,6 @@ class PkgTaskCoordinator(
         val stage: TaskStage,
         val totalBytes: Long,
         val outputPath: String,
-        val source: String,
         val block: PkgTaskBlock<T>,
         val result: CompletableDeferred<T>,
     )
@@ -125,11 +124,10 @@ class PkgTaskCoordinator(
         stage: TaskStage = TaskStage.PREPARING,
         totalBytes: Long = 0L,
         outputPath: String = "",
-        source: String = "",
         block: PkgTaskBlock<T>,
     ): Deferred<T> {
         val deferred = CompletableDeferred<T>()
-        val task = QueuedTask(UUID.randomUUID().toString(), title, detail, stage, totalBytes, outputPath, source, block, deferred)
+        val task = QueuedTask(UUID.randomUUID().toString(), title, detail, stage, totalBytes, outputPath, block, deferred)
         taskObserver.get()?.invoke(task.id)
         _queuedCount.update { it + 1 }
         val sent = queue.trySend(task)
@@ -147,9 +145,8 @@ class PkgTaskCoordinator(
         stage: TaskStage = TaskStage.PREPARING,
         totalBytes: Long = 0L,
         outputPath: String = "",
-        source: String = "",
         block: PkgTaskBlock<T>,
-    ): T = enqueue(title, detail, stage, totalBytes, outputPath, source, block).await()
+    ): T = enqueue(title, detail, stage, totalBytes, outputPath, block).await()
 
     /** Cancela a tarefa ativa. Retorna `false` quando não há tarefa em andamento. */
     fun cancelActiveTask(): Boolean {
@@ -199,7 +196,6 @@ class PkgTaskCoordinator(
             totalBytes = task.totalBytes,
             outputPath = task.outputPath,
             startedAtMillis = startedAt,
-            source = task.source,
         )
         val meter = SpeedMeter(speedWindowMillis)
         meter.add(startedAt, 0L)

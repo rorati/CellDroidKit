@@ -150,7 +150,6 @@ internal class LibraryAndDriveDelegate(
             stage = if (includeSha256) TaskStage.VERIFYING else TaskStage.PREPARING,
             totalBytes = totalBytes,
             outputPath = localOutDir.absolutePath,
-            source = "PKG Studio",
         ) { listener, token ->
             var hashedBytes = 0L
             val entries = ArrayList<CatalogPackageEntry>(candidates.size)
@@ -292,7 +291,6 @@ internal class LibraryAndDriveDelegate(
                 detail = "${candidates.size} pacote(s)",
                 stage = TaskStage.VERIFYING,
                 totalBytes = totalBytes,
-                source = "PKG Studio",
             ) { listener, token ->
                 var acc = 0L
                 candidates.mapIndexed { idx, item ->
@@ -368,7 +366,6 @@ internal class LibraryAndDriveDelegate(
         detail = displayName,
         stage = TaskStage.UNPACKING,
         outputPath = localOutDir?.absolutePath ?: displayName,
-        source = "PKG Studio",
     ) { listener, token ->
         val folderName = displayName.substringBeforeLast('.').ifBlank { "zip_extraido" }
         val target = if (safTreeUri != null) {
@@ -403,7 +400,6 @@ internal class LibraryAndDriveDelegate(
         detail = source.name,
         stage = TaskStage.PACKING,
         outputPath = localOutFile?.absolutePath ?: outputName,
-        source = "PKG Studio",
     ) { listener, token ->
         val cleanName = outputName.trim().ifEmpty { "${source.name}.zip" }.let {
             if (it.lowercase().endsWith(".zip")) it else "$it.zip"
@@ -461,7 +457,6 @@ internal class LibraryAndDriveDelegate(
             stage = TaskStage.PACKING,
             totalBytes = totalBytes,
             outputPath = localTargetDir?.absolutePath ?: "USB / SAF",
-            source = "PKG Studio",
         ) { listener, token ->
             val createdLocalFiles = ArrayList<File>()
             val createdSafSinks = ArrayList<ChunkedOutputSink>()

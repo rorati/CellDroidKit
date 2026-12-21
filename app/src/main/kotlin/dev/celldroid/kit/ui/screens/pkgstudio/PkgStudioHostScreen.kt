@@ -614,7 +614,7 @@ fun PkgStudioHostScreen(
                         activeConsole = activeConsole,
                         connectionState = consoleState,
                         onClick = onOpenConsoleConnect,
-                        compact = true,
+                        compact = !isWideScreen,
                     )
                     TasksHeaderIconButton(
                         activeTask = activeTask,

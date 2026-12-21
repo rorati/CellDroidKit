@@ -57,19 +57,14 @@ import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PlainTooltip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TonalToggleButton
-import androidx.compose.material3.TooltipAnchorPosition
-import androidx.compose.material3.TooltipBox
-import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -89,19 +84,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.celldroid.api.ModuleManifest
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
-import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.formatByteSize
-import dev.celldroid.kit.service.ActiveTaskMetrics
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
 import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
-import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
 import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
 import dev.celldroid.kit.ui.theme.MdSpacing
@@ -115,7 +106,6 @@ import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import dev.celldroid.runtime.CdkCatalogEntry
 import java.util.Locale
 import kotlin.math.roundToInt
-import kotlinx.coroutines.flow.StateFlow
 
 enum class ModuleCardStatus {
     INCLUDED,
@@ -198,17 +188,12 @@ fun ModulesScreen(
     onLaunchWman: () -> Unit = {},
     onDismissError: () -> Unit = {},
     onDismissStatus: () -> Unit = {},
-    activeTaskFlow: StateFlow<PkgTaskUi?>? = null,
-    activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
-    onOpenTasksPanel: () -> Unit = {},
     showTechnicalDetails: Boolean = BuildConfig.DEBUG,
     modifier: Modifier = Modifier,
 ) {
     val reducedMotion = rememberReducedMotion()
     val motionScheme = MaterialTheme.motionScheme
     val isWide = LocalConfiguration.current.screenWidthDp >= 600
-    val activeTask = activeTaskFlow?.collectAsStateWithLifecycle()?.value
-    val activeMetrics = activeMetricsFlow?.collectAsStateWithLifecycle()?.value
     var selectedFilter by rememberSaveable { mutableStateOf(ModulesFilterTab.ALL) }
 
     var retainedErrorMessage by remember { mutableStateOf(state.errorMessage) }
@@ -254,8 +239,6 @@ fun ModulesScreen(
                         Text(
                             text = stringResource(R.string.modules_title),
                             fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                         if (!state.catalogLastUpdatedLabel.isNullOrBlank()) {
                             Text(
@@ -265,8 +248,6 @@ fun ModulesScreen(
                                 ),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
@@ -274,36 +255,12 @@ fun ModulesScreen(
                 actions = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(end = 10.dp),
                     ) {
-                        TasksHeaderIconButton(
-                            activeTask = activeTask,
-                            activeMetrics = activeMetrics,
-                            onClick = onOpenTasksPanel,
-                        )
-                        val importTooltipState = rememberTooltipState()
-                        val importLabel = stringResource(R.string.modules_import_local_short)
-                        TooltipBox(
-                            positionProvider = TooltipDefaults.rememberTooltipPositionProvider(
-                                TooltipAnchorPosition.Below,
-                            ),
-                            tooltip = {
-                                PlainTooltip {
-                                    Text(text = importLabel)
-                                }
-                            },
-                            state = importTooltipState,
-                        ) {
-                            CellDroidHeaderIconButton(
-                                onClick = onImportLocalCdk,
-                                icon = Icons.Rounded.FolderOpen,
-                                contentDescription = importLabel,
-                            )
-                        }
                         if (state.isRefreshingCatalog) {
                             Box(
-                                modifier = Modifier.size(48.dp),
+                                modifier = Modifier.size(40.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 LoadingIndicator(modifier = Modifier.size(22.dp))
@@ -557,6 +514,16 @@ fun ModulesScreen(
                         )
                     }
                 }
+                if (selectedFilter == ModulesFilterTab.ALL) {
+                    item(key = "catalog_cta_card", contentType = "catalog_cta") {
+                        ModulesCatalogCtaCard(
+                            isRefreshing = state.isRefreshingCatalog,
+                            onRefreshCatalog = onRefreshCatalog,
+                            onImportLocalCdk = onImportLocalCdk,
+                            modifier = expressiveItemModifier(),
+                        )
+                    }
+                }
             }
 
             if (isWmanInstalled && selectedFilter != ModulesFilterTab.AVAILABLE) {
@@ -650,6 +617,66 @@ private fun ModulesEmptyStateCard(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
+private fun ModulesCatalogCtaCard(
+    isRefreshing: Boolean,
+    onRefreshCatalog: () -> Unit,
+    onImportLocalCdk: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .expressiveContentSize(),
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        colors = CardDefaults.cardColors(
+            containerColor = CellDroidCardTokens.cardFill(),
+            contentColor = MaterialTheme.colorScheme.onSurface,
+        ),
+        border = CellDroidCardTokens.cardBorder(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+        ) {
+            Text(
+                text = stringResource(R.string.modules_catalog_card_title),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Text(
+                text = stringResource(R.string.modules_catalog_card_body),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                FilledTonalButton(
+                    onClick = onRefreshCatalog,
+                    enabled = !isRefreshing,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_refresh_catalog))
+                }
+                OutlinedButton(
+                    onClick = onImportLocalCdk,
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(MdSpacing.xs))
+                    Text(stringResource(R.string.modules_import_local_short))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
 private fun ModuleHubItemCard(
     item: ModuleHubItemUi,
     showTechnicalDetails: Boolean,
@@ -724,11 +751,48 @@ private fun ModuleHubItemCard(
                         style = MaterialTheme.typography.titleMedium,
                     )
                     val metaText = when (item.status) {
-                        ModuleCardStatus.INCLUDED -> ""
-                        ModuleCardStatus.UPDATE_AVAILABLE,
-                        ModuleCardStatus.INSTALLED,
-                        ModuleCardStatus.AVAILABLE,
-                        -> item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) }.orEmpty()
+                        ModuleCardStatus.INCLUDED -> {
+                            item.installedVersion?.takeIf { it.isNotBlank() }?.let {
+                                stringResource(R.string.modules_version_installed, it)
+                            }.orEmpty()
+                        }
+                        ModuleCardStatus.UPDATE_AVAILABLE -> {
+                            val from = item.installedVersion.orEmpty()
+                            val to = item.catalogVersion.orEmpty()
+                            val size = item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) }.orEmpty()
+                            if (showTechnicalDetails) {
+                                listOfNotNull(
+                                    from.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    to.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_catalog, it) },
+                                    size.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            } else {
+                                stringResource(R.string.modules_version_range, from, to, size.ifBlank { "-" })
+                            }
+                        }
+                        ModuleCardStatus.INSTALLED -> {
+                            val ver = item.installedVersion.orEmpty()
+                            if (showTechnicalDetails) {
+                                listOfNotNull(
+                                    ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) },
+                                ).joinToString(" · ")
+                            } else {
+                                ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) }.orEmpty()
+                            }
+                        }
+                        ModuleCardStatus.AVAILABLE -> {
+                            val ver = item.catalogVersion.orEmpty()
+                            val size = item.sizeBytes?.takeIf { it > 0L }?.let { formatByteSize(it) }.orEmpty()
+                            if (ver.isNotBlank() && size.isNotBlank()) {
+                                stringResource(R.string.modules_version_available_size, ver, size)
+                            } else {
+                                listOfNotNull(
+                                    ver.takeIf { it.isNotBlank() }?.let { stringResource(R.string.modules_version_installed, it) },
+                                    size.takeIf { it.isNotBlank() },
+                                ).joinToString(" · ")
+                            }
+                        }
                     }
                     if (metaText.isNotBlank()) {
                         Text(

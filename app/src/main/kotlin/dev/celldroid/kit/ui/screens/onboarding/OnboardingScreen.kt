@@ -15,13 +15,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +45,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -63,7 +65,6 @@ import androidx.compose.ui.unit.dp
 import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.AppLanguage
-import dev.celldroid.kit.ui.components.LanguageSelectorDropdown
 import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
@@ -119,8 +120,7 @@ fun OnboardingScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
+                .navigationBarsPadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
@@ -252,6 +252,7 @@ fun OnboardingScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WelcomeOnboardingPage(
     selectedLanguage: AppLanguage,
@@ -295,11 +296,30 @@ private fun WelcomeOnboardingPage(
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(MdSpacing.lg))
-        LanguageSelectorDropdown(
-            selectedLanguage = selectedLanguage,
-            onSelectLanguage = onSelectLanguage,
-            modifier = Modifier.fillMaxWidth(),
+        Text(
+            text = stringResource(R.string.onboarding_language_label),
+            style = MaterialTheme.typography.labelLarge,
+            color = scheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
         )
+        Spacer(modifier = Modifier.height(MdSpacing.xs))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs, Alignment.CenterHorizontally),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            listOf(
+                AppLanguage.PT_BR to R.string.settings_language_pt_br_short,
+                AppLanguage.EN_US to R.string.settings_language_en_us_short,
+                AppLanguage.ES to R.string.settings_language_es,
+            ).forEach { (lang, labelRes) ->
+                FilterChip(
+                    selected = selectedLanguage == lang,
+                    onClick = { onSelectLanguage(lang) },
+                    label = { Text(text = stringResource(labelRes), maxLines = 1) },
+                )
+            }
+        }
     }
 }
 

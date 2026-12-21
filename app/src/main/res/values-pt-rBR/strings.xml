@@ -651,7 +651,7 @@
     <string name="sfo_attribute_disc">Reprodução em disco / rede</string>
     <string name="sfo_attribute_screenshot">Captura de tela / álbum</string>
 
-    <string name="cdk_imported">Módulo %1$s instalado.</string>
+    <string name="cdk_imported">Módulo %1$s (%2$s) instalado.</string>
     <string name="cdk_import_failed">Não foi possível verificar ou instalar este módulo.</string>
     <string name="cdk_removed">Módulo %1$s removido.</string>
     <string name="cdk_open_failed">Não foi possível abrir o módulo %1$s.</string>
@@ -684,7 +684,7 @@
     <string name="modules_test_token">Token de teste</string>
     <string name="modules_status_included">Incluído no app</string>
     <string name="modules_status_installed">Instalado</string>
-    <string name="modules_status_update">Atualização disponível</string>
+    <string name="modules_status_update">Atualização</string>
     <string name="modules_status_available">Disponível</string>
     <string name="pkg_studio_module_desc">Abra, crie, converta, mescle e prepare pacotes PKG para pendrive FAT32</string>
     <string name="modules_catalog_card_title">Expandir com módulos opcionais</string>
@@ -838,7 +838,7 @@
     <string name="hub_app_update_banner_title">Atualização do CellDroidKit</string>
     <string name="hub_app_update_banner_body">v%1$s disponível · Toque para atualizar</string>
     <string name="hub_module_update_banner_title">Atualização: %1$s</string>
-    <string name="hub_module_update_banner_body">Atualização disponível · Toque para atualizar</string>
+    <string name="hub_module_update_banner_body">v%1$s pronta · Toque para atualizar</string>
     <string name="hub_task_banner_sub">%1$d%% · Toque para acompanhar</string>
 
     <string name="wman_shortcut_title">wMANdroid</string>
@@ -1475,7 +1475,7 @@
     <string name="tasks_eta_short">restam %1$s</string>
     <string name="tasks_status_completed">Concluída</string>
     <string name="tasks_status_cancelled">Cancelada</string>
-    <string name="tasks_status_failed">Com falha</string>
+    <string name="tasks_status_failed">Erro</string>
 
     <!-- ISO Tools (Incluído no app) -->
     <string name="action_refresh">Atualizar</string>
@@ -1790,47 +1790,4 @@
     <string name="iso_err_access">Permissão negada. Confira o acesso aos arquivos.</string>
     <string name="iso_err_io">Não foi possível ler ou gravar o arquivo.</string>
     <string name="iso_err_operation">Falha na operação. Confira os arquivos e as opções selecionadas.</string>
-
-    <!-- CellDroidKit 1.3.0 -->
-    <string name="console_chip_status_failed">falha ao conectar</string>
-    <string name="console_chip_status_idle">sem conexão</string>
-    <string name="app_update_no_internet">Seu dispositivo está sem internet.</string>
-    <string name="app_update_server_error">Não foi possível conectar ao servidor de atualizações.</string>
-    <string name="app_update_up_to_date_simple">Seu aplicativo está atualizado.</string>
-    <string name="app_update_download_failed_simple">Não foi possível baixar a atualização.</string>
-    <string name="settings_module_order_title">Ordem dos módulos</string>
-    <string name="settings_module_order_desc_default">Sequência padrão na tela inicial e em Módulos</string>
-    <string name="settings_module_order_desc_custom">Sequência personalizada ativa</string>
-    <string name="module_order_subtitle">Arraste pela alça para reordenar as ferramentas na tela inicial e na aba Módulos.</string>
-    <string name="module_order_drag_handle_cd">Arrastar para reordenar %1$s</string>
-    <string name="module_order_move_up">Mover para cima</string>
-    <string name="module_order_move_down">Mover para baixo</string>
-    <string name="module_order_restore_default">Restaurar ordem padrão</string>
-    <string name="module_order_restore_confirm_title">Restaurar ordem padrão?</string>
-    <string name="module_order_restore_confirm_body">Isso restaura apenas a ordem original das ferramentas. Módulos instalados, atalhos e outras preferências não serão alterados.</string>
-    <string name="module_order_restored">Ordem padrão restaurada.</string>
-    <string name="language_selector_label">Idioma</string>
-    <string name="language_selector_system_with_device">Padrão do sistema (%1$s)</string>
-    <string name="language_selector_en_us_option">English (US)</string>
-    <string name="language_selector_no_results">Nenhum idioma encontrado</string>
-    <string name="language_selector_toggle_cd">Abrir ou fechar lista de idiomas</string>
-    <string name="tasks_history_button_cd">Histórico de tarefas</string>
-    <string name="tasks_detail_source">Origem</string>
-    <string name="tasks_detail_status">Estado</string>
-    <string name="tasks_detail_stage">Etapa</string>
-    <string name="tasks_detail_started">Data e hora</string>
-    <string name="tasks_detail_duration">Duração</string>
-    <string name="tasks_detail_size">Tamanho</string>
-    <string name="tasks_detail_processed">Processado</string>
-    <string name="tasks_detail_speed">Velocidade média</string>
-    <string name="tasks_detail_output">Saída</string>
-    <string name="tasks_detail_details">Detalhes</string>
-    <string name="tasks_expand_cd">Mostrar detalhes da operação</string>
-    <string name="tasks_collapse_cd">Ocultar detalhes da operação</string>
-    <string name="tasks_err_storage_full">Não há espaço livre suficiente no armazenamento para concluir a operação.</string>
-    <string name="tasks_err_permission">É necessária permissão de acesso ao armazenamento para ler ou salvar este arquivo.</string>
-    <string name="tasks_err_not_found">O arquivo ou pasta selecionado não foi encontrado.</string>
-    <string name="tasks_err_network">Falha de conexão durante a transferência. Verifique sua rede e tente novamente.</string>
-    <string name="tasks_err_integrity">A verificação do arquivo falhou. Ele pode estar corrompido ou incompatível.</string>
-    <string name="tasks_err_generic">Não foi possível concluir a operação. Verifique os arquivos selecionados e tente novamente.</string>
 </resources>
