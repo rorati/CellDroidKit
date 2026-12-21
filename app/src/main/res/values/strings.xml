@@ -1810,8 +1810,10 @@
     <string name="module_order_restore_confirm_body">This only resets the sequence of tools. Your installed modules, shortcuts and other preferences will stay unchanged.</string>
     <string name="module_order_restored">Default order restored.</string>
     <string name="language_selector_label">Language</string>
+    <string name="language_selector_system_title">System default</string>
     <string name="language_selector_system_with_device">System default (%1$s)</string>
     <string name="language_selector_en_us_option">English (US)</string>
+    <string name="language_selector_search_hint">Search language</string>
     <string name="language_selector_no_results">No language found</string>
     <string name="language_selector_toggle_cd">Toggle language list</string>
     <string name="tasks_history_button_cd">Task history</string>

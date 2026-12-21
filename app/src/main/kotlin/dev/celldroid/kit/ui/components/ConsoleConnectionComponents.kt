@@ -148,6 +148,10 @@ class ConsoleSelectorVisualState {
     var currentKind by mutableStateOf(ConsoleVisualKind.IDLE)
         internal set
 
+    // Só o ícone é temporário. O anel e a acessibilidade seguem o estado real.
+    var iconKind by mutableStateOf(ConsoleVisualKind.IDLE)
+        internal set
+
     val sweepProgress = Animatable(0f)
     val pulseProgress = Animatable(0f)
 
@@ -164,6 +168,14 @@ fun rememberConsoleSelectorVisualState(
     val reducedMotion = rememberReducedMotion()
     val visualState = remember { ConsoleSelectorVisualState() }
     val visualKey = remember(connectionState) { connectionState.toVisualKey() }
+
+    LaunchedEffect(visualKey) {
+        visualState.iconKind = visualKey.kind
+        if (visualKey.kind == ConsoleVisualKind.CONNECTED || visualKey.kind == ConsoleVisualKind.ERROR) {
+            delay(5_000L)
+            visualState.iconKind = ConsoleVisualKind.IDLE
+        }
+    }
 
     LaunchedEffect(visualKey, reducedMotion) {
         val wasInitialized = visualState.initialized
@@ -363,7 +375,7 @@ fun ConsoleSelectorChip(
             }
 
             Crossfade(
-                targetState = kind,
+                targetState = visualState.iconKind,
                 animationSpec = if (reducedMotion) snap() else tween(durationMillis = 220),
                 label = "consoleSelectorIconCrossfade",
             ) { targetKind ->

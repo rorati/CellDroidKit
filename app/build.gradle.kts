@@ -8,7 +8,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionCode = 27
+val appVersionCode = 30
 val includeSaveTools = (findProperty("celldroid.includeSaveTools") as String?)?.toBooleanStrictOrNull() ?: true
 
 android {

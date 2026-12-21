@@ -1810,8 +1810,10 @@
     <string name="module_order_restore_confirm_body">Isso restaura apenas a ordem original das ferramentas. Módulos instalados, atalhos e outras preferências não serão alterados.</string>
     <string name="module_order_restored">Ordem padrão restaurada.</string>
     <string name="language_selector_label">Idioma</string>
+    <string name="language_selector_system_title">Padrão do sistema</string>
     <string name="language_selector_system_with_device">Padrão do sistema (%1$s)</string>
     <string name="language_selector_en_us_option">English (US)</string>
+    <string name="language_selector_search_hint">Pesquisar idioma</string>
     <string name="language_selector_no_results">Nenhum idioma encontrado</string>
     <string name="language_selector_toggle_cd">Abrir ou fechar lista de idiomas</string>
     <string name="tasks_history_button_cd">Histórico de tarefas</string>

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
@@ -80,9 +81,11 @@ import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
 import dev.celldroid.kit.ui.components.CellDroidSegmentedGroup
 import dev.celldroid.kit.ui.components.CellDroidSettingsRowItem
-import dev.celldroid.kit.ui.components.LanguageSelectorDropdown
+import dev.celldroid.kit.ui.components.LanguageSelectorSheet
 import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.components.labelRes
+import dev.celldroid.kit.ui.components.normalizeLanguageQuery
+import dev.celldroid.kit.ui.components.rememberLanguageOptions
 import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
@@ -133,10 +136,28 @@ fun SettingsScreen(
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showStorageDialog by rememberSaveable { mutableStateOf(false) }
+    var showLanguageSheet by rememberSaveable { mutableStateOf(false) }
 
     val q = searchQuery.trim()
+    val normalizedQ = remember(q) { normalizeLanguageQuery(q) }
     fun matches(vararg parts: String): Boolean =
         q.isEmpty() || parts.any { it.contains(q, ignoreCase = true) }
+
+    val languageOptions = rememberLanguageOptions(preferences.appLanguage)
+    val selectedLanguageOption = remember(languageOptions, preferences.appLanguage) {
+        languageOptions.firstOrNull { it.language == preferences.appLanguage } ?: languageOptions.first()
+    }
+    val languageTitle = stringResource(R.string.settings_language_title)
+    val languageSelectorLabel = stringResource(R.string.language_selector_label)
+    val languageFallbackLabel = stringResource(preferences.appLanguage.labelRes())
+    val languageMatchesSearch = matches(
+        languageTitle,
+        languageSelectorLabel,
+        selectedLanguageOption.fullLabel,
+        languageFallbackLabel,
+    ) || (normalizedQ.isNotEmpty() && languageOptions.any { opt ->
+        opt.normalizedSearchTerms.any { term -> term.contains(normalizedQ) }
+    })
 
     val themeLabel = stringResource(preferences.themeMode.labelRes)
     val paletteLabel = stringResource(preferences.colorPalette.labelRes())
@@ -156,43 +177,56 @@ fun SettingsScreen(
         }
     }
 
-    val personalizationRows = listOf(
-        CellDroidSettingsRowItem(
-            key = "appearance",
-            icon = Icons.Rounded.Palette,
-            title = stringResource(R.string.settings_appearance_title),
-            subtitle = appearanceDesc,
-            onClick = onOpenAppearance,
-        ),
-        CellDroidSettingsRowItem(
-            key = "notifications",
-            icon = Icons.Rounded.Notifications,
-            title = stringResource(R.string.settings_notifications_title),
-            subtitle = if (preferences.completionNotificationsEnabled) {
-                stringResource(R.string.settings_notifications_desc_on)
-            } else {
-                stringResource(R.string.settings_notifications_desc_off)
-            },
-            onClick = onOpenNotifications,
-        ),
-        CellDroidSettingsRowItem(
-            key = "module_order",
-            icon = Icons.Rounded.Reorder,
-            title = stringResource(R.string.settings_module_order_title),
-            subtitle = if (preferences.moduleOrder.isNotEmpty()) {
-                stringResource(R.string.settings_module_order_desc_custom)
-            } else {
-                stringResource(R.string.settings_module_order_desc_default)
-            },
-            onClick = onOpenModuleOrder,
-        ),
-    ).filter { matches(it.title, it.subtitle.orEmpty()) }
-
-    val showLanguageSelector = matches(
-        stringResource(R.string.settings_language_title),
-        stringResource(R.string.language_selector_label),
-        stringResource(preferences.appLanguage.labelRes()),
-    )
+    val personalizationRows = buildList {
+        add(
+            CellDroidSettingsRowItem(
+                key = "appearance",
+                icon = Icons.Rounded.Palette,
+                title = stringResource(R.string.settings_appearance_title),
+                subtitle = appearanceDesc,
+                onClick = onOpenAppearance,
+            ),
+        )
+        add(
+            CellDroidSettingsRowItem(
+                key = "notifications",
+                icon = Icons.Rounded.Notifications,
+                title = stringResource(R.string.settings_notifications_title),
+                subtitle = if (preferences.completionNotificationsEnabled) {
+                    stringResource(R.string.settings_notifications_desc_on)
+                } else {
+                    stringResource(R.string.settings_notifications_desc_off)
+                },
+                onClick = onOpenNotifications,
+            ),
+        )
+        add(
+            CellDroidSettingsRowItem(
+                key = "module_order",
+                icon = Icons.Rounded.Reorder,
+                title = stringResource(R.string.settings_module_order_title),
+                subtitle = if (preferences.moduleOrder.isNotEmpty()) {
+                    stringResource(R.string.settings_module_order_desc_custom)
+                } else {
+                    stringResource(R.string.settings_module_order_desc_default)
+                },
+                onClick = onOpenModuleOrder,
+            ),
+        )
+        if (languageMatchesSearch) {
+            add(
+                CellDroidSettingsRowItem(
+                    key = "language",
+                    icon = Icons.Rounded.Language,
+                    title = languageTitle,
+                    subtitle = selectedLanguageOption.fullLabel,
+                    onClick = { showLanguageSheet = true },
+                ),
+            )
+        }
+    }.filter { item ->
+        item.key == "language" || matches(item.title, item.subtitle.orEmpty())
+    }
 
     val performanceRows = listOf(
         CellDroidSettingsRowItem(
@@ -431,33 +465,14 @@ fun SettingsScreen(
                 }
             }
 
-            if (personalizationRows.isNotEmpty() || showLanguageSelector) {
+            if (personalizationRows.isNotEmpty()) {
                 item(key = "sec_personalization", contentType = "section") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column {
                         CellDroidSectionHeader(
                             icon = Icons.Rounded.Tune,
                             title = stringResource(R.string.settings_section_personalization),
                         )
-                        if (personalizationRows.isNotEmpty()) {
-                            CellDroidSegmentedGroup(personalizationRows)
-                        }
-                        if (showLanguageSelector) {
-                            Surface(
-                                shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
-                                color = CellDroidCardTokens.cardFill(),
-                                contentColor = scheme.onSurface,
-                                border = CellDroidCardTokens.cardBorder(),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Box(modifier = Modifier.padding(14.dp)) {
-                                    LanguageSelectorDropdown(
-                                        selectedLanguage = preferences.appLanguage,
-                                        onSelectLanguage = onLanguageChange,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    )
-                                }
-                            }
-                        }
+                        CellDroidSegmentedGroup(personalizationRows)
                     }
                 }
             }
@@ -536,7 +551,6 @@ fun SettingsScreen(
 
             if (
                 personalizationRows.isEmpty() &&
-                !showLanguageSelector &&
                 performanceRows.isEmpty() &&
                 filesRows.isEmpty() &&
                 integrationsRows.isEmpty() &&
@@ -650,6 +664,14 @@ fun SettingsScreen(
             }
         },
     )
+
+    if (showLanguageSheet) {
+        LanguageSelectorSheet(
+            selectedLanguage = preferences.appLanguage,
+            onSelectLanguage = onLanguageChange,
+            onDismiss = { showLanguageSheet = false },
+        )
+    }
 }
 
 internal fun AppLanguage.labelRes(): Int = when (this) {

@@ -262,7 +262,7 @@ private fun WelcomeOnboardingPage(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = MdSpacing.md),
+            .padding(horizontal = MdSpacing.md, vertical = MdSpacing.sm),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

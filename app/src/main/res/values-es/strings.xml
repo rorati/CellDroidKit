@@ -1810,8 +1810,10 @@
     <string name="module_order_restore_confirm_body">Esto solo restablece la secuencia original de herramientas. Tus módulos instalados, accesos directos y demás preferencias no cambiarán.</string>
     <string name="module_order_restored">Orden predeterminado restaurado.</string>
     <string name="language_selector_label">Idioma</string>
+    <string name="language_selector_system_title">Predeterminado del sistema</string>
     <string name="language_selector_system_with_device">Predeterminado del sistema (%1$s)</string>
     <string name="language_selector_en_us_option">English (US)</string>
+    <string name="language_selector_search_hint">Buscar idioma</string>
     <string name="language_selector_no_results">No se encontró ningún idioma</string>
     <string name="language_selector_toggle_cd">Abrir o cerrar lista de idiomas</string>
     <string name="tasks_history_button_cd">Historial de tareas</string>
