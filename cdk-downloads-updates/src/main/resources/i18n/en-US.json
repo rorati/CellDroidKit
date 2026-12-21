@@ -253,5 +253,6 @@
   "fmt.JSON": "JSON (streaming)",
   "fmt.URL_LIST": "URL List",
   "dl.selectedCountLabel": "%d selected",
-  "dl.report.savedNote": "Previous catalog is preserved on error or cancellation."
+  "dl.report.savedNote": "Previous catalog is preserved on error or cancellation.",
+  "module.changelog": "Streaming catalog import up to 64 MiB (100k+ entries), NoPayStation and PKGi compatibility, pagination, filters, sorting, offline persistence, redirect validation, and detailed errors."
 }

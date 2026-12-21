@@ -20,8 +20,8 @@ tasks.withType<KotlinCompile>().configureEach {
 
 cdkModule {
     id.set("downloads-updates")
-    version.set("1.0.2")
-    versionCode.set(3)
+    version.set("1.1.0")
+    versionCode.set(4)
     minApiVersion.set(2)
     maxApiVersion.set(2)
     includeInReleaseCatalog.set(true)

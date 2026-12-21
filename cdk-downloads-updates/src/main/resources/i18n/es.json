@@ -253,5 +253,6 @@
   "fmt.JSON": "JSON (streaming)",
   "fmt.URL_LIST": "Lista de URLs",
   "dl.selectedCountLabel": "%d seleccionados",
-  "dl.report.savedNote": "El catálogo anterior se conserva ante errores o cancelación."
+  "dl.report.savedNote": "El catálogo anterior se conserva ante errores o cancelación.",
+  "module.changelog": "Importación en streaming hasta 64 MiB (más de 100 mil registros), compatibilidad con NoPayStation y PKGi, paginación, filtros, ordenación, persistencia sin conexión, validación de redirecciones y errores detallados."
 }

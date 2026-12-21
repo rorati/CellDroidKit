@@ -4,11 +4,9 @@ import dev.celldroid.api.AuditCheckItem
 import dev.celldroid.api.CellModule
 import dev.celldroid.api.ConsoleLineItem
 import dev.celldroid.api.HostServices
-import dev.celldroid.api.ModuleMultiDocumentPicker
 import dev.celldroid.api.ModuleScreenController
 import dev.celldroid.api.ModuleScreenSpec
 import dev.celldroid.api.ModuleServicesV2
-import dev.celldroid.api.ModuleSqlDatabaseService
 import dev.celldroid.api.PagedModuleController
 import dev.celldroid.api.TreeSlotItem
 import dev.celldroid.api.UiAction
@@ -70,8 +68,7 @@ class DownloadsUpdatesController(
 ) : PagedModuleController {
 
     private val v2: ModuleServicesV2? = host as? ModuleServicesV2
-    private val multiPicker: ModuleMultiDocumentPicker? = host as? ModuleMultiDocumentPicker
-    private val sqlService: ModuleSqlDatabaseService? = host as? ModuleSqlDatabaseService
+    private val multiPicker: OptionalMultiDocBridge? = OptionalHostBridge.resolveMultiPicker(host)
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val disposed = AtomicBoolean(false)
@@ -84,14 +81,8 @@ class DownloadsUpdatesController(
         ?: ModuleServicesHttpClient(v2)
 
     val catalogRepo: CatalogRepository = repositoryOverride
-        ?: run {
-            val db = runCatching { sqlService?.openDatabase(CATALOG_DB_NAME) }.getOrNull()
-            if (db != null) {
-                SqliteCatalogRepository(db)
-            } else {
-                DiskIndexedCatalogRepository(File(workspace.stateDir, "catalog-db"))
-            }
-        }
+        ?: OptionalHostBridge.openSqliteRepository(host, CATALOG_DB_NAME)
+        ?: DiskIndexedCatalogRepository(File(workspace.stateDir, "catalog-db"))
 
     private val gameUpdateService = GameUpdateService { manifestUrl ->
         fetchBoundedManifest(manifestUrl)

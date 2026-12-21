@@ -680,6 +680,40 @@ class TransferQueueAndControllerTest {
         }
     }
 
+    @Test
+    fun loadsAndRunsOnLegacyApiV2HostWithoutOptionalInterfaces() {
+        val moduleClassesDir = locateCompiledMainClassesDir()
+        assumeTrue(moduleClassesDir != null)
+        val classNames = moduleClassesDir!!.walkTopDown()
+            .filter { it.isFile && it.extension == "class" }
+            .map {
+                it.relativeTo(moduleClassesDir).invariantSeparatorsPath
+                    .removeSuffix(".class")
+                    .replace('/', '.')
+            }
+            .toSet()
+        val blockedOptional = setOf(
+            "dev.celldroid.api.ModuleMultiDocumentPicker",
+            "dev.celldroid.api.ModuleSqlDatabaseService",
+            "dev.celldroid.api.ModuleSqlDatabase",
+        )
+        val legacyParent = StrictModuleApiClassLoader(javaClass.classLoader!!, blockedNames = blockedOptional)
+        val legacyLoader = IsolatedBytesClassLoader(legacyParent, moduleClassesDir, classNames)
+        val entryCls = legacyLoader.loadClass(DownloadsUpdatesCdkModule::class.java.name)
+        val module = entryCls.getDeclaredConstructor().newInstance() as CellModule
+        val outDir = tmp.newFolder("legacy_api_v2_out")
+        val legacyHost = FakeModuleServicesV2(outDir)
+        val controller = module.createScreen(legacyHost)
+        try {
+            assertTrue(controller is PagedModuleController)
+            val paged = controller as PagedModuleController
+            assertEquals(listOf("Downloads", "Atualizações de jogos"), paged.pageTitles)
+            assertTrue(controller.state.value.nodes.isNotEmpty())
+        } finally {
+            controller.onDispose()
+        }
+    }
+
     // ------------------------------------------------------------------
     // 8. Verificação Criptográfica Ed25519 do Pacote .cdk
     // ------------------------------------------------------------------
@@ -949,8 +983,14 @@ class TransferQueueAndControllerTest {
     }
 
     /** Réplica estrita das regras de `FilteringApiClassLoader` para validar isolamento em tempo de carga. */
-    private class StrictModuleApiClassLoader(private val host: ClassLoader) : ClassLoader(null) {
+    private class StrictModuleApiClassLoader(
+        private val host: ClassLoader,
+        private val blockedNames: Set<String> = emptySet(),
+    ) : ClassLoader(null) {
         override fun loadClass(name: String, resolve: Boolean): Class<*> {
+            if (name in blockedNames) {
+                throw ClassNotFoundException("Blocked optional interface (legacy API v2 host): $name")
+            }
             if (name !in ALLOWED_CORE_READERS && ALLOWED_PREFIXES.none { name.startsWith(it) }) {
                 throw ClassNotFoundException("Blocked by strict module classloader: $name")
             }

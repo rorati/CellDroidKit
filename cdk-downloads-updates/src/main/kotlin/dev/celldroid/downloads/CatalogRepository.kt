@@ -1090,3 +1090,46 @@ class DiskIndexedCatalogRepository(
         private const val IDX_ENTRY_BYTES = 30
     }
 }
+
+internal interface OptionalMultiDocBridge {
+    suspend fun pickMultiple(): List<String>
+    fun openLocalFileStream(path: String): java.io.InputStream
+    fun querySize(uriOrPath: String): Long
+}
+
+internal object OptionalHostBridge {
+    fun resolveMultiPicker(host: dev.celldroid.api.HostServices): OptionalMultiDocBridge? = try {
+        MultiDocBridgeFactory.wrapOrNull(host)
+    } catch (_: LinkageError) {
+        null
+    } catch (_: ClassNotFoundException) {
+        null
+    }
+
+    fun openSqliteRepository(host: dev.celldroid.api.HostServices, dbName: String): CatalogRepository? = try {
+        SqliteRepoBridgeFactory.openOrNull(host, dbName)
+    } catch (_: LinkageError) {
+        null
+    } catch (_: ClassNotFoundException) {
+        null
+    }
+}
+
+private object MultiDocBridgeFactory {
+    fun wrapOrNull(host: dev.celldroid.api.HostServices): OptionalMultiDocBridge? {
+        val picker = host as? dev.celldroid.api.ModuleMultiDocumentPicker ?: return null
+        return object : OptionalMultiDocBridge {
+            override suspend fun pickMultiple(): List<String> = picker.pickMultiple()
+            override fun openLocalFileStream(path: String): java.io.InputStream = picker.openLocalFileStream(path)
+            override fun querySize(uriOrPath: String): Long = picker.querySize(uriOrPath)
+        }
+    }
+}
+
+private object SqliteRepoBridgeFactory {
+    fun openOrNull(host: dev.celldroid.api.HostServices, dbName: String): CatalogRepository? {
+        val svc = host as? dev.celldroid.api.ModuleSqlDatabaseService ?: return null
+        val db = runCatching { svc.openDatabase(dbName) }.getOrNull() ?: return null
+        return SqliteCatalogRepository(db)
+    }
+}
