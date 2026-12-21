@@ -1910,6 +1910,7 @@ fun PkgStudioNavGraph(
                             val host = container.createModuleHostServices(
                                 moduleId = moduleId,
                                 pick = picker::pick,
+                                pickMultiple = picker::pickMultiple,
                                 inspect = { file ->
                                     coroutineScope.launch {
                                         container.pkgStudioController.openLocalPackage(file)

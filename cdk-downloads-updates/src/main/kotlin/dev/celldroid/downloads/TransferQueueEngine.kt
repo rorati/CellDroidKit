@@ -33,6 +33,46 @@ interface HttpStreamClient {
     ): T
 }
 
+class RetryableHttpStatusException(val status: Int) : IOException("HTTP $status")
+
+/**
+ * Executor reutilizável de tentativas automáticas para falhas transitórias de rede/HTTP
+ * (`IOException` e códigos 408, 429, 500, 502, 503, 504) com backoff exponencial linear.
+ * Nunca engole [CancellationException] nem repete falhas de política/segurança.
+ */
+object HttpRetryExecutor {
+    val RETRYABLE_HTTP_STATUSES: Set<Int> = setOf(408, 429, 500, 502, 503, 504)
+
+    suspend fun <T> execute(
+        maxAttempts: Int = 3,
+        retryDelayMs: Long = 250L,
+        block: suspend (attempt: Int) -> T,
+    ): T {
+        val capped = maxAttempts.coerceIn(1, 5)
+        var lastError: Exception? = null
+        for (attempt in 1..capped) {
+            try {
+                return block(attempt)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SecurityException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                throw e
+            } catch (e: RetryableHttpStatusException) {
+                lastError = e
+                if (attempt >= capped) throw e
+                if (retryDelayMs > 0L) delay(retryDelayMs * attempt)
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt >= capped) throw e
+                if (retryDelayMs > 0L) delay(retryDelayMs * attempt)
+            }
+        }
+        throw lastError ?: IOException("Retry exhausted")
+    }
+}
+
 class ModuleServicesHttpClient(
     private val services: ModuleServicesV2?,
 ) : HttpStreamClient {
@@ -282,7 +322,9 @@ object PackageFileVerifier {
 
         val sha256 = MessageDigest.getInstance("SHA-256")
         val fullSha1 = MessageDigest.getInstance("SHA-1")
-        val bodySha1 = if (verification?.algorithm == HashAlgorithm.UPDATE_BODY_SHA1) {
+        val bodySha1 = if (verification?.algorithm == HashAlgorithm.UPDATE_BODY_SHA1 ||
+            verification?.secondaryVerification?.algorithm == HashAlgorithm.UPDATE_BODY_SHA1
+        ) {
             MessageDigest.getInstance("SHA-1")
         } else {
             null
@@ -311,6 +353,7 @@ object PackageFileVerifier {
 
         val sha256Hex = sha256.digest().toHexLower()
         val fullSha1Hex = fullSha1.digest().toHexLower()
+        val bodySha1Hex = bodySha1?.digest()?.toHexLower()
 
         if (verification == null) {
             return FileVerificationOutcome(
@@ -321,8 +364,61 @@ object PackageFileVerifier {
             )
         }
 
-        val expectedHex = verification.hexDigest.trim().lowercase(Locale.ROOT)
-        return when (verification.algorithm) {
+        val primary = evaluateSingleVerification(
+            file = file,
+            actualLen = actualLen,
+            expected = verification,
+            sha256Hex = sha256Hex,
+            fullSha1Hex = fullSha1Hex,
+            bodySha1Hex = bodySha1Hex,
+        )
+        if (!primary.ok) return primary
+
+        val secondary = verification.secondaryVerification ?: return primary
+        if (secondary.expectedSizeBytes > 0L && actualLen != secondary.expectedSizeBytes) {
+            val code = if (actualLen < secondary.expectedSizeBytes) {
+                TransferErrorCode.INCOMPLETE_FILE
+            } else {
+                TransferErrorCode.CONTENT_VERIFICATION_FAILED
+            }
+            return FileVerificationOutcome(
+                ok = false,
+                errorCode = code,
+                sha256Hex = sha256Hex,
+                fullSha1Hex = fullSha1Hex,
+            )
+        }
+        val secondaryOutcome = evaluateSingleVerification(
+            file = file,
+            actualLen = actualLen,
+            expected = secondary,
+            sha256Hex = sha256Hex,
+            fullSha1Hex = fullSha1Hex,
+            bodySha1Hex = bodySha1Hex,
+        )
+        if (!secondaryOutcome.ok) return secondaryOutcome
+
+        val combinedSummary = listOfNotNull(primary.verifiedHashSummary, secondaryOutcome.verifiedHashSummary)
+            .joinToString(" + ")
+        return FileVerificationOutcome(
+            ok = true,
+            verifiedHashSummary = combinedSummary,
+            sha256Hex = sha256Hex,
+            fullSha1Hex = fullSha1Hex,
+            updateVerifyResult = primary.updateVerifyResult ?: secondaryOutcome.updateVerifyResult,
+        )
+    }
+
+    private fun evaluateSingleVerification(
+        file: File,
+        actualLen: Long,
+        expected: ExpectedVerification,
+        sha256Hex: String,
+        fullSha1Hex: String,
+        bodySha1Hex: String?,
+    ): FileVerificationOutcome {
+        val expectedHex = expected.hexDigest.trim().lowercase(Locale.ROOT)
+        return when (expected.algorithm) {
             HashAlgorithm.SHA256 -> {
                 if (sha256Hex == expectedHex) {
                     FileVerificationOutcome(
@@ -358,8 +454,8 @@ object PackageFileVerifier {
                 }
             }
             HashAlgorithm.UPDATE_BODY_SHA1 -> {
-                val bodyHex = requireNotNull(bodySha1).digest().toHexLower()
-                val expectedSize = verification.expectedSizeBytes
+                val bodyHex = bodySha1Hex.orEmpty()
+                val expectedSize = expected.expectedSizeBytes
                 val updateResult = UpdateVerifyResult(
                     file = file,
                     expectedSizeBytes = if (expectedSize > 0L) expectedSize else actualLen,
@@ -543,38 +639,207 @@ class DownloadQueueEngine(
     suspend fun probeDirectLink(rawUrl: String): DirectLinkProbeResult {
         val url = rawUrl.trim()
         require(AuthorizedContentPolicy.isAuthorizedDownloadUrl(url)) { "Unauthorized URL" }
-        return httpClient.stream(
-            url = url,
-            headers = mapOf("Range" to "bytes=0-0"),
-            allowHttpsPromotion = false,
-        ) { status, headers, _ ->
-            if (status !in 200..299 && status != 206) {
-                throw IOException("HTTP $status")
-            }
-            val contentRange = headers["content-range"].orEmpty()
-            val rangeMatch = DownloadsRegexCatalog.CONTENT_RANGE_REGEX.matchEntire(contentRange.trim())
-            val totalFromRange = rangeMatch?.groupValues?.getOrNull(3)?.takeIf { it != "*" }?.toLongOrNull()
-            val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
-            val resolvedSize = when {
-                status == 206 && totalFromRange != null -> totalFromRange
-                status != 206 && contentLength != null && contentLength >= 0L -> contentLength
-                else -> -1L
-            }
-            val acceptRanges = headers["accept-ranges"]?.lowercase(Locale.ROOT).orEmpty()
-            val resumeCap = when {
-                status == 206 || "bytes" in acceptRanges -> ResumeCapability.SUPPORTED
-                "none" in acceptRanges || status == 200 -> ResumeCapability.UNSUPPORTED
-                else -> ResumeCapability.UNKNOWN
-            }
-            val fileName = SafeFileNames.extractFromUrlAndHeaders(url, headers)
-            DirectLinkProbeResult(
+        return HttpRetryExecutor.execute(maxAttempts = 3, retryDelayMs = retryDelayMs) {
+            httpClient.stream(
                 url = url,
-                resolvedFileName = fileName,
-                sizeBytes = resolvedSize,
-                resumeCapability = resumeCap,
-                etag = cleanValidator(headers["etag"]),
-                lastModified = headers["last-modified"]?.trim()?.takeIf { it.isNotEmpty() },
-                contentType = headers["content-type"]?.trim()?.takeIf { it.isNotEmpty() },
+                headers = mapOf("Range" to "bytes=0-0"),
+                allowHttpsPromotion = false,
+            ) { status, headers, _ ->
+                if (status in HttpRetryExecutor.RETRYABLE_HTTP_STATUSES) {
+                    throw RetryableHttpStatusException(status)
+                }
+                if (status !in 200..299 && status != 206) {
+                    throw IOException("HTTP $status")
+                }
+                val contentRange = headers["content-range"].orEmpty()
+                val rangeMatch = DownloadsRegexCatalog.CONTENT_RANGE_REGEX.matchEntire(contentRange.trim())
+                val totalFromRange = rangeMatch?.groupValues?.getOrNull(3)?.takeIf { it != "*" }?.toLongOrNull()
+                val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
+                val resolvedSize = when {
+                    status == 206 && totalFromRange != null -> totalFromRange
+                    status != 206 && contentLength != null && contentLength >= 0L -> contentLength
+                    else -> -1L
+                }
+                val acceptRanges = headers["accept-ranges"]?.lowercase(Locale.ROOT).orEmpty()
+                val resumeCap = when {
+                    status == 206 || "bytes" in acceptRanges -> ResumeCapability.SUPPORTED
+                    "none" in acceptRanges || status == 200 -> ResumeCapability.UNSUPPORTED
+                    else -> ResumeCapability.UNKNOWN
+                }
+                val fileName = SafeFileNames.extractFromUrlAndHeaders(url, headers)
+                DirectLinkProbeResult(
+                    url = url,
+                    resolvedFileName = fileName,
+                    sizeBytes = resolvedSize,
+                    resumeCapability = resumeCap,
+                    etag = cleanValidator(headers["etag"]),
+                    lastModified = headers["last-modified"]?.trim()?.takeIf { it.isNotEmpty() },
+                    contentType = headers["content-type"]?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+        }
+    }
+
+    suspend fun checkHttpsAvailability(rawUrl: String): SourceHttpsCheckResult {
+        val trimmed = rawUrl.trim()
+        val upgraded = trimmed.startsWith("http://", ignoreCase = true)
+        val candidate = if (upgraded) "https://" + trimmed.substring("http://".length) else trimmed
+        val eval = AuthorizedContentPolicy.evaluateDownloadUrl(candidate)
+        if (!eval.allowed) {
+            return SourceHttpsCheckResult(
+                testedUrl = candidate,
+                upgradedFromHttp = upgraded,
+                available = false,
+                errorDetail = eval.reason?.name,
+                redirectBlockedReason = eval.reason,
+            )
+        }
+        return try {
+            val status = HttpRetryExecutor.execute(maxAttempts = 3, retryDelayMs = retryDelayMs) {
+                var current = candidate
+                val visited = LinkedHashSet<String>()
+                for (hop in 0..AuthorizedContentPolicy.MAX_REDIRECT_HOPS) {
+                    visited += current
+                    val result = httpClient.stream(
+                        url = current,
+                        headers = mapOf("Range" to "bytes=0-0"),
+                        allowHttpsPromotion = false,
+                    ) { code, headers, _ ->
+                        code to headers["location"]
+                    }
+                    val code = result.first
+                    if (code in setOf(301, 302, 303, 307, 308)) {
+                        val redirectCheck = AuthorizedContentPolicy.validateRedirect(
+                            currentUrl = current,
+                            locationHeader = result.second,
+                            allowVerifiedUpdateHttp = false,
+                            visitedUrls = visited,
+                            hop = hop,
+                        )
+                        if (!redirectCheck.allowed || redirectCheck.resolvedUrl == null) {
+                            throw SecurityException(redirectCheck.reason?.name ?: "INVALID_REDIRECT")
+                        }
+                        current = redirectCheck.resolvedUrl
+                        continue
+                    }
+                    if (code in HttpRetryExecutor.RETRYABLE_HTTP_STATUSES) {
+                        throw RetryableHttpStatusException(code)
+                    }
+                    return@execute code
+                }
+                throw SecurityException(UrlRejectReason.REDIRECT_LOOP.name)
+            }
+            SourceHttpsCheckResult(
+                testedUrl = candidate,
+                upgradedFromHttp = upgraded,
+                available = status in 200..299 || status == 206,
+                httpStatus = status,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecurityException) {
+            val reason = UrlRejectReason.entries.firstOrNull { e.message?.contains(it.name) == true }
+                ?: UrlRejectReason.INVALID_REDIRECT
+            SourceHttpsCheckResult(
+                testedUrl = candidate,
+                upgradedFromHttp = upgraded,
+                available = false,
+                errorDetail = e.message,
+                redirectBlockedReason = reason,
+            )
+        } catch (e: Exception) {
+            SourceHttpsCheckResult(
+                testedUrl = candidate,
+                upgradedFromHttp = upgraded,
+                available = false,
+                errorDetail = e.message,
+            )
+        }
+    }
+
+    suspend fun probePackageAvailability(item: AuthorizedCatalogItem): PackageAvailabilityResult {
+        val eval = AuthorizedContentPolicy.evaluateDownloadUrl(item.url)
+        if (!eval.allowed) {
+            return PackageAvailabilityResult(
+                itemId = item.id,
+                available = false,
+                errorDetail = eval.reason?.name,
+                redirectBlockedReason = eval.reason,
+            )
+        }
+        return try {
+            HttpRetryExecutor.execute(maxAttempts = 3, retryDelayMs = retryDelayMs) {
+                var current = item.url.trim()
+                val visited = LinkedHashSet<String>()
+                for (hop in 0..AuthorizedContentPolicy.MAX_REDIRECT_HOPS) {
+                    visited += current
+                    val step = httpClient.stream(
+                        url = current,
+                        headers = mapOf("Range" to "bytes=0-0"),
+                        allowHttpsPromotion = false,
+                    ) { status, headers, _ ->
+                        if (status in setOf(301, 302, 303, 307, 308)) {
+                            val check = AuthorizedContentPolicy.validateRedirect(
+                                currentUrl = current,
+                                locationHeader = headers["location"],
+                                allowVerifiedUpdateHttp = false,
+                                visitedUrls = visited,
+                                hop = hop,
+                            )
+                            if (!check.allowed || check.resolvedUrl == null) {
+                                throw SecurityException(check.reason?.name ?: "INVALID_REDIRECT")
+                            }
+                            return@stream check.resolvedUrl to null
+                        }
+                        if (status in HttpRetryExecutor.RETRYABLE_HTTP_STATUSES) {
+                            throw RetryableHttpStatusException(status)
+                        }
+                        val contentRange = headers["content-range"].orEmpty()
+                        val rangeMatch = DownloadsRegexCatalog.CONTENT_RANGE_REGEX.matchEntire(contentRange.trim())
+                        val totalFromRange = rangeMatch?.groupValues?.getOrNull(3)?.takeIf { it != "*" }?.toLongOrNull()
+                        val contentLength = headers["content-length"]?.trim()?.toLongOrNull()
+                        val resolvedSize = when {
+                            status == 206 && totalFromRange != null -> totalFromRange
+                            status != 206 && contentLength != null && contentLength >= 0L -> contentLength
+                            else -> item.sizeBytes
+                        }
+                        val acceptRanges = headers["accept-ranges"]?.lowercase(Locale.ROOT).orEmpty()
+                        val resumeCap = when {
+                            status == 206 || "bytes" in acceptRanges -> ResumeCapability.SUPPORTED
+                            "none" in acceptRanges || status == 200 -> ResumeCapability.UNSUPPORTED
+                            else -> item.resumeCapability
+                        }
+                        val res = PackageAvailabilityResult(
+                            itemId = item.id,
+                            available = status in 200..299 || status == 206,
+                            httpStatus = status,
+                            sizeBytes = resolvedSize,
+                            resumeCapability = resumeCap,
+                        )
+                        null to res
+                    }
+                    val finalRes = step.second
+                    if (finalRes != null) return@execute finalRes
+                    current = step.first ?: break
+                }
+                throw SecurityException(UrlRejectReason.REDIRECT_LOOP.name)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: SecurityException) {
+            val reason = UrlRejectReason.entries.firstOrNull { e.message?.contains(it.name) == true }
+                ?: UrlRejectReason.INVALID_REDIRECT
+            PackageAvailabilityResult(
+                itemId = item.id,
+                available = false,
+                errorDetail = e.message,
+                redirectBlockedReason = reason,
+            )
+        } catch (e: Exception) {
+            PackageAvailabilityResult(
+                itemId = item.id,
+                available = false,
+                errorDetail = e.message,
             )
         }
     }

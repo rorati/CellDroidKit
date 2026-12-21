@@ -46,3 +46,24 @@ interface PagedModuleController : ModuleScreenController {
 fun interface ThemePackageService {
     fun packTheme(source: File, output: File, contentId: String, finalized: Boolean)
 }
+
+/** Optional API 2 host capability for picking multiple documents and streaming shared-storage files. */
+interface ModuleMultiDocumentPicker {
+    suspend fun pickMultiple(): List<String>
+    fun openLocalFileStream(path: String): InputStream
+    fun querySize(uriOrPath: String): Long = -1L
+}
+
+/** Optional API 2 host capability backed by an internal per-module SQL database. */
+interface ModuleSqlDatabaseService {
+    fun openDatabase(name: String): ModuleSqlDatabase
+}
+
+/** Minimal SQL database interface scoped to a single module (no platform types exposed). */
+interface ModuleSqlDatabase : AutoCloseable {
+    fun execSql(sql: String, bindArgs: List<Any?> = emptyList())
+    fun executeBatch(sql: String, rows: List<List<Any?>>)
+    fun query(sql: String, bindArgs: List<Any?> = emptyList()): List<List<Any?>>
+    fun queryScalarLong(sql: String, bindArgs: List<Any?> = emptyList()): Long
+    fun <T> inTransaction(block: () -> T): T
+}

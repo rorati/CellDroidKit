@@ -9,8 +9,11 @@ import dev.celldroid.api.HostCryptoService
 import dev.celldroid.api.HostMediaService
 import dev.celldroid.api.HostNetworkService
 import dev.celldroid.api.HostPreferencesService
+import dev.celldroid.api.ModuleMultiDocumentPicker
 import dev.celldroid.api.ModuleServicesV2
 import dev.celldroid.api.ModuleDocuments
+import dev.celldroid.api.ModuleSqlDatabase
+import dev.celldroid.api.ModuleSqlDatabaseService
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -67,9 +70,13 @@ class HostServicesImpl(
     private val sharedPreferences: SharedPreferences =
         context.getSharedPreferences(preferencesName(moduleId), Context.MODE_PRIVATE),
     private val pickDocument: suspend (Boolean) -> String? = { null },
+    private val pickMultipleDocuments: suspend () -> List<String> = { emptyList() },
     private val inspectPackage: (File) -> Unit = { error("PKG Studio") },
     private val moduleDisplayName: String = moduleId,
-) : ModuleServicesV2, dev.celldroid.api.ThemePackageService {
+) : ModuleServicesV2,
+    ModuleMultiDocumentPicker,
+    ModuleSqlDatabaseService,
+    dev.celldroid.api.ThemePackageService {
     override fun packTheme(source: File, output: File, contentId: String, finalized: Boolean) {
         require(moduleId == "theme-editor")
         val root = File(outputDirPath).canonicalFile.toPath()
@@ -81,9 +88,34 @@ class HostServicesImpl(
     }
 
 
-    override val documents: ModuleDocuments by lazy {
-        ModuleDocumentsImpl(context, File(outputDirPath), moduleId, pickDocument)
+    private val documentsImpl: ModuleDocumentsImpl by lazy {
+        ModuleDocumentsImpl(context, File(outputDirPath), moduleId, pickDocument, pickMultipleDocuments)
     }
+
+    override val documents: ModuleDocuments
+        get() = documentsImpl
+
+    private val sqlDatabaseService: ModuleSqliteDatabaseServiceImpl by lazy {
+        ModuleSqliteDatabaseServiceImpl(context, moduleId)
+    }
+
+    override suspend fun pickMultiple(): List<String> = documentsImpl.pickMultiple()
+
+    override fun openLocalFileStream(path: String): InputStream {
+        val rawPath = if (path.startsWith("file://")) Uri.parse(path).path.orEmpty() else path
+        if (rawPath.isBlank()) throw SecurityException("Caminho vazio")
+        val canonical = File(rawPath).canonicalFile
+        val inOutput = canonical.toPath().startsWith(File(outputDirPath).canonicalFile.toPath())
+        if (!inOutput && !isSharedStoragePath(canonical.path)) {
+            throw SecurityException("Módulos só podem acessar o armazenamento compartilhado")
+        }
+        if (!canonical.isFile) throw IOException("Arquivo não encontrado: ${canonical.name}")
+        return canonical.inputStream()
+    }
+
+    override fun querySize(uriOrPath: String): Long = documentsImpl.queryDocumentSize(uriOrPath)
+
+    override fun openDatabase(name: String): ModuleSqlDatabase = sqlDatabaseService.openDatabase(name)
 
     override fun openPackage(path: String) {
         val file = File(path).canonicalFile
@@ -132,10 +164,34 @@ class HostServicesImpl(
         require(moduleId == "downloads-updates")
         networkPermits.withPermit {
             var target = URL(url)
+            val initialAddresses = runCatching { InetAddress.getAllByName(target.host) }.getOrNull()
+            val initialIsLocal = initialAddresses?.isNotEmpty() == true && initialAddresses.all(::isLocalNetworkAddress)
+            val visitedUrls = LinkedHashSet<String>()
+
             for (hop in 0..5) {
-                require(target.userInfo == null && target.host.isNotBlank())
-                require(target.protocol == "https" || (target.protocol == "http" &&
-                    InetAddress.getAllByName(target.host).all(::isLocalNetworkAddress)))
+                if (target.userInfo != null || target.host.isNullOrBlank()) {
+                    throw SecurityException("REDIRECT_BLOCKED: invalid target")
+                }
+                val currentUrlStr = target.toString()
+                if (!visitedUrls.add(currentUrlStr)) {
+                    throw SecurityException("REDIRECT_LOOP")
+                }
+                val addresses = InetAddress.getAllByName(target.host)
+                val targetIsLocal = addresses.isNotEmpty() && addresses.all(::isLocalNetworkAddress)
+                if (hop > 0 && !initialIsLocal && addresses.any(::isLocalNetworkAddress)) {
+                    throw SecurityException("SSRF_REDIRECT_BLOCKED")
+                }
+                when (target.protocol.lowercase(Locale.ROOT)) {
+                    "https" -> Unit
+                    "http" -> {
+                        if (!targetIsLocal) {
+                            throw SecurityException("PUBLIC_HTTP_REJECTED")
+                        }
+                    }
+                    else -> throw SecurityException("REDIRECT_BLOCKED: unsupported scheme")
+                }
+                validateTargetPathAndQuery(target)
+
                 val connection = target.openConnection() as HttpURLConnection
                 if (hop == 0 && connection is javax.net.ssl.HttpsURLConnection) connection.configureManifestTls(context)
                 try {
@@ -150,8 +206,18 @@ class HostServicesImpl(
                     }
                     val status = connection.responseCode
                     if (status in listOf(301, 302, 303, 307, 308)) {
-                        val next = URL(target, requireNotNull(connection.getHeaderField("Location")))
-                        require(target.protocol != "https" || next.protocol == "https")
+                        val rawLocation = connection.getHeaderField("Location")?.trim().orEmpty()
+                        if (rawLocation.isEmpty() || rawLocation.any { it.isISOControl() }) {
+                            throw SecurityException("REDIRECT_BLOCKED: missing location")
+                        }
+                        val next = URL(target, rawLocation)
+                        if (target.protocol.equals("https", true) && !next.protocol.equals("https", true)) {
+                            throw SecurityException("REDIRECT_BLOCKED: downgrade")
+                        }
+                        val nextStr = next.toString()
+                        if (nextStr in visitedUrls) {
+                            throw SecurityException("REDIRECT_LOOP")
+                        }
                         target = next
                         continue
                     }
@@ -164,7 +230,27 @@ class HostServicesImpl(
                     connection.disconnect()
                 }
             }
-            throw IOException("HTTP 310")
+            throw SecurityException("REDIRECT_LOOP")
+        }
+    }
+
+    private fun validateTargetPathAndQuery(target: URL) {
+        val pathName = target.path.orEmpty().substringAfterLast('/').lowercase(Locale.ROOT)
+        if (pathName in FORBIDDEN_EXACT_NAMES) {
+            throw SecurityException("REDIRECT_BLOCKED: forbidden file")
+        }
+        val ext = pathName.substringAfterLast('.', "")
+        if (ext in FORBIDDEN_EXTENSIONS) {
+            throw SecurityException("REDIRECT_BLOCKED: forbidden extension")
+        }
+        val query = target.query.orEmpty()
+        if (query.isNotEmpty()) {
+            for (pair in query.split('&')) {
+                val key = pair.substringBefore('=').trim().lowercase(Locale.ROOT)
+                if (key in FORBIDDEN_QUERY_KEYS) {
+                    throw SecurityException("REDIRECT_BLOCKED: forbidden query key")
+                }
+            }
         }
     }
 
@@ -432,12 +518,24 @@ class HostServicesImpl(
     }
 
     companion object {
-        private const val MAX_READ_BYTES = 32 * 1024 * 1024
-        private const val MAX_TEXT_BYTES = 4 * 1024 * 1024
+        private const val MAX_READ_BYTES = 64 * 1024 * 1024
+        private const val MAX_TEXT_BYTES = 16 * 1024 * 1024
         private const val MAX_HTTP_BYTES = 2 * 1024 * 1024
         private const val MAX_PREF_KEY = 256
         private const val MAX_PREF_VALUE = 64 * 1024
         private const val PROGRESS_SCALE = 10_000L
+
+        private val FORBIDDEN_EXTENSIONS = setOf(
+            "rap", "rif", "keys", "savekeys", "p12", "pk8", "jks", "keystore", "pfd",
+        )
+        private val FORBIDDEN_EXACT_NAMES = setOf(
+            "act.dat", "idps.hex", "global.conf", "games.conf", "gamekeys.txt",
+        )
+        private val FORBIDDEN_QUERY_KEYS = setOf(
+            "token", "access_token", "auth", "authorization", "password", "passwd", "pwd",
+            "secret", "session", "sessionid", "cookie", "rap", "zrif", "rif", "klic",
+            "klicensee", "idps", "act_dat", "account_id", "np_ticket",
+        )
 
         /** Limite global de requisições simultâneas de todos os módulos. */
         private val networkPermits = Semaphore(2)

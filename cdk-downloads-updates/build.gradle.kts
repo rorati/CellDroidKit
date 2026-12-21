@@ -60,7 +60,9 @@ val cdkPublicKeyFile = (findProperty("celldroid.cdk.publicKey") as String?)
     ?: System.getenv("CELLDROID_CDK_PUBLIC_KEY")?.takeIf { it.isNotBlank() }?.let(::file)
     ?: defaultCdkPublicKey
 
-val downloadsArchiveFile = layout.buildDirectory.file("cdk/dist/downloads-updates-1.0.0.cdk")
+val downloadsArchiveFile = layout.buildDirectory.file(
+    cdkModule.version.map { ver -> "cdk/dist/downloads-updates-$ver.cdk" },
+)
 
 tasks.named<Test>("test") {
     if (cdkPrivateKeyFile.isFile) {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import dev.celldroid.api.ModuleDocument
 import dev.celldroid.api.ModuleDocuments
@@ -18,6 +19,7 @@ internal class ModuleDocumentsImpl(
     private val output: File,
     private val moduleId: String,
     private val picker: suspend (Boolean) -> String?,
+    private val multiPicker: suspend () -> List<String> = { emptyList() },
 ) : ModuleDocuments {
     private val granted = ConcurrentHashMap.newKeySet<String>()
     private val fresh = ConcurrentHashMap.newKeySet<String>()
@@ -28,20 +30,54 @@ internal class ModuleDocumentsImpl(
 
     override suspend fun pick(directory: Boolean): String? {
         val uri = picker(directory)?.let(Uri::parse) ?: return null
+        return acceptPickedUri(uri, directory)
+    }
+
+    suspend fun pickMultiple(): List<String> {
+        val raw = multiPicker()
+        if (raw.isEmpty()) return emptyList()
+        return raw.mapNotNull { candidate ->
+            val uri = runCatching { Uri.parse(candidate) }.getOrNull() ?: return@mapNotNull null
+            runCatching { acceptPickedUri(uri, directory = false) }.getOrNull()
+        }
+    }
+
+    fun queryDocumentSize(uriOrPath: String): Long {
+        if (uriOrPath.startsWith("content://")) {
+            val uri = runCatching { checked(uriOrPath) }.getOrNull() ?: return -1L
+            return runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getLong(0) else -1L
+                } ?: -1L
+            }.getOrDefault(-1L)
+        }
+        return runCatching {
+            val path = if (uriOrPath.startsWith("file://")) Uri.parse(uriOrPath).path.orEmpty() else uriOrPath
+            val file = File(path).canonicalFile
+            if (file.isFile && (HostServicesImpl.isSharedStoragePath(file.path) ||
+                    file.toPath().startsWith(output.canonicalFile.toPath()))
+            ) {
+                file.length()
+            } else {
+                -1L
+            }
+        }.getOrDefault(-1L)
+    }
+
+    private fun acceptPickedUri(uri: Uri, directory: Boolean): String {
         val authority = requireNotNull(uri.authority)
         require(uri.scheme == "content" && authority != context.packageName &&
             !authority.startsWith(context.packageName + "."))
-        if (directory) {
-            val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
-            val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            for (flags in listOf(read or write, read)) {
-                try {
-                    resolver.takePersistableUriPermission(uri, flags)
-                    grants.edit().putBoolean(uri.toString(), true).apply()
-                    break
-                } catch (_: SecurityException) {
-                    // Some providers only offer a transient or read-only grant.
-                }
+        val read = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        val write = Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val flagCandidates = if (directory) listOf(read or write, read) else listOf(read)
+        for (flags in flagCandidates) {
+            try {
+                resolver.takePersistableUriPermission(uri, flags)
+                grants.edit().putBoolean(uri.toString(), true).apply()
+                break
+            } catch (_: SecurityException) {
+                // Some providers only offer a transient or read-only grant.
             }
         }
         val document = if (directory) DocumentsContract.buildDocumentUriUsingTree(
@@ -53,14 +89,35 @@ internal class ModuleDocumentsImpl(
     private fun checked(value: String): Uri {
         val uri = Uri.parse(value)
         if (value !in granted) {
-            require(uri.scheme == "content" && DocumentsContract.isTreeUri(uri))
-            val root = DocumentsContract.buildTreeDocumentUri(
-                requireNotNull(uri.authority), DocumentsContract.getTreeDocumentId(uri)
-            )
-            require(grants.getBoolean(root.toString(), false))
-            require(resolver.persistedUriPermissions.any { it.uri == root && it.isReadPermission })
-            // The DocumentsProvider validates child membership for tree-scoped URIs.
-            require(DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getDocumentId(uri)) == uri)
+            if (uri.scheme != "content") {
+                throw SecurityException("READ_PERMISSION_DENIED")
+            }
+            val authority = uri.authority.orEmpty()
+            if (authority.isEmpty() || authority == context.packageName ||
+                authority.startsWith(context.packageName + ".")
+            ) {
+                throw SecurityException("READ_PERMISSION_DENIED")
+            }
+            if (DocumentsContract.isTreeUri(uri)) {
+                val root = DocumentsContract.buildTreeDocumentUri(
+                    authority, DocumentsContract.getTreeDocumentId(uri)
+                )
+                if (!grants.getBoolean(root.toString(), false) ||
+                    resolver.persistedUriPermissions.none { it.uri == root && it.isReadPermission }
+                ) {
+                    throw SecurityException("READ_PERMISSION_DENIED")
+                }
+                // The DocumentsProvider validates child membership for tree-scoped URIs.
+                if (DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getDocumentId(uri)) != uri) {
+                    throw SecurityException("READ_PERMISSION_DENIED")
+                }
+            } else {
+                val persisted = grants.getBoolean(value, false) &&
+                    resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+                if (!persisted) {
+                    throw SecurityException("READ_PERMISSION_DENIED")
+                }
+            }
             granted.add(value)
         }
         return uri

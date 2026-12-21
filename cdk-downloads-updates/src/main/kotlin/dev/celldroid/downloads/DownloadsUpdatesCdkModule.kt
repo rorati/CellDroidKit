@@ -4,9 +4,11 @@ import dev.celldroid.api.AuditCheckItem
 import dev.celldroid.api.CellModule
 import dev.celldroid.api.ConsoleLineItem
 import dev.celldroid.api.HostServices
+import dev.celldroid.api.ModuleMultiDocumentPicker
 import dev.celldroid.api.ModuleScreenController
 import dev.celldroid.api.ModuleScreenSpec
 import dev.celldroid.api.ModuleServicesV2
+import dev.celldroid.api.ModuleSqlDatabaseService
 import dev.celldroid.api.PagedModuleController
 import dev.celldroid.api.TreeSlotItem
 import dev.celldroid.api.UiAction
@@ -17,6 +19,7 @@ import dev.celldroid.api.UiSeverity
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URI
@@ -62,18 +65,33 @@ class DownloadsUpdatesController(
     commitStrategy: FileCommitStrategy = DefaultFileCommitStrategy,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = System::currentTimeMillis,
-    retryDelayMs: Long = 250L,
+    private val retryDelayMs: Long = 250L,
+    repositoryOverride: CatalogRepository? = null,
 ) : PagedModuleController {
 
     private val v2: ModuleServicesV2? = host as? ModuleServicesV2
+    private val multiPicker: ModuleMultiDocumentPicker? = host as? ModuleMultiDocumentPicker
+    private val sqlService: ModuleSqlDatabaseService? = host as? ModuleSqlDatabaseService
+
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
     private val disposed = AtomicBoolean(false)
+    private val importCancelledFlag = AtomicBoolean(false)
     private val uiLock = Any()
 
     val workspace = ModuleWorkspacePaths(File(host.storage.defaultOutputDir))
     private val persistence = TransferQueuePersistence(workspace)
     private val httpClient: HttpStreamClient = httpClientOverride
         ?: ModuleServicesHttpClient(v2)
+
+    val catalogRepo: CatalogRepository = repositoryOverride
+        ?: run {
+            val db = runCatching { sqlService?.openDatabase(CATALOG_DB_NAME) }.getOrNull()
+            if (db != null) {
+                SqliteCatalogRepository(db)
+            } else {
+                DiskIndexedCatalogRepository(File(workspace.stateDir, "catalog-db"))
+            }
+        }
 
     private val gameUpdateService = GameUpdateService { manifestUrl ->
         fetchBoundedManifest(manifestUrl)
@@ -87,25 +105,41 @@ class DownloadsUpdatesController(
         commitStrategy = commitStrategy,
         clock = clock,
         retryDelayMs = retryDelayMs,
-        // Queue notifications render synchronously, and rendering reads the queue.
-        // Share one reentrant monitor to avoid taking these locks in opposite order.
         lock = uiLock,
         onStateChanged = { renderBothPages() },
     )
 
-    // ---- Estado da Página 0 (Downloads) ----
+    // ---- Estado da Página 0 (Downloads) — sem reter catálogo inteiro em RAM ----
     private var sourceInput: String = host.preferences.getString(PREF_LAST_SOURCE_INPUT, "")
     private var savedSources: List<SavedCatalogSource> = persistence.loadSavedSources()
     private var selectedSavedSourceId: String = savedSources.firstOrNull()?.id.orEmpty()
-    private var catalogItems: List<AuthorizedCatalogItem> = emptyList()
-    private var catalogOriginLabel: String = ""
-    private var lastRejectedCount: Int = 0
+    private var maxImportBytes: Long = loadConfiguredMaxImportBytes()
+
+    private var importedSources: List<CatalogSourceRecord> = emptyList()
+    private var currentPage: CatalogPageResult = CatalogPageResult(
+        items = emptyList(),
+        totalMatching = 0,
+        totalCatalog = 0,
+        page = 0,
+        pageSize = CatalogQuery.DEFAULT_PAGE_SIZE,
+    )
+    private var lastImportReport: CatalogImportReport? = null
+    private var importProgress: CatalogImportProgress? = null
+    private var importJob: Job? = null
+
     private var searchQuery: String = ""
     private var treeFilterQuery: String = ""
     private var regionFilter: CatalogRegion = CatalogRegion.ALL
     private var typeFilter: CatalogContentType = CatalogContentType.ALL
+    private var sizeFilter: CatalogSizeFilter = CatalogSizeFilter.ALL
+    private var sourceFilterId: String? = null
+    private var sortOrder: CatalogSortOrder = CatalogSortOrder.NAME_ASC
+    private var pageIndex: Int = 0
+    private var pageSize: Int = CatalogQuery.DEFAULT_PAGE_SIZE
+
     private var selectedCatalogIds: Set<String> = emptySet()
     private var focusedCatalogId: String? = null
+    private var focusedCatalogItem: AuthorizedCatalogItem? = null
 
     private var directUrlInput: String = ""
     private var directTitleInput: String = ""
@@ -113,6 +147,7 @@ class DownloadsUpdatesController(
     private var directUrlError: String? = null
     private var directHashError: String? = null
     private var directProbeResult: DirectLinkProbeResult? = null
+    private var lastHttpsCheck: SourceHttpsCheckResult? = null
 
     private var downloadsBusy: Boolean = false
     private var downloadsStatusMessage: String? = null
@@ -138,8 +173,8 @@ class DownloadsUpdatesController(
     private var queueWorkerJob: Job? = null
     private var activePageIndex: Int = 0
 
-    private val downloadsPageFlow = MutableStateFlow(buildDownloadsSpec())
-    private val updatesPageFlow = MutableStateFlow(buildUpdatesSpec())
+    private val downloadsPageFlow: MutableStateFlow<ModuleScreenSpec>
+    private val updatesPageFlow: MutableStateFlow<ModuleScreenSpec>
 
     override val state: StateFlow<ModuleScreenSpec>
         get() = downloadsPageFlow.asStateFlow()
@@ -160,6 +195,10 @@ class DownloadsUpdatesController(
     }
 
     init {
+        refreshCatalogPageLocked()
+        downloadsPageFlow = MutableStateFlow(buildDownloadsSpec())
+        updatesPageFlow = MutableStateFlow(buildUpdatesSpec())
+
         scope.launch {
             host.localeTag.collect {
                 if (!disposed.get()) renderBothPages()
@@ -175,7 +214,7 @@ class DownloadsUpdatesController(
             } else {
                 sourceInput = initialUri
                 renderBothPages()
-                triggerLoadCatalogSource(initialUri, isSafGrant = false)
+                triggerLoadCatalogSources(listOf(initialUri), isSafGrant = false)
             }
         } else if (queueEngine.nextQueuedItemOrNull() != null) {
             ensureQueueWorkerRunning()
@@ -184,11 +223,23 @@ class DownloadsUpdatesController(
 
     private fun t(key: String): String = host.strings.get(key)
 
+    private fun tf(key: String, vararg args: Any): String {
+        val formatted = host.strings.get(key, *args)
+        return if (args.isNotEmpty() && ('%' in formatted)) {
+            runCatching { String.format(Locale.ROOT, formatted, *args) }.getOrDefault(formatted)
+        } else {
+            formatted
+        }
+    }
+
     override fun onDispose() {
         if (!disposed.compareAndSet(false, true)) return
+        importCancelledFlag.set(true)
+        importJob?.cancel()
         queueEngine.requestPauseAll()
         queueWorkerJob?.cancel()
         scope.cancel()
+        runCatching { catalogRepo.close() }
     }
 
     override fun onAction(actionId: String, payload: Map<String, String>) {
@@ -199,23 +250,48 @@ class DownloadsUpdatesController(
             // ---------------- Página 0: Downloads ----------------
             actionId == ACTION_DL_SOURCE_INPUT -> updateUi {
                 sourceInput = value
+                lastHttpsCheck = null
                 host.preferences.putString(PREF_LAST_SOURCE_INPUT, value.take(2048))
             }
             actionId == ACTION_DL_PICK_LIST -> triggerPickCatalogListSaf()
-            actionId == ACTION_DL_LOAD_SOURCE -> triggerLoadCatalogSource(sourceInput, isSafGrant = false)
+            actionId == ACTION_DL_PICK_MULTIPLE -> triggerPickMultipleCatalogListsSaf()
+            actionId == ACTION_DL_CANCEL_IMPORT -> cancelActiveImport()
+            actionId == ACTION_DL_LOAD_SOURCE -> triggerLoadCatalogSources(listOf(sourceInput), isSafGrant = false)
+            actionId == ACTION_DL_CHECK_HTTPS -> triggerCheckSourceHttps(sourceInput)
             actionId == ACTION_DL_REFRESH_SOURCES -> {
-                val target = savedSources.firstOrNull { it.id == selectedSavedSourceId }?.location
-                    ?: sourceInput
-                if (target.isNotBlank()) triggerLoadCatalogSource(target, isSafGrant = false)
+                val target = synchronized(uiLock) {
+                    savedSources.firstOrNull { it.id == selectedSavedSourceId }?.location ?: sourceInput
+                }
+                if (target.isNotBlank()) triggerLoadCatalogSources(listOf(target), isSafGrant = false)
             }
             actionId == ACTION_DL_SAVE_SOURCE -> saveCurrentSource()
-            actionId == ACTION_DL_CLEAR_CATALOG -> updateUi {
-                catalogItems = emptyList()
-                catalogOriginLabel = ""
-                lastRejectedCount = 0
-                selectedCatalogIds = emptySet()
-                focusedCatalogId = null
-                downloadsBanner = null
+            actionId == ACTION_DL_CLEAR_CATALOG -> {
+                cancelActiveImport()
+                catalogRepo.clearAll()
+                updateUi {
+                    lastImportReport = null
+                    selectedCatalogIds = emptySet()
+                    focusedCatalogId = null
+                    focusedCatalogItem = null
+                    sourceFilterId = null
+                    pageIndex = 0
+                    pageSize = CatalogQuery.DEFAULT_PAGE_SIZE
+                    downloadsBanner = null
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_SELECT_IMPORT_LIMIT -> {
+                val chosen = (payload["optionId"] ?: payload["selected"] ?: value)
+                val nextLimit = when (chosen) {
+                    "limit.16" -> CatalogImportConfig.LIMIT_16_MIB
+                    "limit.64" -> CatalogImportConfig.LIMIT_64_MIB
+                    "limit.128" -> CatalogImportConfig.LIMIT_128_MIB
+                    else -> return
+                }
+                updateUi {
+                    maxImportBytes = nextLimit
+                    host.preferences.putString(PREF_MAX_IMPORT_BYTES, nextLimit.toString())
+                }
             }
             actionId == ACTION_DL_SELECT_SAVED_SOURCE -> {
                 val chosen = payload["optionId"] ?: payload["selected"] ?: value
@@ -231,45 +307,122 @@ class DownloadsUpdatesController(
                 }
                 if (chosen != null) {
                     updateUi { sourceInput = chosen.location }
-                    triggerLoadCatalogSource(chosen.location, isSafGrant = false)
+                    triggerLoadCatalogSources(listOf(chosen.location), isSafGrant = false)
                 }
             }
             actionId == ACTION_DL_REMOVE_SAVED_SOURCE -> removeSelectedSavedSource()
 
             actionId == ACTION_DL_SEARCH_INPUT -> updateUi {
                 searchQuery = value
+                pageIndex = 0
+                refreshCatalogPageLocked()
             }
             actionId == ACTION_DL_REGION_FILTER -> {
                 val id = (payload["optionId"] ?: payload["selected"] ?: value).removePrefix("region.")
                 val region = CatalogRegion.entries.firstOrNull { it.name == id } ?: return
-                updateUi { regionFilter = region }
+                updateUi {
+                    regionFilter = region
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
             }
             actionId == ACTION_DL_TYPE_FILTER -> {
                 val id = (payload["optionId"] ?: payload["selected"] ?: value).removePrefix("type.")
                 val cType = CatalogContentType.entries.firstOrNull { it.name == id } ?: return
-                updateUi { typeFilter = cType }
+                updateUi {
+                    typeFilter = cType
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_SIZE_FILTER -> {
+                val id = (payload["optionId"] ?: payload["selected"] ?: value).removePrefix("size.")
+                val band = CatalogSizeFilter.entries.firstOrNull { it.name == id } ?: return
+                updateUi {
+                    sizeFilter = band
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_SOURCE_FILTER -> {
+                val id = (payload["optionId"] ?: payload["selected"] ?: value).removePrefix("src.")
+                updateUi {
+                    sourceFilterId = if (id == "ALL" || id.isBlank()) null else id
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_SORT -> {
+                val id = (payload["optionId"] ?: payload["selected"] ?: value).removePrefix("sort.")
+                val order = CatalogSortOrder.entries.firstOrNull { it.name == id } ?: return
+                updateUi {
+                    sortOrder = order
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_PAGE_PREV -> updateUi {
+                if (pageIndex > 0) {
+                    pageIndex--
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_PAGE_NEXT -> updateUi {
+                if (pageIndex + 1 < currentPage.totalPages) {
+                    pageIndex++
+                    refreshCatalogPageLocked()
+                }
+            }
+            actionId == ACTION_DL_LOAD_MORE -> updateUi {
+                val nextSize = (pageSize + CatalogQuery.DEFAULT_PAGE_SIZE).coerceAtMost(CatalogQuery.MAX_PAGE_SIZE)
+                if (nextSize != pageSize) {
+                    pageSize = nextSize
+                    pageIndex = 0
+                    refreshCatalogPageLocked()
+                }
             }
             actionId == ACTION_DL_RESET_FILTERS -> updateUi {
                 searchQuery = ""
                 treeFilterQuery = ""
                 regionFilter = CatalogRegion.ALL
                 typeFilter = CatalogContentType.ALL
+                sizeFilter = CatalogSizeFilter.ALL
+                sourceFilterId = null
+                sortOrder = CatalogSortOrder.NAME_ASC
+                pageIndex = 0
+                pageSize = CatalogQuery.DEFAULT_PAGE_SIZE
+                refreshCatalogPageLocked()
             }
             actionId == ACTION_DL_TREE_SELECT -> {
                 val clickedPath = payload["path"].orEmpty()
-                val nextSelected = parseSelectedSet(payload["selected"])
+                val nextVisibleSelected = parseSelectedSet(payload["selected"])
                 val nextQuery = payload["query"] ?: treeFilterQuery
                 updateUi {
                     treeFilterQuery = nextQuery
-                    val validIds = catalogItems.mapTo(HashSet()) { it.id }
-                    selectedCatalogIds = nextSelected.filterTo(LinkedHashSet()) { it in validIds }
-                    if (clickedPath.isNotBlank() && clickedPath != "*" && clickedPath in validIds) {
+                    val visibleIds = currentPage.items.mapTo(HashSet()) { it.id }
+                    // Preserva seleções de outras páginas
+                    val merged = LinkedHashSet<String>(selectedCatalogIds)
+                    merged.removeAll(visibleIds)
+                    merged.addAll(nextVisibleSelected.filter { it in visibleIds })
+                    selectedCatalogIds = merged
+
+                    if (clickedPath.isNotBlank() && clickedPath != "*" && clickedPath in visibleIds) {
                         focusedCatalogId = clickedPath
-                    } else if (focusedCatalogId == null || focusedCatalogId !in validIds) {
-                        focusedCatalogId = selectedCatalogIds.firstOrNull()
+                        focusedCatalogItem = currentPage.items.firstOrNull { it.id == clickedPath }
+                    } else if (focusedCatalogId == null) {
+                        val firstId = selectedCatalogIds.firstOrNull() ?: currentPage.items.firstOrNull()?.id
+                        focusedCatalogId = firstId
+                        focusedCatalogItem = firstId?.let { id ->
+                            currentPage.items.firstOrNull { it.id == id } ?: catalogRepo.getItemById(id)
+                        }
                     }
                 }
             }
+            actionId == ACTION_DL_CLEAR_SELECTION -> updateUi {
+                selectedCatalogIds = emptySet()
+                appendLogLocked(UiSeverity.INFO, t("msg.selectionCleared"))
+            }
+            actionId == ACTION_DL_CHECK_AVAILABILITY -> triggerCheckAvailability()
             actionId == ACTION_DL_ENQUEUE_SELECTED -> enqueueSelectedCatalogItems()
             actionId == ACTION_DL_ENQUEUE_FOCUSED -> enqueueFocusedCatalogItem()
 
@@ -339,11 +492,12 @@ class DownloadsUpdatesController(
             actionId == "p0.log.clear" || actionId == "p1.log.clear" -> updateUi {
                 logs = emptyList()
             }
+            actionId == "p0.log.export" || actionId == "p1.log.export" -> triggerExportDiagnosticLogs()
         }
     }
 
     // ------------------------------------------------------------------
-    // Fluxos assíncronos — Fontes públicas e Links diretos
+    // Fluxos assíncronos — Importação em streaming, HTTPS e Disponibilidade
     // ------------------------------------------------------------------
 
     private fun triggerPickCatalogListSaf() {
@@ -351,145 +505,468 @@ class DownloadsUpdatesController(
         scope.launch {
             val uri = runCatching { docs.pick(directory = false) }.getOrNull() ?: return@launch
             updateUi { sourceInput = uri }
-            loadCatalogSourceInternal(uri, isSafGrant = true)
+            triggerLoadCatalogSources(listOf(uri), isSafGrant = true)
         }
     }
 
-    private fun triggerLoadCatalogSource(rawLocation: String, isSafGrant: Boolean) {
-        val location = rawLocation.trim()
-        if (location.isEmpty()) return
-        scope.launch {
-            loadCatalogSourceInternal(location, isSafGrant = isSafGrant)
+    private fun triggerPickMultipleCatalogListsSaf() {
+        val mp = multiPicker
+        if (mp != null) {
+            scope.launch {
+                val uris = runCatching { mp.pickMultiple() }.getOrDefault(emptyList())
+                if (uris.isNotEmpty()) {
+                    updateUi { sourceInput = uris.first() }
+                    triggerLoadCatalogSources(uris, isSafGrant = true)
+                }
+            }
+        } else {
+            triggerPickCatalogListSaf()
         }
     }
 
-    private suspend fun loadCatalogSourceInternal(location: String, isSafGrant: Boolean) {
+    private fun cancelActiveImport() {
+        importCancelledFlag.set(true)
+        importJob?.cancel()
+    }
+
+    private fun triggerLoadCatalogSources(rawLocations: List<String>, isSafGrant: Boolean) {
+        val locations = rawLocations.map { it.trim() }.filter { it.isNotEmpty() }
+        if (locations.isEmpty()) return
+        synchronized(uiLock) {
+            if (importJob?.isActive == true) {
+                importCancelledFlag.set(true)
+                importJob?.cancel()
+            }
+            importCancelledFlag.set(false)
+            importJob = scope.launch {
+                importCatalogSourcesInternal(locations, isSafGrant)
+            }
+        }
+    }
+
+    private suspend fun importCatalogSourcesInternal(locations: List<String>, isSafGrant: Boolean) {
+        val limitBytes = synchronized(uiLock) { maxImportBytes }
+        val config = CatalogImportConfig(maxFileBytes = limitBytes)
         updateUi {
             downloadsBusy = true
-            downloadsStatusMessage = t("dl.loadSource")
+            downloadsStatusMessage = t("dl.importProgressLabel")
+            importProgress = CatalogImportProgress(0L, -1L, 0, 0, 0, 0)
         }
+
+        var combinedAccepted = 0
+        var combinedRejected = 0
+        var combinedDuplicates = 0
+        var combinedTotalRead = 0
+        var combinedMissingUrl = 0
+        var combinedPublicHttp = 0
+        var combinedForbidden = 0
+        var combinedInvalidHash = 0
+        var combinedMalformed = 0
+        var combinedBytesRead = 0L
+        var combinedDurationMs = 0L
+        val combinedDiagnostics = ArrayList<String>(5)
+        var lastReport: CatalogImportReport? = null
+
         try {
-            val (content, originLabel) = readCatalogText(location, isSafGrant)
-            val report = AuthorizedCatalogParser.parse(content, originLabel)
-            if (report.items.isEmpty()) {
-                updateUi {
-                    downloadsBusy = false
-                    downloadsStatusMessage = null
-                    downloadsBanner = UiBanner(t("msg.sourceInvalid"), originLabel, UiSeverity.WARNING)
-                    appendLogLocked(UiSeverity.WARNING, t("msg.sourceInvalid"))
+            for (location in locations) {
+                if (importCancelledFlag.get() || !scope.isActive) {
+                    val cancelledReport = CatalogImportReport(
+                        originLabel = location.substringAfterLast('/'),
+                        cancelled = true,
+                        errorCode = CatalogImportErrorCode.CANCELLED,
+                    )
+                    lastReport = cancelledReport
+                    break
                 }
-                return
+
+                // Checa URL pública HTTP antes de tentar abrir conexão
+                val isHttp = location.startsWith("http://", true) || location.startsWith("https://", true)
+                if (isHttp) {
+                    val eval = AuthorizedContentPolicy.evaluateDownloadUrl(location)
+                    if (!eval.allowed) {
+                        val errCode = if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) {
+                            CatalogImportErrorCode.ALL_PUBLIC_HTTP_REJECTED
+                        } else {
+                            CatalogImportErrorCode.NO_VALID_RECORDS
+                        }
+                        lastReport = CatalogImportReport(
+                            originLabel = AuthorizedContentPolicy.sanitizeUrlForLog(location),
+                            errorCode = errCode,
+                            publicHttpRejectedCount = if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) 1 else 0,
+                            errorDetail = eval.suggestedHttpsUrl,
+                            sampleDiagnostics = listOf("url:${eval.reason?.name?.lowercase(Locale.ROOT)}"),
+                        )
+                        if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) {
+                            val check = queueEngine.checkHttpsAvailability(location)
+                            updateUi { lastHttpsCheck = check }
+                        }
+                        continue
+                    }
+                }
+
+                val report = importSingleSourceStreaming(location, isSafGrant, config)
+                lastReport = report
+                combinedTotalRead += report.totalRead
+                combinedAccepted += report.accepted
+                combinedRejected += report.rejected
+                combinedDuplicates += report.duplicates
+                combinedMissingUrl += report.missingOrInvalidUrlRejected
+                combinedPublicHttp += report.publicHttpRejectedCount
+                combinedForbidden += report.forbiddenLicenseRejected
+                combinedInvalidHash += report.invalidHashRejected
+                combinedMalformed += report.malformedRowRejected
+                combinedBytesRead += report.bytesRead
+                combinedDurationMs += report.durationMs
+                for (diag in report.sampleDiagnostics) {
+                    if (combinedDiagnostics.size < 5) combinedDiagnostics += diag
+                }
             }
+
+            val finalReport = if (locations.size > 1 && lastReport != null && !lastReport.cancelled) {
+                CatalogImportReport(
+                    originLabel = locations.size.toString(),
+                    format = lastReport.format,
+                    totalRead = combinedTotalRead,
+                    accepted = combinedAccepted,
+                    rejected = combinedRejected,
+                    duplicates = combinedDuplicates,
+                    missingOrInvalidUrlRejected = combinedMissingUrl,
+                    publicHttpRejectedCount = combinedPublicHttp,
+                    forbiddenLicenseRejected = combinedForbidden,
+                    invalidHashRejected = combinedInvalidHash,
+                    malformedRowRejected = combinedMalformed,
+                    bytesRead = combinedBytesRead,
+                    durationMs = combinedDurationMs,
+                    errorCode = if (combinedAccepted > 0) CatalogImportErrorCode.NONE else lastReport.errorCode,
+                    errorDetail = lastReport.errorDetail,
+                    sampleDiagnostics = combinedDiagnostics,
+                )
+            } else {
+                lastReport
+            }
+
             updateUi {
                 downloadsBusy = false
                 downloadsStatusMessage = null
-                catalogItems = report.items
-                catalogOriginLabel = report.originLabel
-                lastRejectedCount = report.rejectedCount
-                selectedCatalogIds = emptySet()
-                focusedCatalogId = report.items.firstOrNull()?.id
-                downloadsBanner = if (report.rejectedCount > 0) {
-                    UiBanner(
-                        title = t("msg.sourceLoaded"),
-                        body = t("dl.rejectedItemsWarn") + " (${report.rejectedCount})",
-                        severity = UiSeverity.WARNING,
-                    )
-                } else {
-                    UiBanner(
-                        title = t("msg.sourceLoaded"),
-                        body = "${report.originLabel} · ${report.items.size}",
-                        severity = UiSeverity.SUCCESS,
-                    )
+                importProgress = null
+                lastImportReport = finalReport
+                pageIndex = 0
+                refreshCatalogPageLocked()
+                if (focusedCatalogId == null || focusedCatalogItem == null) {
+                    focusedCatalogId = currentPage.items.firstOrNull()?.id
+                    focusedCatalogItem = currentPage.items.firstOrNull()
                 }
-                val level = if (report.rejectedCount > 0) UiSeverity.WARNING else UiSeverity.SUCCESS
-                appendLogLocked(level, "${t("msg.sourceLoaded")} (${report.items.size})")
+                applyImportBannerAndLogLocked(finalReport, limitBytes)
+            }
+        } catch (e: CancellationException) {
+            updateUi {
+                downloadsBusy = false
+                downloadsStatusMessage = null
+                importProgress = null
+                val cancelled = CatalogImportReport(
+                    originLabel = locations.firstOrNull().orEmpty().substringAfterLast('/'),
+                    cancelled = true,
+                    errorCode = CatalogImportErrorCode.CANCELLED,
+                )
+                lastImportReport = cancelled
+                downloadsBanner = UiBanner(t("msg.importCancelled"), "", UiSeverity.WARNING)
+                appendLogLocked(UiSeverity.WARNING, t("msg.importCancelled"))
+            }
+            if (disposed.get()) throw e
+        } finally {
+            synchronized(uiLock) {
+                importJob = null
+            }
+        }
+    }
+
+    private suspend fun importSingleSourceStreaming(
+        location: String,
+        isSafGrant: Boolean,
+        config: CatalogImportConfig,
+    ): CatalogImportReport {
+        val sourceId = sourceIdForLocation(location)
+        val originLabel = resolveSourceLabel(location)
+        val sourceRecord = CatalogSourceRecord(
+            id = sourceId,
+            label = originLabel.take(64),
+            location = location,
+            updatedAtMillis = clock(),
+        )
+        val isHttp = location.startsWith("https://", true) || location.startsWith("http://", true)
+
+        return try {
+            if (isHttp) {
+                HttpRetryExecutor.execute(maxAttempts = 3, retryDelayMs = retryDelayMs) {
+                    httpClient.stream(
+                        url = location,
+                        headers = mapOf("Accept" to "application/json, text/csv, text/tab-separated-values, text/plain"),
+                        allowHttpsPromotion = false,
+                    ) { status, headers, body ->
+                        if (status in HttpRetryExecutor.RETRYABLE_HTTP_STATUSES) {
+                            throw RetryableHttpStatusException(status)
+                        }
+                        if (status !in 200..299) {
+                            throw IOException("HTTP $status")
+                        }
+                        val totalHint = headers["content-length"]?.trim()?.toLongOrNull() ?: -1L
+                        streamIntoRepository(body, sourceRecord, totalHint, config)
+                    }
+                }
+            } else {
+                val totalHint = resolveSizeHint(location)
+                openLocalOrSafStream(location, isSafGrant).use { stream ->
+                    streamIntoRepository(stream, sourceRecord, totalHint, config)
+                }
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: IllegalArgumentException) {
-            updateUi {
-                downloadsBusy = false
-                downloadsStatusMessage = null
-                downloadsBanner = UiBanner(t("msg.sourceInvalid"), t("dl.policyNotice"), UiSeverity.ERROR)
-                appendLogLocked(UiSeverity.ERROR, t("msg.sourceInvalid"))
+        } catch (e: SecurityException) {
+            val code = if (e.message?.contains("REDIRECT", true) == true ||
+                e.message?.contains("SSRF", true) == true
+            ) {
+                CatalogImportErrorCode.REDIRECT_BLOCKED
+            } else {
+                CatalogImportErrorCode.PERMISSION_DENIED
             }
-        } catch (_: kotlinx.serialization.SerializationException) {
-            updateUi {
-                downloadsBusy = false
-                downloadsStatusMessage = null
-                downloadsBanner = UiBanner(t("msg.sourceInvalid"), "", UiSeverity.ERROR)
-                appendLogLocked(UiSeverity.ERROR, t("msg.sourceInvalid"))
+            CatalogImportReport(
+                originLabel = originLabel,
+                sourceId = sourceId,
+                errorCode = code,
+                errorDetail = e.message,
+                sampleDiagnostics = listOf(e.message?.take(120) ?: code.name),
+            )
+        } catch (e: Exception) {
+            CatalogImportReport(
+                originLabel = originLabel,
+                sourceId = sourceId,
+                errorCode = CatalogImportErrorCode.CONNECTION_ERROR,
+                errorDetail = e.message,
+                sampleDiagnostics = listOf(AuthorizedContentPolicy.sanitizeUrlForLog(location)),
+            )
+        }
+    }
+
+    private fun streamIntoRepository(
+        input: InputStream,
+        source: CatalogSourceRecord,
+        totalBytesHint: Long,
+        config: CatalogImportConfig,
+    ): CatalogImportReport {
+        val session = catalogRepo.openImportSession(source, replaceSource = true)
+        var committed = false
+        return try {
+            val report = StreamingCatalogParser.parseStream(
+                input = input,
+                originLabel = source.label,
+                sourceId = source.id,
+                totalBytesHint = totalBytesHint,
+                config = config,
+                isCancelled = { importCancelledFlag.get() || disposed.get() },
+                onProgress = { prog ->
+                    updateUi { importProgress = prog }
+                },
+                onBatch = { batch ->
+                    session.addBatch(batch)
+                },
+            )
+            if (!report.cancelled &&
+                report.errorCode == CatalogImportErrorCode.NONE &&
+                session.acceptedCount > 0
+            ) {
+                session.commit(report.format, clock())
+                committed = true
+                report.copy(
+                    accepted = session.acceptedCount,
+                    duplicates = session.duplicateCount,
+                )
+            } else {
+                session.rollback()
+                report.copy(
+                    accepted = 0,
+                    duplicates = session.duplicateCount,
+                )
             }
-        } catch (_: Exception) {
-            updateUi {
-                downloadsBusy = false
-                downloadsStatusMessage = null
-                downloadsBanner = UiBanner(t("msg.sourceUnavailable"), AuthorizedContentPolicy.sanitizeUrlForLog(location), UiSeverity.ERROR)
-                appendLogLocked(UiSeverity.ERROR, t("msg.sourceUnavailable"))
+        } catch (e: Throwable) {
+            if (!committed) session.rollback()
+            throw e
+        } finally {
+            if (!committed) session.close()
+        }
+    }
+
+    private fun openLocalOrSafStream(location: String, isSafGrant: Boolean): InputStream {
+        if (location.startsWith("content://")) {
+            val docs = v2?.documents ?: throw SecurityException("READ_PERMISSION_DENIED")
+            // Sempre stream via DocumentsProvider para evitar limite de 4 MiB de readText
+            return docs.open(location)
+        }
+        val localFile = resolveLocalReadableFile(location)
+        if (isInsideWorkspace(localFile)) {
+            if (!localFile.isFile) throw IOException("File not found")
+            return FileInputStream(localFile)
+        }
+        multiPicker?.let { return it.openLocalFileStream(localFile.path) }
+        if (localFile.isFile && localFile.canRead()) {
+            return FileInputStream(localFile)
+        }
+        throw SecurityException("READ_PERMISSION_DENIED")
+    }
+
+    private fun resolveSizeHint(location: String): Long {
+        multiPicker?.let { mp ->
+            val sz = runCatching { mp.querySize(location) }.getOrDefault(-1L)
+            if (sz > 0L) return sz
+        }
+        if (!location.startsWith("content://")) {
+            return runCatching {
+                val f = resolveLocalReadableFile(location)
+                if (f.isFile) f.length() else -1L
+            }.getOrDefault(-1L)
+        }
+        return -1L
+    }
+
+    private fun applyImportBannerAndLogLocked(report: CatalogImportReport?, limitBytes: Long) {
+        if (report == null) return
+        if (report.cancelled || report.errorCode == CatalogImportErrorCode.CANCELLED) {
+            downloadsBanner = UiBanner(t("msg.importCancelled"), "", UiSeverity.WARNING)
+            appendLogLocked(UiSeverity.WARNING, t("msg.importCancelled"))
+            return
+        }
+        when (report.errorCode) {
+            CatalogImportErrorCode.NONE -> {
+                val summary = "${report.originLabel} · ${report.accepted}"
+                val severity = if (report.rejected > 0 || report.duplicates > 0) UiSeverity.WARNING else UiSeverity.SUCCESS
+                val body = if (report.rejected > 0) {
+                    "$summary · ${t("dl.rejectedItemsWarn")} (${report.rejected})"
+                } else {
+                    summary
+                }
+                downloadsBanner = UiBanner(t("msg.sourceLoaded"), body, severity)
+                appendLogLocked(severity, "${t("msg.sourceLoaded")} (${report.accepted}, ${report.rejected} rej, ${report.duplicates} dup)")
+            }
+            CatalogImportErrorCode.FILE_TOO_LARGE -> {
+                val msg = tf("msg.err.FILE_TOO_LARGE", DownloadsFormatters.formatBytes(limitBytes))
+                downloadsBanner = UiBanner(msg, t("dl.report.savedNote"), UiSeverity.ERROR)
+                appendLogLocked(UiSeverity.ERROR, msg)
+            }
+            CatalogImportErrorCode.ALL_PUBLIC_HTTP_REJECTED -> {
+                val body = report.errorDetail?.let { "${t("dl.httpsSuggested")} $it" }.orEmpty()
+                downloadsBanner = UiBanner(t("msg.err.ALL_PUBLIC_HTTP_REJECTED"), body, UiSeverity.ERROR)
+                appendLogLocked(UiSeverity.ERROR, t("msg.err.ALL_PUBLIC_HTTP_REJECTED"))
+            }
+            else -> {
+                val key = "msg.err.${report.errorCode.name}"
+                val msg = if (host.strings.has(key)) t(key) else t("msg.sourceInvalid")
+                downloadsBanner = UiBanner(msg, t("dl.report.savedNote"), UiSeverity.ERROR)
+                appendLogLocked(UiSeverity.ERROR, msg)
             }
         }
     }
 
-    private suspend fun readCatalogText(location: String, isSafGrant: Boolean): Pair<String, String> {
-        if (location.startsWith("https://", ignoreCase = true) || location.startsWith("http://", ignoreCase = true)) {
-            require(AuthorizedContentPolicy.isAuthorizedDownloadUrl(location)) { "Unauthorized catalog URL" }
-            return httpClient.stream(
-                url = location,
-                headers = mapOf("Accept" to "application/json, text/csv, text/tab-separated-values, text/plain"),
-                allowHttpsPromotion = false,
-            ) { status, _, body ->
-                if (status !in 200..299) throw IOException("HTTP $status")
-                val bytes = readBoundedStream(body, AuthorizedCatalogParser.MAX_CATALOG_BYTES)
-                val hostLabel = runCatching { URI(location).host.orEmpty() }.getOrDefault("remote")
-                bytes.toString(StandardCharsets.UTF_8) to hostLabel
+    private fun triggerCheckSourceHttps(rawUrl: String) {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return
+        scope.launch {
+            updateUi {
+                downloadsBusy = true
+                downloadsStatusMessage = t("dl.checkHttps")
+            }
+            val result = queueEngine.checkHttpsAvailability(url)
+            updateUi {
+                downloadsBusy = false
+                downloadsStatusMessage = null
+                lastHttpsCheck = result
+                val msg = if (result.available) {
+                    "${t("dl.httpsAvailable")} (HTTP ${result.httpStatus ?: 200})"
+                } else if (result.redirectBlockedReason != null) {
+                    t("msg.err.REDIRECT_BLOCKED")
+                } else {
+                    t("dl.httpsUnavailable")
+                }
+                val sev = if (result.available) UiSeverity.SUCCESS else UiSeverity.WARNING
+                downloadsBanner = UiBanner(msg, result.testedUrl, sev)
+                appendLogLocked(sev, msg)
             }
         }
+    }
 
-        if (isSafGrant && v2 != null && location.startsWith("content://")) {
-            val text = v2.documents.open(location).use { input ->
-                readBoundedStream(input, AuthorizedCatalogParser.MAX_CATALOG_BYTES).toString(StandardCharsets.UTF_8)
+    private fun triggerCheckAvailability() {
+        val targets = synchronized(uiLock) {
+            if (selectedCatalogIds.isNotEmpty()) {
+                catalogRepo.getItemsByIds(selectedCatalogIds.take(10))
+            } else {
+                listOfNotNull(focusedCatalogItem)
             }
-            val label = runCatching { host.storage.resolveDisplayName(location) }.getOrDefault("SAF")
-            return text to label
         }
-
-        if (location.startsWith("content://")) {
-            val text = host.storage.readText(location, AuthorizedCatalogParser.MAX_CATALOG_BYTES)
-            val label = runCatching { host.storage.resolveDisplayName(location) }.getOrDefault("SAF")
-            return text to label
+        if (targets.isEmpty()) return
+        scope.launch {
+            updateUi {
+                downloadsBusy = true
+                downloadsStatusMessage = t("dl.checkAvailability")
+            }
+            var okCount = 0
+            var failCount = 0
+            var blockedCount = 0
+            for (item in targets) {
+                val res = queueEngine.probePackageAvailability(item)
+                if (res.available) {
+                    okCount++
+                    catalogRepo.updateItemAvailability(item.id, res.sizeBytes, res.resumeCapability)
+                } else if (res.redirectBlockedReason != null) {
+                    blockedCount++
+                } else {
+                    failCount++
+                }
+                val statusLabel = when {
+                    res.available -> "${t("dl.availabilityOk")} (HTTP ${res.httpStatus ?: 200})"
+                    res.redirectBlockedReason != null -> "${t("dl.availabilityBlocked")} (${res.redirectBlockedReason.name})"
+                    res.httpStatus != null -> "${t("dl.availabilityMissing")} (HTTP ${res.httpStatus})"
+                    else -> t("dl.availabilityMissing")
+                }
+                updateUi {
+                    appendLogLocked(
+                        if (res.available) UiSeverity.SUCCESS else UiSeverity.WARNING,
+                        "${item.title}: $statusLabel",
+                    )
+                }
+            }
+            updateUi {
+                downloadsBusy = false
+                downloadsStatusMessage = null
+                refreshCatalogPageLocked()
+                focusedCatalogId?.let { id -> focusedCatalogItem = catalogRepo.getItemById(id) }
+                val summary = "${t("dl.availabilityOk")}: $okCount · ${t("dl.availabilityMissing")}: $failCount" +
+                    if (blockedCount > 0) " · ${t("dl.availabilityBlocked")}: $blockedCount" else ""
+                downloadsBanner = UiBanner(
+                    title = t("dl.checkAvailability"),
+                    body = summary,
+                    severity = if (blockedCount > 0 || (okCount == 0 && failCount > 0)) UiSeverity.WARNING else UiSeverity.SUCCESS,
+                )
+            }
         }
-
-        val localFile = resolveLocalReadableFile(location)
-        if (localFile.length() > AuthorizedCatalogParser.MAX_CATALOG_BYTES) {
-            throw IllegalArgumentException("Catalog file exceeds size limit")
-        }
-        val text = if (isInsideWorkspace(localFile)) {
-            localFile.readText(StandardCharsets.UTF_8)
-        } else {
-            host.storage.readText(localFile.path, AuthorizedCatalogParser.MAX_CATALOG_BYTES)
-        }
-        return text to localFile.name
     }
 
     private fun saveCurrentSource() {
         val raw = synchronized(uiLock) { sourceInput.trim() }
         if (raw.isEmpty()) return
         val isHttp = raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true)
-        if (isHttp && !AuthorizedContentPolicy.isAuthorizedDownloadUrl(raw)) {
-            updateUi {
-                downloadsBanner = UiBanner(t("dl.directInvalidUrl"), t("dl.policyNotice"), UiSeverity.ERROR)
+        if (isHttp) {
+            val eval = AuthorizedContentPolicy.evaluateDownloadUrl(raw)
+            if (!eval.allowed) {
+                val msg = if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) {
+                    t("dl.directPublicHttp")
+                } else {
+                    t("dl.directInvalidUrl")
+                }
+                updateUi {
+                    downloadsBanner = UiBanner(msg, t("dl.policyNotice"), UiSeverity.ERROR)
+                }
+                return
             }
-            return
         }
-        val label = if (isHttp) {
-            runCatching {
-                val u = URI(raw)
-                val tail = u.path.orEmpty().substringAfterLast('/').takeIf { it.isNotBlank() }
-                if (tail != null) "${u.host} / $tail" else u.host.orEmpty()
-            }.getOrDefault("Fonte")
-        } else {
-            raw.substringAfterLast('/').ifBlank { raw }
-        }
+        val label = resolveSourceLabel(raw)
         updateUi {
             val existing = savedSources.firstOrNull { it.location == raw }
             if (existing != null) {
@@ -505,24 +982,31 @@ class DownloadsUpdatesController(
     }
 
     private fun removeSelectedSavedSource() {
+        val target = synchronized(uiLock) {
+            savedSources.firstOrNull { it.id == selectedSavedSourceId }
+        } ?: return
+        catalogRepo.removeSource(sourceIdForLocation(target.location))
         updateUi {
-            val targetId = selectedSavedSourceId
-            if (targetId.isEmpty()) return@updateUi
-            val updated = savedSources.filterNot { it.id == targetId }
-            if (updated.size != savedSources.size) {
-                savedSources = updated
-                selectedSavedSourceId = updated.firstOrNull()?.id.orEmpty()
-                persistence.saveSources(updated)
-                appendLogLocked(UiSeverity.INFO, t("msg.sourceRemoved"))
-            }
+            val updated = savedSources.filterNot { it.id == target.id }
+            savedSources = updated
+            selectedSavedSourceId = updated.firstOrNull()?.id.orEmpty()
+            persistence.saveSources(updated)
+            if (sourceFilterId == sourceIdForLocation(target.location)) sourceFilterId = null
+            refreshCatalogPageLocked()
+            appendLogLocked(UiSeverity.INFO, t("msg.sourceRemoved"))
         }
     }
 
     private fun triggerProbeDirectLink() {
         val url = synchronized(uiLock) { directUrlInput.trim() }
-        if (!AuthorizedContentPolicy.isAuthorizedDownloadUrl(url)) {
+        val eval = AuthorizedContentPolicy.evaluateDownloadUrl(url)
+        if (!eval.allowed) {
             updateUi {
-                directUrlError = t("dl.directInvalidUrl")
+                directUrlError = if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) {
+                    t("dl.directPublicHttp")
+                } else {
+                    t("dl.directInvalidUrl")
+                }
             }
             return
         }
@@ -542,6 +1026,14 @@ class DownloadsUpdatesController(
                 }
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SecurityException) {
+                updateUi {
+                    downloadsBusy = false
+                    downloadsStatusMessage = null
+                    directProbeResult = null
+                    downloadsBanner = UiBanner(t("msg.err.REDIRECT_BLOCKED"), AuthorizedContentPolicy.sanitizeUrlForLog(url), UiSeverity.ERROR)
+                    appendLogLocked(UiSeverity.ERROR, t("msg.err.REDIRECT_BLOCKED"))
+                }
             } catch (_: Exception) {
                 updateUi {
                     downloadsBusy = false
@@ -558,8 +1050,15 @@ class DownloadsUpdatesController(
         val (url, title, hash, probed) = synchronized(uiLock) {
             Quadruple(directUrlInput.trim(), directTitleInput.trim(), directHashInput.trim(), directProbeResult)
         }
-        if (!AuthorizedContentPolicy.isAuthorizedDownloadUrl(url)) {
-            updateUi { directUrlError = t("dl.directInvalidUrl") }
+        val eval = AuthorizedContentPolicy.evaluateDownloadUrl(url)
+        if (!eval.allowed) {
+            updateUi {
+                directUrlError = if (eval.reason == UrlRejectReason.PUBLIC_HTTP_REJECTED) {
+                    t("dl.directPublicHttp")
+                } else {
+                    t("dl.directInvalidUrl")
+                }
+            }
             return
         }
         if (!AuthorizedContentPolicy.isValidOptionalHashInput(hash)) {
@@ -572,23 +1071,98 @@ class DownloadsUpdatesController(
             optionalHash = hash,
             probed = probed,
         )
-        handleEnqueueFeedback(listOf(outcome), pageIndex = 0)
+        handleEnqueueFeedback(listOf(outcome), pageIdx = 0)
     }
 
     private fun enqueueSelectedCatalogItems() {
         val toEnqueue = synchronized(uiLock) {
-            val filtered = filteredCatalogItemsLocked()
-            filtered.filter { it.id in selectedCatalogIds }
+            catalogRepo.getItemsByIds(selectedCatalogIds)
         }
         if (toEnqueue.isEmpty()) return
         val outcomes = toEnqueue.map(queueEngine::enqueueCatalogItem)
-        handleEnqueueFeedback(outcomes, pageIndex = 0)
+        handleEnqueueFeedback(outcomes, pageIdx = 0)
     }
 
     private fun enqueueFocusedCatalogItem() {
-        val item = synchronized(uiLock) { focusedCatalogItemLocked() } ?: return
+        val item = synchronized(uiLock) { focusedCatalogItem } ?: return
         val outcome = queueEngine.enqueueCatalogItem(item)
-        handleEnqueueFeedback(listOf(outcome), pageIndex = 0)
+        handleEnqueueFeedback(listOf(outcome), pageIdx = 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Exportação de Diagnóstico (sanitizado, sem tokens/credenciais)
+    // ------------------------------------------------------------------
+
+    private fun triggerExportDiagnosticLogs() {
+        scope.launch {
+            val content = synchronized(uiLock) { buildDiagnosticLogTextLocked() }
+            val fileName = "downloads-diagnostic-${clock()}.txt"
+            try {
+                val docs = v2?.documents
+                if (docs != null) {
+                    val parentUri = docs.pick(directory = true)
+                    if (parentUri != null) {
+                        val existing = runCatching { docs.list(parentUri).mapTo(HashSet()) { it.name } }.getOrDefault(emptySet())
+                        val safeName = chooseUniqueSafName(fileName, existing)
+                        val targetUri = docs.create(parentUri, safeName, directory = false)
+                        docs.writeNew(targetUri).use { out ->
+                            out.write(content.toByteArray(StandardCharsets.UTF_8))
+                            out.flush()
+                        }
+                        updateUi { appendLogLocked(UiSeverity.SUCCESS, "${t("msg.logExportOk")} ($safeName)") }
+                        return@launch
+                    }
+                }
+                // Fallback local dentro do workspace
+                val diagDir = File(workspace.rootDir, "diagnostics").apply { mkdirs() }
+                val targetFile = File(diagDir, fileName)
+                FileOutputStream(targetFile, false).use { out ->
+                    out.write(content.toByteArray(StandardCharsets.UTF_8))
+                    out.flush()
+                }
+                updateUi { appendLogLocked(UiSeverity.SUCCESS, "${t("msg.logExportOk")} (${targetFile.name})") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                updateUi { appendLogLocked(UiSeverity.ERROR, t("msg.logExportErr")) }
+            }
+        }
+    }
+
+    private fun buildDiagnosticLogTextLocked(): String = buildString {
+        appendLine("=== Downloads & Updates Diagnostic Report ===")
+        appendLine("timestamp=${clock()}")
+        appendLine("total_catalog=${currentPage.totalCatalog}")
+        appendLine("sources_count=${importedSources.size}")
+        appendLine("max_import_bytes=$maxImportBytes")
+        appendLine()
+        appendLine("--- Sources ---")
+        for (src in importedSources) {
+            val sanitizedLoc = if (src.location.startsWith("http", true)) {
+                AuthorizedContentPolicy.sanitizeUrlForLog(src.location)
+            } else {
+                src.label
+            }
+            appendLine("${src.id} | ${src.format.name} | items=${src.itemCount} | $sanitizedLoc")
+        }
+        lastImportReport?.let { r ->
+            appendLine()
+            appendLine("--- Last Import Report ---")
+            appendLine("origin=${r.originLabel}")
+            appendLine("format=${r.format.name}")
+            appendLine("error_code=${r.errorCode.name}")
+            appendLine("total_read=${r.totalRead} accepted=${r.accepted} rejected=${r.rejected} duplicates=${r.duplicates}")
+            appendLine("missing_url=${r.missingOrInvalidUrlRejected} public_http=${r.publicHttpRejectedCount} forbidden_license=${r.forbiddenLicenseRejected} invalid_hash=${r.invalidHashRejected} malformed=${r.malformedRowRejected}")
+            appendLine("bytes_read=${r.bytesRead} duration_ms=${r.durationMs}")
+            for (d in r.sampleDiagnostics) {
+                appendLine("diag: $d")
+            }
+        }
+        appendLine()
+        appendLine("--- Recent Logs ---")
+        for (line in logs) {
+            appendLine("[${line.timestamp}] [${line.level.name}] ${line.message}")
+        }
     }
 
     // ------------------------------------------------------------------
@@ -619,7 +1193,7 @@ class DownloadsUpdatesController(
         }
         try {
             val meta = when {
-                isSafGrant && v2 != null && location.startsWith("content://") -> {
+                location.startsWith("content://") && v2 != null -> {
                     val label = runCatching { host.storage.resolveDisplayName(location) }
                         .getOrDefault(location.substringAfterLast('/'))
                     v2.documents.open(location).buffered().use { stream ->
@@ -736,7 +1310,7 @@ class DownloadsUpdatesController(
                 pkg = planned.pkg,
             )
         }
-        handleEnqueueFeedback(outcomes, pageIndex = 1)
+        handleEnqueueFeedback(outcomes, pageIdx = 1)
     }
 
     // ------------------------------------------------------------------
@@ -803,7 +1377,7 @@ class DownloadsUpdatesController(
         }
     }
 
-    private fun handleEnqueueFeedback(outcomes: List<EnqueueOutcome>, pageIndex: Int) {
+    private fun handleEnqueueFeedback(outcomes: List<EnqueueOutcome>, pageIdx: Int) {
         val addedCount = outcomes.count { it is EnqueueOutcome.Added }
         val duplicateCount = outcomes.count { it is EnqueueOutcome.Duplicate }
         val unauthorizedCount = outcomes.count { it is EnqueueOutcome.Unauthorized }
@@ -812,19 +1386,19 @@ class DownloadsUpdatesController(
                 addedCount > 0 -> {
                     val msg = "${t("msg.enqueued")} ($addedCount)"
                     appendLogLocked(UiSeverity.SUCCESS, msg)
-                    if (pageIndex == 0 && duplicateCount > 0) {
+                    if (pageIdx == 0 && duplicateCount > 0) {
                         downloadsBanner = UiBanner(msg, t("q.duplicateNotice"), UiSeverity.INFO)
                     }
                 }
                 duplicateCount > 0 -> {
                     appendLogLocked(UiSeverity.WARNING, t("q.duplicateNotice"))
-                    if (pageIndex == 0) {
+                    if (pageIdx == 0) {
                         downloadsBanner = UiBanner(t("q.duplicateNotice"), "", UiSeverity.WARNING)
                     }
                 }
                 unauthorizedCount > 0 -> {
                     appendLogLocked(UiSeverity.ERROR, t("q.err.UNAUTHORIZED_CONTENT"))
-                    if (pageIndex == 0) {
+                    if (pageIdx == 0) {
                         downloadsBanner = UiBanner(t("q.err.UNAUTHORIZED_CONTENT"), t("dl.policyNotice"), UiSeverity.ERROR)
                     }
                 }
@@ -919,6 +1493,23 @@ class DownloadsUpdatesController(
     // Renderização Declarativa — Página 0 (Downloads) e Página 1 (Atualizações)
     // ------------------------------------------------------------------
 
+    private fun refreshCatalogPageLocked() {
+        importedSources = catalogRepo.listSources()
+        currentPage = catalogRepo.query(
+            CatalogQuery(
+                search = searchQuery,
+                region = regionFilter,
+                type = typeFilter,
+                sizeFilter = sizeFilter,
+                sourceId = sourceFilterId,
+                sort = sortOrder,
+                page = pageIndex,
+                pageSize = pageSize,
+            ),
+        )
+        pageIndex = currentPage.page
+    }
+
     private fun updateUi(mutation: () -> Unit) {
         synchronized(uiLock) {
             mutation()
@@ -941,8 +1532,14 @@ class DownloadsUpdatesController(
     private fun buildDownloadsSpec(): ModuleScreenSpec {
         val queueItems = queueEngine.snapshot()
         val anyActiveTransfer = queueItems.any { it.status.isActive }
-        val filteredItems = filteredCatalogItemsLocked()
-        val focusedItem = focusedCatalogItemLocked()
+        val page = currentPage
+        val focusedItem = focusedCatalogItem
+        val prog = importProgress
+        val selectedLimitId = when (maxImportBytes) {
+            CatalogImportConfig.LIMIT_16_MIB -> "limit.16"
+            CatalogImportConfig.LIMIT_128_MIB -> "limit.128"
+            else -> "limit.64"
+        }
 
         return ModuleScreenSpec(
             title = t("module.name"),
@@ -958,13 +1555,46 @@ class DownloadsUpdatesController(
                     enabled = !downloadsBusy && v2 != null,
                 ),
                 UiAction(
-                    id = ACTION_DL_REFRESH_SOURCES,
-                    label = t("dl.refreshSources"),
-                    iconName = "refresh",
-                    enabled = !downloadsBusy && (sourceInput.isNotBlank() || savedSources.isNotEmpty()),
+                    id = ACTION_DL_PICK_MULTIPLE,
+                    label = t("dl.pickMultiple"),
+                    iconName = "archive",
+                    enabled = !downloadsBusy && v2 != null,
                 ),
             ),
             nodes = buildList {
+                // 0. Progresso de importação + botão Cancelar
+                if (prog != null) {
+                    val frac = if (prog.totalBytes > 0L) {
+                        (prog.bytesRead.toDouble() / prog.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+                    } else {
+                        null
+                    }
+                    val detail = "${prog.processed} · +${prog.accepted} · -${prog.rejected} · =${prog.duplicates}"
+                    add(
+                        UiNode.CardGroup(
+                            id = "dl.importProgressCard",
+                            title = t("dl.importProgressLabel"),
+                            children = listOf(
+                                UiNode.ProgressRow(
+                                    label = t("fmt.${prog.format.name}"),
+                                    progress = frac,
+                                    detail = detail,
+                                ),
+                                UiNode.ActionButtonRow(
+                                    actions = listOf(
+                                        UiAction(
+                                            id = ACTION_DL_CANCEL_IMPORT,
+                                            label = t("dl.cancelImport"),
+                                            iconName = "stop",
+                                            destructive = true,
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    )
+                }
+
                 // 1. Fontes públicas e listas
                 add(
                     UiNode.CardGroup(
@@ -982,6 +1612,19 @@ class DownloadsUpdatesController(
                                 ),
                             )
                             add(
+                                UiNode.ChipSelectorRow(
+                                    id = "dl.importLimitChips",
+                                    actionId = ACTION_DL_SELECT_IMPORT_LIMIT,
+                                    label = t("dl.importLimitLabel"),
+                                    options = listOf(
+                                        UiChipOption("limit.16", t("dl.limitOption.16")),
+                                        UiChipOption("limit.64", t("dl.limitOption.64")),
+                                        UiChipOption("limit.128", t("dl.limitOption.128")),
+                                    ),
+                                    selectedIds = setOf(selectedLimitId),
+                                ),
+                            )
+                            add(
                                 UiNode.ActionButtonRow(
                                     actions = listOf(
                                         UiAction(
@@ -991,6 +1634,13 @@ class DownloadsUpdatesController(
                                             enabled = !downloadsBusy && sourceInput.isNotBlank(),
                                         ),
                                         UiAction(
+                                            id = ACTION_DL_CHECK_HTTPS,
+                                            label = t("dl.checkHttps"),
+                                            iconName = "verified",
+                                            enabled = !downloadsBusy && sourceInput.trim().startsWith("http", true),
+                                            payload = mapOf("style" to "secondary"),
+                                        ),
+                                        UiAction(
                                             id = ACTION_DL_SAVE_SOURCE,
                                             label = t("dl.saveSource"),
                                             iconName = "save",
@@ -998,15 +1648,36 @@ class DownloadsUpdatesController(
                                             payload = mapOf("style" to "secondary"),
                                         ),
                                         UiAction(
+                                            id = ACTION_DL_REFRESH_SOURCES,
+                                            label = t("dl.refreshSources"),
+                                            iconName = "refresh",
+                                            enabled = !downloadsBusy && (sourceInput.isNotBlank() || savedSources.isNotEmpty()),
+                                            payload = mapOf("style" to "secondary"),
+                                        ),
+                                        UiAction(
                                             id = ACTION_DL_CLEAR_CATALOG,
                                             label = t("dl.clearCatalog"),
                                             iconName = "clear",
-                                            enabled = !downloadsBusy && catalogItems.isNotEmpty(),
+                                            enabled = page.totalCatalog > 0 || importedSources.isNotEmpty(),
                                             payload = mapOf("style" to "secondary"),
                                         ),
                                     ),
                                 ),
                             )
+                            lastHttpsCheck?.let { hc ->
+                                add(
+                                    UiNode.MetricRow(
+                                        label = t("dl.checkHttps"),
+                                        value = if (hc.available) {
+                                            "${t("dl.httpsAvailable")} (${hc.testedUrl})"
+                                        } else {
+                                            t("dl.httpsUnavailable")
+                                        },
+                                        iconName = "verified",
+                                        severity = if (hc.available) UiSeverity.SUCCESS else UiSeverity.WARNING,
+                                    ),
+                                )
+                            }
                             if (savedSources.isNotEmpty()) {
                                 add(
                                     UiNode.ChipSelectorRow(
@@ -1043,7 +1714,132 @@ class DownloadsUpdatesController(
                     ),
                 )
 
-                // 2. Link direto autorizado
+                // 2. Relatório detalhado da última importação
+                lastImportReport?.let { report ->
+                    val checks = buildList {
+                        add(
+                            AuditCheckItem(
+                                id = "imp.fmt",
+                                label = t("dl.report.format"),
+                                detail = t("fmt.${report.format.name}"),
+                                severity = UiSeverity.INFO,
+                            ),
+                        )
+                        add(
+                            AuditCheckItem(
+                                id = "imp.tot",
+                                label = t("dl.report.totalRead"),
+                                detail = "${report.totalRead} · ${DownloadsFormatters.formatBytes(report.bytesRead)}",
+                                severity = UiSeverity.INFO,
+                            ),
+                        )
+                        add(
+                            AuditCheckItem(
+                                id = "imp.acc",
+                                label = t("dl.report.accepted"),
+                                detail = report.accepted.toString(),
+                                severity = if (report.accepted > 0) UiSeverity.SUCCESS else UiSeverity.WARNING,
+                            ),
+                        )
+                        add(
+                            AuditCheckItem(
+                                id = "imp.dup",
+                                label = t("dl.report.duplicates"),
+                                detail = report.duplicates.toString(),
+                                severity = if (report.duplicates > 0) UiSeverity.WARNING else UiSeverity.INFO,
+                            ),
+                        )
+                        if (report.rejected > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.rej",
+                                    label = t("dl.report.rejected"),
+                                    detail = report.rejected.toString(),
+                                    severity = UiSeverity.WARNING,
+                                ),
+                            )
+                        }
+                        if (report.publicHttpRejectedCount > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.http",
+                                    label = t("dl.report.publicHttp"),
+                                    detail = report.publicHttpRejectedCount.toString(),
+                                    severity = UiSeverity.ERROR,
+                                ),
+                            )
+                        }
+                        if (report.forbiddenLicenseRejected > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.lic",
+                                    label = t("dl.report.forbiddenLicense"),
+                                    detail = report.forbiddenLicenseRejected.toString(),
+                                    severity = UiSeverity.ERROR,
+                                ),
+                            )
+                        }
+                        if (report.missingOrInvalidUrlRejected > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.url",
+                                    label = t("dl.report.missingUrl"),
+                                    detail = report.missingOrInvalidUrlRejected.toString(),
+                                    severity = UiSeverity.WARNING,
+                                ),
+                            )
+                        }
+                        if (report.invalidHashRejected > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.hash",
+                                    label = t("dl.report.invalidHash"),
+                                    detail = report.invalidHashRejected.toString(),
+                                    severity = UiSeverity.WARNING,
+                                ),
+                            )
+                        }
+                        if (report.malformedRowRejected > 0) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.mal",
+                                    label = t("dl.report.malformed"),
+                                    detail = report.malformedRowRejected.toString(),
+                                    severity = UiSeverity.WARNING,
+                                ),
+                            )
+                        }
+                        if (report.durationMs > 0L) {
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.dur",
+                                    label = t("dl.report.duration"),
+                                    detail = "${report.durationMs} ms",
+                                    severity = UiSeverity.INFO,
+                                ),
+                            )
+                        }
+                        report.sampleDiagnostics.take(5).forEachIndexed { idx, sample ->
+                            add(
+                                AuditCheckItem(
+                                    id = "imp.diag.$idx",
+                                    label = "${t("dl.report.diagnostics")} #${idx + 1}",
+                                    detail = sample,
+                                    severity = UiSeverity.WARNING,
+                                ),
+                            )
+                        }
+                    }
+                    add(
+                        UiNode.AuditDiffViewSlot(
+                            id = "dl.importReportSlot",
+                            title = t("dl.importReportTitle"),
+                            checks = checks,
+                        ),
+                    )
+                }
+
+                // 3. Link direto autorizado
                 add(
                     UiNode.CardGroup(
                         id = "dl.directCard",
@@ -1117,14 +1913,18 @@ class DownloadsUpdatesController(
                     ),
                 )
 
-                // 3. Catálogo autorizado, filtros e detalhes
+                // 4. Métricas, Catálogo autorizado, filtros, ordenação e paginação
                 add(
                     UiNode.SectionHeader(
                         title = t("dl.catalogSection"),
-                        subtitle = catalogOriginLabel.takeIf { it.isNotBlank() },
+                        subtitle = if (page.totalCatalog > 0) {
+                            "${page.totalMatching} / ${page.totalCatalog}"
+                        } else {
+                            null
+                        },
                     ),
                 )
-                if (catalogItems.isEmpty()) {
+                if (page.totalCatalog == 0) {
                     add(
                         UiNode.EmptyState(
                             title = t("dl.emptyTitle"),
@@ -1139,11 +1939,31 @@ class DownloadsUpdatesController(
                     )
                 } else {
                     add(
+                        UiNode.CardGroup(
+                            id = "dl.metricsCard",
+                            title = t("dl.metricsTitle"),
+                            children = listOf(
+                                UiNode.MetricRow(t("dl.metricTotalCatalog"), page.totalCatalog.toString(), iconName = "storage"),
+                                UiNode.MetricRow(t("dl.metricFiltered"), page.totalMatching.toString(), iconName = "search"),
+                                UiNode.MetricRow(t("dl.metricSources"), importedSources.size.toString(), iconName = "archive"),
+                            ),
+                        ),
+                    )
+                    add(
                         UiNode.TextFieldRow(
                             id = "dl.searchField",
                             actionId = ACTION_DL_SEARCH_INPUT,
                             label = t("dl.searchLabel"),
                             value = searchQuery,
+                        ),
+                    )
+                    add(
+                        UiNode.ChipSelectorRow(
+                            id = "dl.typeChips",
+                            actionId = ACTION_DL_TYPE_FILTER,
+                            label = t("dl.typeFilterLabel"),
+                            options = CatalogContentType.entries.map { UiChipOption("type.${it.name}", t("type.${it.name}")) },
+                            selectedIds = setOf("type.${typeFilter.name}"),
                         ),
                     )
                     add(
@@ -1157,15 +1977,36 @@ class DownloadsUpdatesController(
                     )
                     add(
                         UiNode.ChipSelectorRow(
-                            id = "dl.typeChips",
-                            actionId = ACTION_DL_TYPE_FILTER,
-                            label = t("dl.typeFilterLabel"),
-                            options = CatalogContentType.entries.map { UiChipOption("type.${it.name}", t("type.${it.name}")) },
-                            selectedIds = setOf("type.${typeFilter.name}"),
+                            id = "dl.sizeChips",
+                            actionId = ACTION_DL_SIZE_FILTER,
+                            label = t("dl.sizeFilterLabel"),
+                            options = CatalogSizeFilter.entries.map { UiChipOption("size.${it.name}", t("size.${it.name}")) },
+                            selectedIds = setOf("size.${sizeFilter.name}"),
+                        ),
+                    )
+                    if (importedSources.size > 1) {
+                        add(
+                            UiNode.ChipSelectorRow(
+                                id = "dl.sourceFilterChips",
+                                actionId = ACTION_DL_SOURCE_FILTER,
+                                label = t("dl.sourceFilterLabel"),
+                                options = listOf(UiChipOption("src.ALL", t("dl.sourceAll"))) +
+                                    importedSources.map { UiChipOption("src.${it.id}", "${it.label} (${it.itemCount})") },
+                                selectedIds = setOf("src.${sourceFilterId ?: "ALL"}"),
+                            ),
+                        )
+                    }
+                    add(
+                        UiNode.ChipSelectorRow(
+                            id = "dl.sortChips",
+                            actionId = ACTION_DL_SORT,
+                            label = t("dl.sortLabel"),
+                            options = CatalogSortOrder.entries.map { UiChipOption("sort.${it.name}", t("sort.${it.name}")) },
+                            selectedIds = setOf("sort.${sortOrder.name}"),
                         ),
                     )
 
-                    if (filteredItems.isEmpty()) {
+                    if (page.items.isEmpty()) {
                         add(
                             UiNode.EmptyState(
                                 title = t("dl.noFilterMatchesTitle"),
@@ -1175,7 +2016,15 @@ class DownloadsUpdatesController(
                             ),
                         )
                     } else {
-                        val treeItems = filteredItems.map { item ->
+                        val startIdx = page.page * page.pageSize + 1
+                        val endIdx = startIdx + page.items.size - 1
+                        add(
+                            UiNode.TextBlock(
+                                text = tf("dl.pageSummary", startIdx, endIdx, page.totalMatching),
+                                style = "caption",
+                            ),
+                        )
+                        val treeItems = page.items.map { item ->
                             val metaBadges = buildList {
                                 if (item.titleId.isNotBlank()) add(item.titleId)
                                 add(t("region.${item.region.name}"))
@@ -1190,35 +2039,87 @@ class DownloadsUpdatesController(
                                 meta = metaBadges,
                             )
                         }
-                        val visibleSelected = selectedCatalogIds.intersect(filteredItems.mapTo(HashSet()) { it.id })
+                        val visibleSelected = selectedCatalogIds.intersect(page.items.mapTo(HashSet()) { it.id })
                         add(
                             UiNode.VirtualTreeViewerSlot(
                                 id = "dl.catalogTree",
                                 actionId = ACTION_DL_TREE_SELECT,
-                                title = "${t("dl.catalogSection")} (${filteredItems.size}/${catalogItems.size})",
+                                title = "${t("dl.catalogSection")} ($startIdx–$endIdx / ${page.totalMatching})",
                                 items = treeItems,
                                 selectedPaths = visibleSelected,
                                 searchQuery = treeFilterQuery,
                                 multiSelect = true,
                             ),
                         )
+                        // Controles de paginação e carregamento progressivo
                         add(
                             UiNode.ActionButtonRow(
                                 actions = listOf(
                                     UiAction(
-                                        id = ACTION_DL_ENQUEUE_SELECTED,
-                                        label = "${t("dl.enqueueSelected")} (${visibleSelected.size})",
-                                        iconName = "download",
-                                        enabled = visibleSelected.isNotEmpty(),
+                                        id = ACTION_DL_PAGE_PREV,
+                                        label = t("dl.pagePrev"),
+                                        iconName = "chevron_left",
+                                        enabled = page.page > 0,
+                                        payload = mapOf("style" to "secondary"),
                                     ),
                                     UiAction(
-                                        id = ACTION_DL_ENQUEUE_FOCUSED,
-                                        label = t("dl.enqueueFocused"),
-                                        iconName = "save_alt",
-                                        enabled = focusedItem != null,
+                                        id = ACTION_DL_PAGE_NEXT,
+                                        label = t("dl.pageNext"),
+                                        iconName = "chevron_right",
+                                        enabled = page.page + 1 < page.totalPages,
+                                        payload = mapOf("style" to "secondary"),
+                                    ),
+                                    UiAction(
+                                        id = ACTION_DL_LOAD_MORE,
+                                        label = t("dl.loadMore"),
+                                        iconName = "expand_more",
+                                        enabled = pageSize < CatalogQuery.MAX_PAGE_SIZE && page.items.size < page.totalMatching,
                                         payload = mapOf("style" to "secondary"),
                                     ),
                                 ),
+                            ),
+                        )
+                        // Ações de seleção múltipla e disponibilidade
+                        add(
+                            UiNode.ActionButtonRow(
+                                actions = buildList {
+                                    add(
+                                        UiAction(
+                                            id = ACTION_DL_ENQUEUE_SELECTED,
+                                            label = "${t("dl.enqueueSelected")} (${selectedCatalogIds.size})",
+                                            iconName = "download",
+                                            enabled = selectedCatalogIds.isNotEmpty(),
+                                        ),
+                                    )
+                                    add(
+                                        UiAction(
+                                            id = ACTION_DL_ENQUEUE_FOCUSED,
+                                            label = t("dl.enqueueFocused"),
+                                            iconName = "save_alt",
+                                            enabled = focusedItem != null,
+                                            payload = mapOf("style" to "secondary"),
+                                        ),
+                                    )
+                                    add(
+                                        UiAction(
+                                            id = ACTION_DL_CHECK_AVAILABILITY,
+                                            label = t("dl.checkAvailability"),
+                                            iconName = "verified",
+                                            enabled = !downloadsBusy && (selectedCatalogIds.isNotEmpty() || focusedItem != null),
+                                            payload = mapOf("style" to "secondary"),
+                                        ),
+                                    )
+                                    if (selectedCatalogIds.isNotEmpty()) {
+                                        add(
+                                            UiAction(
+                                                id = ACTION_DL_CLEAR_SELECTION,
+                                                label = t("dl.clearSelection"),
+                                                iconName = "clear",
+                                                payload = mapOf("style" to "secondary"),
+                                            ),
+                                        )
+                                    }
+                                },
                             ),
                         )
                     }
@@ -1250,7 +2151,7 @@ class DownloadsUpdatesController(
                                     add(
                                         UiNode.MetricRow(
                                             t("meta.origin"),
-                                            item.origin.ifBlank { catalogOriginLabel.ifBlank { "—" } },
+                                            item.origin.ifBlank { "—" },
                                             iconName = "link",
                                         ),
                                     )
@@ -1261,8 +2162,11 @@ class DownloadsUpdatesController(
                                             iconName = "verified",
                                         ),
                                     )
-                                    val hashLabel = item.verification?.let { "${it.algorithm.name}: ${it.hexDigest}" }
-                                        ?: t("dl.hashNone")
+                                    val hashLabel = item.verification?.let { v ->
+                                        val primary = "${v.algorithm.name}: ${v.hexDigest}"
+                                        val sec = v.secondaryVerification?.let { s -> " + ${s.algorithm.name}: ${s.hexDigest}" }.orEmpty()
+                                        primary + sec
+                                    } ?: t("dl.hashNone")
                                     add(UiNode.MetricRow(t("meta.hash"), hashLabel, iconName = "hash"))
                                     add(
                                         UiNode.MetricRow(
@@ -1277,7 +2181,7 @@ class DownloadsUpdatesController(
                     }
                 }
 
-                // 4. Fila compartilhada (prefixo disjunto p0.q.*) e Console
+                // 5. Fila compartilhada (prefixo disjunto p0.q.*) e Console
                 addAll(buildTransferQueueNodes(prefix = "p0", queueItems = queueItems))
                 add(
                     UiNode.LiveConsoleSlot(
@@ -1287,10 +2191,11 @@ class DownloadsUpdatesController(
                         statusLabel = t(if (downloadsBusy || anyActiveTransfer) "log.running" else "log.idle"),
                         isRunning = downloadsBusy || anyActiveTransfer,
                         lines = logs,
-                        actions = if (logs.isNotEmpty()) {
-                            listOf(UiAction("p0.log.clear", t("log.clear"), iconName = "clear", payload = mapOf("style" to "secondary")))
-                        } else {
-                            emptyList()
+                        actions = buildList {
+                            add(UiAction("p0.log.export", t("log.export"), iconName = "export", payload = mapOf("style" to "secondary")))
+                            if (logs.isNotEmpty()) {
+                                add(UiAction("p0.log.clear", t("log.clear"), iconName = "clear", payload = mapOf("style" to "secondary")))
+                            }
                         },
                     ),
                 )
@@ -1579,10 +2484,11 @@ class DownloadsUpdatesController(
                         statusLabel = t(if (updatesBusy || anyActiveTransfer) "log.running" else "log.idle"),
                         isRunning = updatesBusy || anyActiveTransfer,
                         lines = logs,
-                        actions = if (logs.isNotEmpty()) {
-                            listOf(UiAction("p1.log.clear", t("log.clear"), iconName = "clear", payload = mapOf("style" to "secondary")))
-                        } else {
-                            emptyList()
+                        actions = buildList {
+                            add(UiAction("p1.log.export", t("log.export"), iconName = "export", payload = mapOf("style" to "secondary")))
+                            if (logs.isNotEmpty()) {
+                                add(UiAction("p1.log.clear", t("log.clear"), iconName = "clear", payload = mapOf("style" to "secondary")))
+                            }
                         },
                     ),
                 )
@@ -1591,11 +2497,7 @@ class DownloadsUpdatesController(
     }
 
     private fun buildTransferQueueNodes(prefix: String, queueItems: List<TransferQueueItem>): List<UiNode> = buildList {
-        add(
-            UiNode.SectionHeader(
-                title = "${t("q.sectionTitle")} (${queueItems.size})",
-            ),
-        )
+        add(UiNode.SectionHeader(title = "${t("q.sectionTitle")} (${queueItems.size})"))
         if (queueItems.isEmpty()) {
             add(UiNode.TextBlock(text = t("q.emptyText"), style = "caption"))
             return@buildList
@@ -1608,26 +2510,9 @@ class DownloadsUpdatesController(
         add(
             UiNode.ActionButtonRow(
                 actions = listOf(
-                    UiAction(
-                        id = "$prefix.q.startAll",
-                        label = t("q.startAll"),
-                        iconName = "play",
-                        enabled = hasStartable,
-                    ),
-                    UiAction(
-                        id = "$prefix.q.pauseAll",
-                        label = t("q.pauseAll"),
-                        iconName = "pause",
-                        enabled = hasActiveOrQueued,
-                        payload = mapOf("style" to "secondary"),
-                    ),
-                    UiAction(
-                        id = "$prefix.q.clearDone",
-                        label = t("q.clearDone"),
-                        iconName = "delete_sweep",
-                        enabled = hasClearable,
-                        payload = mapOf("style" to "secondary"),
-                    ),
+                    UiAction("$prefix.q.startAll", t("q.startAll"), iconName = "play", enabled = hasStartable),
+                    UiAction("$prefix.q.pauseAll", t("q.pauseAll"), iconName = "pause", enabled = hasActiveOrQueued, payload = mapOf("style" to "secondary")),
+                    UiAction("$prefix.q.clearDone", t("q.clearDone"), iconName = "delete_sweep", enabled = hasClearable, payload = mapOf("style" to "secondary")),
                 ),
             ),
         )
@@ -1685,23 +2570,11 @@ class DownloadsUpdatesController(
 
         item.errorCode?.let { code ->
             val httpSuffix = item.httpStatus?.let { " (HTTP $it)" }.orEmpty()
-            add(
-                UiNode.TextBlock(
-                    text = t("q.err.${code.name}") + httpSuffix,
-                    style = "small",
-                    severity = UiSeverity.ERROR,
-                ),
-            )
+            add(UiNode.TextBlock(text = t("q.err.${code.name}") + httpSuffix, style = "small", severity = UiSeverity.ERROR))
         }
 
         if (item.status == TransferStatus.AWAITING_OVERWRITE) {
-            add(
-                UiNode.TextBlock(
-                    text = t("q.overwritePrompt"),
-                    style = "small",
-                    severity = UiSeverity.WARNING,
-                ),
-            )
+            add(UiNode.TextBlock(text = t("q.overwritePrompt"), style = "small", severity = UiSeverity.WARNING))
         }
 
         item.verifiedHash?.let { digest ->
@@ -1737,23 +2610,9 @@ class DownloadsUpdatesController(
                         add(UiAction("$prefix.q.openStudio.${item.id}", t("q.openStudio"), iconName = "pkg"))
                     }
                     if (v2 != null) {
-                        add(
-                            UiAction(
-                                "$prefix.q.exportSaf.${item.id}",
-                                t("q.exportSaf"),
-                                iconName = "export",
-                                payload = mapOf("style" to "secondary"),
-                            ),
-                        )
+                        add(UiAction("$prefix.q.exportSaf.${item.id}", t("q.exportSaf"), iconName = "export", payload = mapOf("style" to "secondary")))
                     }
-                    add(
-                        UiAction(
-                            "$prefix.q.reverify.${item.id}",
-                            t("q.reverify"),
-                            iconName = "verified",
-                            payload = mapOf("style" to "secondary"),
-                        ),
-                    )
+                    add(UiAction("$prefix.q.reverify.${item.id}", t("q.reverify"), iconName = "verified", payload = mapOf("style" to "secondary")))
                     add(UiAction("$prefix.q.remove.${item.id}", t("q.remove"), iconName = "delete", destructive = true))
                 }
                 TransferStatus.FAILED, TransferStatus.CANCELLED -> {
@@ -1771,27 +2630,34 @@ class DownloadsUpdatesController(
     // Utilitários Internos
     // ------------------------------------------------------------------
 
-    private fun filteredCatalogItemsLocked(): List<AuthorizedCatalogItem> {
-        val term = searchQuery.trim()
-        return catalogItems.filter { item ->
-            val regionOk = regionFilter == CatalogRegion.ALL || item.region == regionFilter
-            val typeOk = typeFilter == CatalogContentType.ALL || item.type == typeFilter
-            val searchOk = term.isEmpty() ||
-                item.title.contains(term, ignoreCase = true) ||
-                item.titleId.contains(term, ignoreCase = true) ||
-                item.contentId.contains(term, ignoreCase = true) ||
-                item.fileName.contains(term, ignoreCase = true) ||
-                item.origin.contains(term, ignoreCase = true)
-            regionOk && typeOk && searchOk
+    private fun loadConfiguredMaxImportBytes(): Long {
+        val raw = host.preferences.getString(PREF_MAX_IMPORT_BYTES, "").toLongOrNull()
+        return when (raw) {
+            CatalogImportConfig.LIMIT_16_MIB,
+            CatalogImportConfig.LIMIT_64_MIB,
+            CatalogImportConfig.LIMIT_128_MIB,
+            -> raw
+            else -> CatalogImportConfig.DEFAULT_MAX_CATALOG_BYTES
         }
     }
 
-    private fun focusedCatalogItemLocked(): AuthorizedCatalogItem? {
-        val filtered = filteredCatalogItemsLocked()
-        if (filtered.isEmpty()) return null
-        return filtered.firstOrNull { it.id == focusedCatalogId }
-            ?: filtered.firstOrNull { it.id in selectedCatalogIds }
-            ?: filtered.first()
+    private fun sourceIdForLocation(location: String): String =
+        "src_${java.lang.Long.toUnsignedString(StreamingCatalogParser.fnv1a64(location.trim()), 16)}"
+
+    private fun resolveSourceLabel(location: String): String {
+        val trimmed = location.trim()
+        if (trimmed.startsWith("https://", true) || trimmed.startsWith("http://", true)) {
+            return runCatching {
+                val u = URI(trimmed)
+                val tail = u.path.orEmpty().substringAfterLast('/').takeIf { it.isNotBlank() }
+                if (tail != null) "${u.host} / $tail" else u.host.orEmpty()
+            }.getOrDefault("Fonte")
+        }
+        if (trimmed.startsWith("content://")) {
+            val resolved = runCatching { host.storage.resolveDisplayName(trimmed) }.getOrNull()
+            if (!resolved.isNullOrBlank()) return resolved
+        }
+        return trimmed.substringAfterLast('/').substringAfterLast('\\').ifBlank { trimmed }
     }
 
     private fun resumeLabel(cap: ResumeCapability): String = when (cap) {
@@ -1822,50 +2688,41 @@ class DownloadsUpdatesController(
         val mm = (secs / 60L) % 60L
         val ss = secs % 60L
         val stamp = String.format(Locale.ROOT, "%02d:%02d:%02d", hh, mm, ss)
-        logs = (logs + ConsoleLineItem(timestamp = stamp, level = level, message = message)).takeLast(50)
+        logs = (logs + ConsoleLineItem(timestamp = stamp, level = level, message = message)).takeLast(100)
     }
 
     private suspend fun fetchBoundedManifest(url: String): RawUpdateManifestFetch {
-        return httpClient.stream(
-            url = url,
-            headers = mapOf("Accept" to "application/xml, text/xml"),
-            allowHttpsPromotion = false,
-        ) { status, _, body ->
-            if (status !in 200..299) {
-                return@stream RawUpdateManifestFetch(httpStatus = status, body = "")
-            }
-            val limit = GameUpdateService.MAX_MANIFEST_READ_BYTES
-            val out = ByteArrayOutputStream(8192)
-            val buf = ByteArray(8192)
-            var total = 0
-            var truncated = false
-            while (true) {
-                val n = body.read(buf)
-                if (n < 0) break
-                if (total + n > limit) {
-                    truncated = true
-                    break
+        return HttpRetryExecutor.execute(maxAttempts = 3, retryDelayMs = retryDelayMs) {
+            httpClient.stream(
+                url = url,
+                headers = mapOf("Accept" to "application/xml, text/xml"),
+                allowHttpsPromotion = false,
+            ) { status, _, body ->
+                if (status in HttpRetryExecutor.RETRYABLE_HTTP_STATUSES) {
+                    throw RetryableHttpStatusException(status)
                 }
-                out.write(buf, 0, n)
-                total += n
+                if (status !in 200..299) {
+                    return@stream RawUpdateManifestFetch(httpStatus = status, body = "")
+                }
+                val limit = GameUpdateService.MAX_MANIFEST_READ_BYTES
+                val out = ByteArrayOutputStream(8192)
+                val buf = ByteArray(8192)
+                var total = 0
+                var truncated = false
+                while (true) {
+                    val n = body.read(buf)
+                    if (n < 0) break
+                    if (total + n > limit) {
+                        truncated = true
+                        break
+                    }
+                    out.write(buf, 0, n)
+                    total += n
+                }
+                val xml = if (truncated) "" else out.toByteArray().toString(StandardCharsets.UTF_8)
+                RawUpdateManifestFetch(httpStatus = status, body = xml, truncated = truncated)
             }
-            val xml = if (truncated) "" else out.toByteArray().toString(StandardCharsets.UTF_8)
-            RawUpdateManifestFetch(httpStatus = status, body = xml, truncated = truncated)
         }
-    }
-
-    private fun readBoundedStream(input: InputStream, maxBytes: Int): ByteArray {
-        val out = ByteArrayOutputStream(minOf(maxBytes, 16 * 1024))
-        val buf = ByteArray(16 * 1024)
-        var total = 0
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            if (total > maxBytes) throw IllegalArgumentException("Content exceeds size limit")
-            out.write(buf, 0, n)
-        }
-        return out.toByteArray()
     }
 
     private fun resolveLocalReadableFile(rawPath: String): File {
@@ -1883,24 +2740,38 @@ class DownloadsUpdatesController(
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
     companion object {
+        const val CATALOG_DB_NAME = "catalog"
         const val PREF_LAST_SOURCE_INPUT = "downloads.last_source"
+        const val PREF_MAX_IMPORT_BYTES = "downloads.max_import_bytes"
         const val PREF_LAST_TITLE_ID = "updates.last_title_id"
         const val PREF_LAST_LOCAL_VER = "updates.last_local_ver"
 
         const val ACTION_DL_PICK_LIST = "dl.pickList"
+        const val ACTION_DL_PICK_MULTIPLE = "dl.pickMultiple"
+        const val ACTION_DL_CANCEL_IMPORT = "dl.cancelImport"
         const val ACTION_DL_REFRESH_SOURCES = "dl.refreshSources"
+        const val ACTION_DL_CHECK_HTTPS = "dl.checkHttps"
         const val ACTION_DL_SOURCE_INPUT = "dl.sourceInput"
         const val ACTION_DL_LOAD_SOURCE = "dl.loadSource"
         const val ACTION_DL_SAVE_SOURCE = "dl.saveSource"
         const val ACTION_DL_CLEAR_CATALOG = "dl.clearCatalog"
+        const val ACTION_DL_SELECT_IMPORT_LIMIT = "dl.selectImportLimit"
         const val ACTION_DL_SELECT_SAVED_SOURCE = "dl.selectSavedSource"
         const val ACTION_DL_SYNC_SELECTED_SOURCE = "dl.syncSelectedSource"
         const val ACTION_DL_REMOVE_SAVED_SOURCE = "dl.removeSavedSource"
         const val ACTION_DL_SEARCH_INPUT = "dl.searchInput"
         const val ACTION_DL_REGION_FILTER = "dl.regionFilter"
         const val ACTION_DL_TYPE_FILTER = "dl.typeFilter"
+        const val ACTION_DL_SIZE_FILTER = "dl.sizeFilter"
+        const val ACTION_DL_SOURCE_FILTER = "dl.sourceFilter"
+        const val ACTION_DL_SORT = "dl.sort"
+        const val ACTION_DL_PAGE_PREV = "dl.pagePrev"
+        const val ACTION_DL_PAGE_NEXT = "dl.pageNext"
+        const val ACTION_DL_LOAD_MORE = "dl.loadMore"
         const val ACTION_DL_RESET_FILTERS = "dl.resetFilters"
         const val ACTION_DL_TREE_SELECT = "dl.treeSelect"
+        const val ACTION_DL_CLEAR_SELECTION = "dl.clearSelection"
+        const val ACTION_DL_CHECK_AVAILABILITY = "dl.checkAvailability"
         const val ACTION_DL_ENQUEUE_SELECTED = "dl.enqueueSelected"
         const val ACTION_DL_ENQUEUE_FOCUSED = "dl.enqueueFocused"
         const val ACTION_DL_DIRECT_URL_INPUT = "dl.directUrlInput"

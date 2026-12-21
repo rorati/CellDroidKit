@@ -303,12 +303,14 @@ class AppContainer(
     fun createModuleHostServices(
         moduleId: String,
         pick: suspend (Boolean) -> String? = { null },
+        pickMultiple: suspend () -> List<String> = { emptyList() },
         inspect: (File) -> Unit = { pkgStudioController.openLocalPackage(it) },
         moduleDisplayName: String = moduleId,
     ): HostServicesImpl {
         syncLocaleTag()
         return HostServicesImpl(
             pickDocument = pick,
+            pickMultipleDocuments = pickMultiple,
             inspectPackage = inspect,
             moduleDisplayName = moduleDisplayName,
             context = context.applicationContext,

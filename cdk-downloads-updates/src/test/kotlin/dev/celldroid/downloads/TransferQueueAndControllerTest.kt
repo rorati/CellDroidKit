@@ -628,7 +628,7 @@ class TransferQueueAndControllerTest {
         // Auditoria de todos os fontes Kotlin do módulo
         val mainSrcDir = locateMainKotlinDir()
         val ktFiles = mainSrcDir.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
-        assertEquals(5, ktFiles.size)
+        assertEquals(6, ktFiles.size)
 
         val forbiddenImportRegex = Regex(
             "^\\s*import\\s+(android|androidx|java\\.awt|dev\\.celldroid\\.kit)\\.",

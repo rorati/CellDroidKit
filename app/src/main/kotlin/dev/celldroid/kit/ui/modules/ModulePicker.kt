@@ -12,15 +12,22 @@ import kotlinx.coroutines.withContext
 
 internal class ModulePicker {
     private var pending: CompletableDeferred<String?>? = null
+    private var pendingMultiple: CompletableDeferred<List<String>>? = null
     lateinit var launch: (Boolean) -> Unit
+    lateinit var launchMultiple: () -> Unit
 
     fun finish(uri: Uri?) {
         pending?.complete(uri?.toString())
         pending = null
     }
 
+    fun finishMultiple(uris: List<Uri>) {
+        pendingMultiple?.complete(uris.map { it.toString() })
+        pendingMultiple = null
+    }
+
     suspend fun pick(directory: Boolean): String? = withContext(Dispatchers.Main.immediate) {
-        if (pending != null) return@withContext null
+        if (pending != null || pendingMultiple != null) return@withContext null
         val reply = CompletableDeferred<String?>()
         pending = reply
         try {
@@ -31,16 +38,34 @@ internal class ModulePicker {
         }
         reply.await()
     }
+
+    suspend fun pickMultiple(): List<String> = withContext(Dispatchers.Main.immediate) {
+        if (pending != null || pendingMultiple != null) return@withContext emptyList()
+        val reply = CompletableDeferred<List<String>>()
+        pendingMultiple = reply
+        try {
+            launchMultiple()
+        } catch (e: Exception) {
+            finishMultiple(emptyList())
+            throw e
+        }
+        reply.await()
+    }
 }
 
 @Composable
 internal fun rememberModulePicker(): ModulePicker {
     val picker = remember { ModulePicker() }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), picker::finish)
+    val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), picker::finishMultiple)
     val tree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree(), picker::finish)
-    DisposableEffect(picker, file, tree) {
+    DisposableEffect(picker, file, files, tree) {
         picker.launch = { if (it) tree.launch(null) else file.launch(arrayOf("*/*")) }
-        onDispose { picker.finish(null) }
+        picker.launchMultiple = { files.launch(arrayOf("*/*")) }
+        onDispose {
+            picker.finish(null)
+            picker.finishMultiple(emptyList())
+        }
     }
     return picker
 }
