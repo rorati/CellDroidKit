@@ -122,30 +122,6 @@ O CellDroidKit traz um atalho dedicado do **wMANdroid** na tela de Ferramentas e
 
 ---
 
-## Identidade visual (`docs/brand/`)
-
-Os ativos vetoriais oficiais do **Media Kit do CellDroidKit** ficam em [`docs/brand/`](docs/brand/):
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logo-horizontal-white.svg">
-    <source media="(prefers-color-scheme: light)" srcset="docs/brand/logo-horizontal-black.svg">
-    <img alt="Logotipo CellDroidKit" src="docs/brand/logo-horizontal-black.svg" width="240">
-  </picture>
-</p>
-
-| Arquivo | Finalidade |
-|---|---|
-| `banner-readme-light.svg` / `banner-readme-dark.svg` | Banners de cabeçalho do README em inglês (claro / escuro) |
-| `banner-readme-pt-br-light.svg` / `banner-readme-pt-br-dark.svg` | Banners de cabeçalho do README em português (claro / escuro) |
-| `github-social-light.svg` / `github-social-dark.svg` | Capas sociais `1280×640` para o GitHub (claro / escuro) |
-| `logo-horizontal-white.svg` / `logo-horizontal-black.svg` | Logotipo horizontal com nome completo |
-| `logo-vertical-white.svg` / `logo-vertical-black.svg` | Logotipo vertical empilhado com nome completo |
-| `symbol-white.svg` / `symbol-black.svg` | Símbolo isolado da marca |
-| `adaptive-foreground.svg` / `adaptive-monochrome.svg` / `app-icon.svg` | Camadas de ícone adaptativo Android e ícone `512×512` |
-
----
-
 ## Licença e aviso
 
 Distribuído sob a licença **[GNU General Public License v3.0](LICENSE)**.
