@@ -332,24 +332,7 @@ fun SettingsScreen(
                 stringResource(R.string.settings_app_update_current, BuildConfig.VERSION_NAME)
             },
             onClick = onOpenAppUpdate,
-            trailing = if (updateBadgeVersion != null) {
-                {
-                    Surface(
-                        shape = CircleShape,
-                        color = scheme.tertiaryContainer,
-                        contentColor = scheme.onTertiaryContainer,
-                    ) {
-                        Text(
-                            text = "v$updateBadgeVersion",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-            } else {
-                null
-            },
+            trailing = appUpdateBadge(updateBadgeVersion),
         ),
     ).filter { matches(it.title, it.subtitle.orEmpty()) }
 
@@ -702,4 +685,27 @@ internal fun ColorPalettePreset.labelRes(): Int = when (this) {
     ColorPalettePreset.TEAL -> R.string.palette_teal
     ColorPalettePreset.VIOLET -> R.string.palette_violet
     ColorPalettePreset.AMBER -> R.string.palette_amber
+}
+
+/**
+ * O selo precisa ser criado fora da composição: uma lambda @Composable condicional dentro de
+ * SettingsScreen desloca os slots do Compose quando a atualização é detectada e fecha o app.
+ */
+private fun appUpdateBadge(version: String?): (@Composable () -> Unit)? =
+    version?.let { available -> { AppUpdateBadge(available) } }
+
+@Composable
+private fun AppUpdateBadge(version: String) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+    ) {
+        Text(
+            text = "v$version",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
 }
