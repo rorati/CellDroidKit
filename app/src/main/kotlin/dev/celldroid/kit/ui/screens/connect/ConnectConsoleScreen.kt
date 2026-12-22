@@ -29,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Router
@@ -99,11 +98,9 @@ import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private sealed interface ConnectTestResult {
-    data class Success(val message: String) : ConnectTestResult
     data class Error(val message: String) : ConnectTestResult
 }
 
@@ -305,17 +302,10 @@ fun ConnectConsoleScreen(
                 }
                 testResult = ConnectTestResult.Error(message)
             }.onSuccess { result ->
-                val resolved = result.profile
-                val status = result.status
-                val versionText = status?.webmanVersion?.takeIf { it.isNotBlank() } ?: "webMAN MOD"
-                val tempSuffix = status?.cpuTempC?.let { " • CPU ${it}°C" } ?: ""
-                name = resolved.name
+                name = result.profile.name
                 isTesting = false
                 testingStatus = ""
-                testResult = ConnectTestResult.Success(
-                    context.getString(R.string.connect_result_success_msg, resolved.name, "$versionText$tempSuffix"),
-                )
-                delay(650L)
+                testResult = null
                 onConnected()
             }
         }
@@ -790,34 +780,6 @@ fun ConnectConsoleScreen(
                     exit = PkgStudioMotion.revealExit(reducedMotion, motionScheme),
                 ) {
                     when (val result = testResult) {
-                        is ConnectTestResult.Success -> {
-                            Card(
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = MaterialTheme.shapes.medium,
-                                colors = CardDefaults.cardColors(
-                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                ),
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(MdSpacing.md),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = stringResource(R.string.connect_result_success_desc),
-                                    )
-                                    Text(
-                                        text = result.message,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                    )
-                                }
-                            }
-                        }
-
                         is ConnectTestResult.Error -> {
                             Card(
                                 modifier = Modifier.fillMaxWidth(),

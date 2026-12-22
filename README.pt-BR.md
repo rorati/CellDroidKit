@@ -68,6 +68,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
 
 - **Conexão com o Console e envio seguro**
   - Encontra o Console com **webMAN MOD** na rede local ao abrir o app ou ao tocar em **Conectar** — nunca em segundo plano.
+  - Quando a conexão é confirmada, um balão abaixo do botão mostra o nome e o IP do Console por cinco segundos.
   - Toque no chip de status do Console — acessível em todas as abas principais — para ver o status e a **temperatura da CPU e do RSX**.
   - Envio direto e seguro por FTP (arquivo temporário, conferência de tamanho e backup com reversão antes de sobrescrever).
 
@@ -76,7 +77,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
   - Deslize para dispensar avisos e notificações concluídas.
 
 - **Módulos verificados opcionais**
-  - Explore, instale, atualize ou remova módulos `.cdk` do catálogo público e assinado `CDKIndex` em requisição única, com cópia em cache offline — sem conta e sem token.
+  - O app consulta o catálogo assinado `CDKIndex` em uma requisição e mantém uma cópia para uso offline. Enquanto o catálogo estiver privado para manutenção, os downloads online ficam indisponíveis. Você pode usar os módulos instalados e importar arquivos `.cdk` assinados.
   - Desative ou reative módulos instalados sem desinstalar e repare instalações corrompidas com segurança.
   - Todo módulo é verificado por assinatura digital antes de ser aberto.
 
@@ -107,7 +108,7 @@ Estes módulos usam a API 2 do CellDroidKit 1.4.0. PKG Studio, ISO Tools e Save 
 | Central de backups | Crie backups completos ou incrementais e confira as alterações antes de restaurar. Guarde a base junto com os incrementos. | Arquivos |
 | Editor de temas | Edite imagens, reconstrua temas P3T e crie pacotes de instalação. | Arquivos |
 
-[Gerenciar módulos](https://github.com/rorati/celldroidkit-modules/blob/main/README.pt-BR.md)
+Para importar um arquivo assinado, abra **Módulos** e toque no botão de pasta.
 
 ---
 

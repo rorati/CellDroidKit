@@ -1093,6 +1093,9 @@
     <string name="console_chip_status_disconnected">desconectada</string>
     <string name="console_chip_none_cd">Ninguna PS3 conectada. Toca para configurar.</string>
     <string name="console_chip_active_cd">PS3 %1$s %2$s. Toca para cambiar o administrar.</string>
+    <string name="console_balloon_connected">Conectado</string>
+    <string name="console_balloon_default_name">Consola</string>
+    <string name="console_balloon_connected_cd">Conectado a %1$s - %2$s</string>
     <string name="console_sheet_title">Administrar PS3</string>
     <string name="console_sheet_subtitle">Toca una PS3 para conectar o agrega una nueva dirección IP.</string>
     <string name="console_sheet_empty">Aún no hay ninguna PS3 guardada.</string>

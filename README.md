@@ -70,6 +70,7 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
 
 - **Console Connection & Safe Uploads**
   - Finds your **webMAN MOD** Console on the local network when the app opens or when you tap **Connect** — never in the background.
+  - When the connection succeeds, a five-second bubble below the connection button shows the Console name and IP address.
   - Tap the Console status chip — accessible across all main tabs — to see its status and **CPU/RSX temperature**.
   - Direct, safe FTP upload to the Console (temporary file, size check, and backup with rollback before overwriting).
 
@@ -78,7 +79,7 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
   - Swipe to dismiss any alert or finished notification.
 
 - **Optional Verified Modules**
-  - Browse, install, update, or remove extra `.cdk` modules from the public, single-request signed `CDKIndex` catalog with an offline cache copy — no account or token required.
+  - The signed `CDKIndex` catalog loads in one request and keeps a copy for offline use. While the catalog is private for maintenance, new online downloads are unavailable. You can still use installed modules and import signed `.cdk` files.
   - Disable or re-enable installed modules anytime without uninstalling them, and safely repair corrupted installs.
   - Every module is verified with a digital signature before it can run.
 
@@ -109,7 +110,7 @@ These modules use API 2 in CellDroidKit 1.4.0. PKG Studio, ISO Tools and Save To
 | Backup Center | Create full or incremental backups and preview changes before restoring. Keep the base archive with its increments. | Files |
 | Theme Editor | Edit images, rebuild P3T themes and create installer packages. | Files |
 
-[Manage modules](https://github.com/rorati/celldroidkit-modules/blob/main/README.md)
+To import a signed file, open **Modules** and tap the folder button.
 
 ---
 

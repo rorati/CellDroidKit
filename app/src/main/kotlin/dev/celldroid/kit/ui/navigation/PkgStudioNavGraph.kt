@@ -85,6 +85,7 @@ import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,9 +96,12 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -141,9 +145,12 @@ import dev.celldroid.kit.ui.components.CellDroidModalOverlayLayer
 import dev.celldroid.kit.ui.components.CompactPushBannerQueue
 import dev.celldroid.kit.ui.components.CompactPushBannerStack
 import dev.celldroid.kit.ui.components.CompactPushState
+import dev.celldroid.kit.ui.components.ConsoleBalloonAnchorScope
+import dev.celldroid.kit.ui.components.ConsoleConfirmationBalloonOverlay
 import dev.celldroid.kit.ui.components.ConsoleStatusBottomSheet
 import dev.celldroid.kit.ui.components.ConsoleSwitcherSheet
 import dev.celldroid.kit.ui.components.FloatingPillTabItem
+import dev.celldroid.kit.ui.components.LocalConsoleBalloonAnchorScope
 import dev.celldroid.kit.ui.components.LocalConsoleSelectorVisualState
 import dev.celldroid.kit.ui.components.LocalModalOverlayHost
 import dev.celldroid.kit.ui.components.StorageBrowserSheet
@@ -313,6 +320,7 @@ fun PkgStudioNavGraph(
     pendingExternalUri: StateFlow<Uri?>,
     onConsumeExternalUri: () -> Unit,
     onRequestLegacyStorage: (Array<String>) -> Unit,
+    isLaunchSplashVisible: Boolean = false,
 ) {
     val context = LocalContext.current
     val activity = context as? ComponentActivity
@@ -558,22 +566,6 @@ fun PkgStudioNavGraph(
         if (route != lastObservedRoute) {
             lastObservedRoute = route
             pushQueue.clearAll()
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        container.consoleConnectionManager.connectedEvents.collect { event ->
-            showCompactPush(
-                title = context.getString(R.string.console_notif_connected_title),
-                body = context.getString(
-                    R.string.console_notif_connected_body,
-                    event.host,
-                    event.webmanVersion ?: "webMAN MOD",
-                ),
-                notifySystem = false,
-                category = SystemNotificationCategory.CONSOLE,
-                dedupKey = "console_connected",
-            )
         }
     }
 
@@ -2943,7 +2935,13 @@ fun PkgStudioNavGraph(
         }
     }
 
-    val consoleVisualState = rememberConsoleSelectorVisualState(consoleState)
+    val consoleVisualState = rememberConsoleSelectorVisualState(
+        connectionState = consoleState,
+        isHeaderObscured = isLaunchSplashVisible || isConnectOpen,
+        isBalloonSuppressed = showOnboarding,
+    )
+    var pagerContainerLeftInRoot by remember { mutableFloatStateOf(0f) }
+    val subScreenAnchorScope = remember { ConsoleBalloonAnchorScope(key = "subscreen") }
     CompositionLocalProvider(
         LocalModalOverlayHost provides modalOverlayHost,
         LocalConsoleSelectorVisualState provides consoleVisualState,
@@ -3048,8 +3046,29 @@ fun PkgStudioNavGraph(
                                             contentPadding = PaddingValues(0.dp),
                                             pageSpacing = 0.dp,
                                             userScrollEnabled = overlaysClear && !hasSubScreenState.value,
-                                            modifier = Modifier.fillMaxSize(),
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .onGloballyPositioned { coords ->
+                                                    pagerContainerLeftInRoot = coords.positionInRoot().x
+                                                },
                                         ) { page ->
+                                            var pageLeftInRoot by remember(page) { mutableFloatStateOf(0f) }
+                                            val pageAnchorScope = remember(page) {
+                                                ConsoleBalloonAnchorScope(
+                                                    key = "tab_$page",
+                                                    pageOffsetXInContainer = { pageLeftInRoot - pagerContainerLeftInRoot },
+                                                )
+                                            }
+                                            CompositionLocalProvider(
+                                                LocalConsoleBalloonAnchorScope provides pageAnchorScope,
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxSize()
+                                                        .onGloballyPositioned { coords ->
+                                                            pageLeftInRoot = coords.positionInRoot().x
+                                                        },
+                                                ) {
                                             val prefs = liveState.preferences
                                             when (TopTab.entries[page]) {
                                                 TopTab.TOOLS -> HubHomeScreen(
@@ -3212,6 +3231,8 @@ fun PkgStudioNavGraph(
                                                     onOpenTasksPanel = { liveState.onOpenTasksPanel() },
                                                 )
                                             }
+                                                }
+                                            }
                                         }
 
                                         if (!isWideScreen) {
@@ -3232,23 +3253,27 @@ fun PkgStudioNavGraph(
                                     }
                                 }
 
-                                NavHost(
-                                    navController = navController,
-                                    graph = navGraph,
-                                    enterTransition = {
-                                        PkgStudioMotion.sharedAxisZEnter(liveState.reducedMotion, liveState.motionScheme)
-                                    },
-                                    exitTransition = {
-                                        PkgStudioMotion.sharedAxisZExit(liveState.reducedMotion, liveState.motionScheme)
-                                    },
-                                    popEnterTransition = {
-                                        PkgStudioMotion.sharedAxisZPopEnter(liveState.reducedMotion, liveState.motionScheme)
-                                    },
-                                    popExitTransition = {
-                                        PkgStudioMotion.sharedAxisZPopExit(liveState.reducedMotion, liveState.motionScheme)
-                                    },
-                                    modifier = Modifier.fillMaxSize(),
-                                )
+                                CompositionLocalProvider(
+                                    LocalConsoleBalloonAnchorScope provides subScreenAnchorScope,
+                                ) {
+                                    NavHost(
+                                        navController = navController,
+                                        graph = navGraph,
+                                        enterTransition = {
+                                            PkgStudioMotion.sharedAxisZEnter(liveState.reducedMotion, liveState.motionScheme)
+                                        },
+                                        exitTransition = {
+                                            PkgStudioMotion.sharedAxisZExit(liveState.reducedMotion, liveState.motionScheme)
+                                        },
+                                        popEnterTransition = {
+                                            PkgStudioMotion.sharedAxisZPopEnter(liveState.reducedMotion, liveState.motionScheme)
+                                        },
+                                        popExitTransition = {
+                                            PkgStudioMotion.sharedAxisZPopExit(liveState.reducedMotion, liveState.motionScheme)
+                                        },
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
                                 DisposableEffect(navController, navGraph) {
                                     isNavHostMounted = true
                                     onDispose {
@@ -3268,6 +3293,39 @@ fun PkgStudioNavGraph(
                         }
                     }
                 }
+
+                ConsoleConfirmationBalloonOverlay(
+                    visualState = consoleVisualState,
+                    activeAnchorResolver = {
+                        if (hasSubScreenState.value) {
+                            consoleVisualState.latestAnchorForScope("subscreen")
+                        } else {
+                            val exactPos = (pagerState.currentPage + pagerState.currentPageOffsetFraction)
+                                .coerceIn(0f, TopTab.entries.lastIndex.toFloat())
+                            val lowerIdx = exactPos.toInt().coerceIn(0, TopTab.entries.lastIndex)
+                            val upperIdx = (lowerIdx + 1).coerceAtMost(TopTab.entries.lastIndex)
+                            val frac = (exactPos - lowerIdx.toFloat()).coerceIn(0f, 1f)
+                            val a = consoleVisualState.latestAnchorForScope("tab_$lowerIdx")
+                            val b = consoleVisualState.latestAnchorForScope("tab_$upperIdx")
+                            when {
+                                a != null && b != null -> Offset(
+                                    x = a.x + (b.x - a.x) * frac,
+                                    y = a.y + (b.y - a.y) * frac,
+                                )
+                                a != null -> a
+                                b != null -> b
+                                else -> consoleVisualState.anyTabAnchor()
+                            }
+                        }
+                    },
+                    hiddenByModal = showOnboarding ||
+                        isConnectOpen ||
+                        isLaunchSplashVisible ||
+                        showConsoleStatusSheet ||
+                        showConsoleSwitcher ||
+                        hasVisibleModalDialog,
+                    modifier = Modifier.fillMaxSize(),
+                )
 
                 val connectTransitionState = remember { MutableTransitionState(false) }
                 connectTransitionState.targetState = isConnectOpen

@@ -57,6 +57,7 @@ sealed interface ConsoleConnectionState {
         val freeRamKb: Long? = null,
         val uptime: String? = null,
         val firmware: String? = null,
+        val confirmationEpoch: Long = 0L,
     ) : ConsoleConnectionState
     data class Offline(
         val host: String,
@@ -161,6 +162,8 @@ class ConsoleConnectionManager(
 
     private var backgroundSuspendSeq: Long = 0L
 
+    private var confirmationEpochSeq: Long = 0L
+
     private fun isGenerationActive(gen: Long): Boolean = synchronized(stateLock) {
         gen == stateGeneration && !suspendedInBackground && !manualDisconnected
     }
@@ -262,7 +265,8 @@ class ConsoleConnectionManager(
                         return@launch
                     }
                     activeProfileKey = finalProfile.connectionKey()
-                    val connectedState = finalResult.toConnectedState(finalProfile, autoDetected)
+                    val confirmedEpoch = ++confirmationEpochSeq
+                    val connectedState = finalResult.toConnectedState(finalProfile, autoDetected, confirmedEpoch)
                     _state.value = connectedState
                     val connKey = finalProfile.connectionKey()
                     if (connKey != lastNotifiedConnectionKey) {
@@ -272,7 +276,8 @@ class ConsoleConnectionManager(
                 }
                 shouldEmitConnected?.let { _connectedEvents.tryEmit(it) }
                 if (finalProfile != null && finalResult != null) {
-                    runForegroundPollLoop(finalProfile, autoDetected, gen)
+                    val activeEpoch = (_state.value as? ConsoleConnectionState.Connected)?.confirmationEpoch ?: 0L
+                    runForegroundPollLoop(finalProfile, autoDetected, gen, activeEpoch)
                 }
             }
         }
@@ -345,31 +350,41 @@ class ConsoleConnectionManager(
             }
         }
 
-        val connectedState = (status ?: ConsoleProbeResult(
+        val baseProbeResult = status ?: ConsoleProbeResult(
             host = resolvedProfile.host,
             port = resolvedProfile.port,
             webmanVersion = null,
             cpuTempC = null,
             rsxTempC = null,
-        )).toConnectedState(resolvedProfile, autoDetected = false)
+        )
 
-        var shouldEmit = false
+        var emittedState: ConsoleConnectionState.Connected? = null
         synchronized(stateLock) {
             if (gen == stateGeneration && !suspendedInBackground && !manualDisconnected) {
                 activeProfileKey = resolvedProfile.connectionKey()
                 lastNotifiedConnectionKey = resolvedProfile.connectionKey()
                 activeJob?.cancel()
+                val confirmedEpoch = ++confirmationEpochSeq
+                val connectedState = baseProbeResult.toConnectedState(
+                    profile = resolvedProfile,
+                    autoDetected = false,
+                    confirmationEpoch = confirmedEpoch,
+                )
                 _state.value = connectedState
-                shouldEmit = true
+                emittedState = connectedState
                 activeJob = scope.launch {
-                    runForegroundPollLoop(resolvedProfile, autoDetected = false, gen = gen)
+                    runForegroundPollLoop(
+                        profile = resolvedProfile,
+                        autoDetected = false,
+                        gen = gen,
+                        confirmationEpoch = confirmedEpoch,
+                    )
                 }
             }
         }
-        if (!shouldEmit) {
-            return Result.failure(ConsoleWebmanException.BadResponse(cancelledConnectionMessage()))
-        }
-        _connectedEvents.tryEmit(connectedState)
+        val confirmedState = emittedState
+            ?: return Result.failure(ConsoleWebmanException.BadResponse(cancelledConnectionMessage()))
+        _connectedEvents.tryEmit(confirmedState)
         return Result.success(ConnectProfileOutcome(resolvedProfile, status))
     }
 
@@ -399,14 +414,18 @@ class ConsoleConnectionManager(
                         )
                         return@launch
                     }
-                    val connectedState = result.toConnectedState(profile, autoDetected = false)
+                    val confirmedEpoch = ++confirmationEpochSeq
+                    val connectedState = result.toConnectedState(profile, autoDetected = false, confirmationEpoch = confirmedEpoch)
                     _state.value = connectedState
                     lastNotifiedConnectionKey = profile.connectionKey()
                     shouldEmit = connectedState
                 }
                 shouldEmit?.let { _connectedEvents.tryEmit(it) }
                 if (result != null) {
-                    runForegroundPollLoop(profile, autoDetected = false, gen = gen)
+                    val activeEpoch = shouldEmit?.confirmationEpoch
+                        ?: (_state.value as? ConsoleConnectionState.Connected)?.confirmationEpoch
+                        ?: 0L
+                    runForegroundPollLoop(profile, autoDetected = false, gen = gen, confirmationEpoch = activeEpoch)
                 }
             }
         }
@@ -456,9 +475,13 @@ class ConsoleConnectionManager(
     /** Atualiza uma vez o status do Console ativo (usado pela folha de status a cada 5s). */
     suspend fun refreshStatusOnce(profile: ConsoleProfile): Result<ConsoleProbeResult> {
         val expectedKey = profile.connectionKey()
-        val (startGen, autoDetected) = synchronized(stateLock) {
+        val (startGen, autoDetected, priorEpoch) = synchronized(stateLock) {
             val currentConnected = _state.value as? ConsoleConnectionState.Connected
-            stateGeneration to (currentConnected?.autoDetected ?: false)
+            Triple(
+                stateGeneration,
+                currentConnected?.autoDetected ?: false,
+                currentConnected?.confirmationEpoch,
+            )
         }
         val refresh = probeFn(profile.host, profile.port)
         val result = refresh.getOrNull()
@@ -471,14 +494,18 @@ class ConsoleConnectionManager(
                     !manualDisconnected
                 ) {
                     activeProfileKey = expectedKey
+                    val activeEpoch = (_state.value as? ConsoleConnectionState.Connected)?.confirmationEpoch
+                        ?: priorEpoch
+                        ?: ++confirmationEpochSeq
                     _state.value = result.toConnectedState(
                         profile = profile,
                         autoDetected = autoDetected,
+                        confirmationEpoch = activeEpoch,
                     )
                     if (activeJob?.isActive != true) {
                         val gen = ++stateGeneration
                         activeJob = scope.launch {
-                            runForegroundPollLoop(profile, autoDetected, gen)
+                            runForegroundPollLoop(profile, autoDetected, gen, activeEpoch)
                         }
                     }
                 }
@@ -581,6 +608,7 @@ class ConsoleConnectionManager(
         profile: ConsoleProfile,
         autoDetected: Boolean,
         gen: Long,
+        confirmationEpoch: Long,
     ) {
         try {
             while (isGenerationActive(gen) && scope.isActive) {
@@ -607,7 +635,7 @@ class ConsoleConnectionManager(
                             shouldStop = true
                         }
                     } else {
-                        _state.value = result.toConnectedState(profile, autoDetected)
+                        _state.value = result.toConnectedState(profile, autoDetected, confirmationEpoch)
                     }
                 }
                 unexpectedOfflineHost?.let { _unexpectedDisconnectEvents.tryEmit(it) }
@@ -621,6 +649,7 @@ class ConsoleConnectionManager(
     private fun ConsoleProbeResult.toConnectedState(
         profile: ConsoleProfile,
         autoDetected: Boolean,
+        confirmationEpoch: Long = 0L,
     ) = ConsoleConnectionState.Connected(
         profileId = profile.id,
         name = profile.name.ifBlank { profile.host },
@@ -638,6 +667,7 @@ class ConsoleConnectionManager(
         freeRamKb = freeRamKb,
         uptime = uptime,
         firmware = firmware,
+        confirmationEpoch = confirmationEpoch,
     )
 
     companion object {

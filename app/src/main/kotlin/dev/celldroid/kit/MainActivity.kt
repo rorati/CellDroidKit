@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                         pendingExternalUri = pendingExternalUri,
                         onRequestLegacyStorage = { requestStorageLauncher.launch(it) },
                         onConsumeExternalUri = { pendingExternalUri.value = null },
+                        isLaunchSplashVisible = showLaunchSplash,
                     )
                     CellDroidLaunchSplashOverlay(
                         visible = showLaunchSplash,
