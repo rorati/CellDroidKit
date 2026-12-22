@@ -7,6 +7,7 @@ import dev.celldroid.core.net.ConsoleFanMode
 import dev.celldroid.core.net.ConsoleProbeResult
 import dev.celldroid.core.net.ConsoleWebmanClient
 import dev.celldroid.core.net.ConsoleWebmanException
+import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.connectionKey
 import dev.celldroid.kit.model.defaultConsoleNameForHost
@@ -137,6 +138,9 @@ class ConsoleConnectionManager(
     private val _connectedEvents = MutableSharedFlow<ConsoleConnectionState.Connected>(extraBufferCapacity = 4)
     val connectedEvents: SharedFlow<ConsoleConnectionState.Connected> = _connectedEvents.asSharedFlow()
 
+    private val _unexpectedDisconnectEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val unexpectedDisconnectEvents: SharedFlow<String> = _unexpectedDisconnectEvents.asSharedFlow()
+
     private val stateLock = Any()
 
     private var suspendedInBackground = false
@@ -171,7 +175,7 @@ class ConsoleConnectionManager(
         activeProfile: ConsoleProfile?,
         wmanInstalled: Boolean,
         allowAutoScan: Boolean = true,
-        onAutoDiscoveredConsole: (ConsoleProfile) -> Unit,
+        onAutoDiscoveredConsole: suspend (ConsoleProfile) -> Boolean,
     ) {
         synchronized(stateLock) {
             suspendedInBackground = false
@@ -220,15 +224,19 @@ class ConsoleConnectionManager(
                                 isActive = true,
                             )
                         }
-                        if (!isGenerationActive(gen)) return@launch
-                        resolvedProfile = discoveredProfile
-                        connectedResult = found
-                        autoDetected = true
-                        synchronized(stateLock) {
-                            if (gen != stateGeneration || suspendedInBackground || manualDisconnected) return@launch
-                            activeProfileKey = discoveredProfile.connectionKey()
+                        if (isGenerationActive(gen)) {
+                            val persisted = runCatching {
+                                onAutoDiscoveredConsole(discoveredProfile)
+                            }.onFailure { err ->
+                                if (err is CancellationException) throw err
+                                if (lastError == null) lastError = err
+                            }.getOrDefault(false)
+                            if (persisted && isGenerationActive(gen)) {
+                                resolvedProfile = discoveredProfile
+                                connectedResult = found
+                                autoDetected = true
+                            }
                         }
-                        onAutoDiscoveredConsole(discoveredProfile)
                     }
                 }
 
@@ -253,6 +261,7 @@ class ConsoleConnectionManager(
                         }
                         return@launch
                     }
+                    activeProfileKey = finalProfile.connectionKey()
                     val connectedState = finalResult.toConnectedState(finalProfile, autoDetected)
                     _state.value = connectedState
                     val connKey = finalProfile.connectionKey()
@@ -322,7 +331,12 @@ class ConsoleConnectionManager(
         }
 
         onStageChange(ConnectTestStage.LOADING_STATUS)
-        onPersistConsole(resolvedProfile)
+        runCatching {
+            onPersistConsole(resolvedProfile)
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            return Result.failure(err)
+        }
 
         val status = probeFn(resolvedProfile.host, resolvedProfile.port).getOrNull()
         if (status != null && !status.isLiteEdition && notifyMessage.isNotBlank() && isGenerationActive(gen)) {
@@ -575,21 +589,28 @@ class ConsoleConnectionManager(
                 val refresh = probeFn(profile.host, profile.port)
                 val result = refresh.getOrNull()
                 var shouldStop = false
+                var unexpectedOfflineHost: String? = null
                 synchronized(stateLock) {
                     if (gen != stateGeneration || suspendedInBackground || manualDisconnected) {
                         shouldStop = true
                     } else if (result == null) {
                         if (!statusSheetOpen) {
+                            val wasConnected = _state.value is ConsoleConnectionState.Connected
                             _state.value = ConsoleConnectionState.Offline(
                                 host = profile.host,
                                 message = friendlyConnectionError(refresh.exceptionOrNull()),
                             )
+                            if (wasConnected) {
+                                lastNotifiedConnectionKey = null
+                                unexpectedOfflineHost = profile.host
+                            }
                             shouldStop = true
                         }
                     } else {
                         _state.value = result.toConnectedState(profile, autoDetected)
                     }
                 }
+                unexpectedOfflineHost?.let { _unexpectedDisconnectEvents.tryEmit(it) }
                 if (shouldStop) break
             }
         } catch (ce: CancellationException) {
@@ -622,33 +643,91 @@ class ConsoleConnectionManager(
     companion object {
         const val DEFAULT_POLL_INTERVAL_MS = 15_000L
 
-        fun friendlyConnectionError(error: Throwable?): String {
+        fun friendlyConnectionError(
+            error: Throwable?,
+            showTechnicalDetails: Boolean = BuildConfig.DEBUG,
+        ): String {
             val lang = Locale.getDefault().language.lowercase(Locale.ROOT)
             return when (error) {
-                is ConsoleWebmanException -> error.message ?: fallbackMessage(lang)
-                is SocketTimeoutException -> when (lang) {
-                    "pt" -> "Tempo esgotado. Verifique se o console está ligado, na mesma rede Wi-Fi e se o IP está correto."
-                    "es" -> "Tiempo de espera agotado. Verifica si la consola está encendida, en la misma red Wi-Fi y si la IP es correcta."
-                    else -> "Timeout. Check if the console is on, on the same Wi-Fi network, and if the IP is correct."
+                is ConsoleWebmanException.Offline -> when (lang) {
+                    "pt" -> "PS3 não encontrado na rede. Verifique se ele está ligado, na mesma rede Wi-Fi e se o IP está correto."
+                    "es" -> "PS3 no encontrado en la red. Verifica si está encendido, en la misma red Wi-Fi y si la IP es correcta."
+                    else -> "PS3 not found on the network. Check if it is on, on the same Wi-Fi network, and if the IP is correct."
                 }
-                is UnknownHostException -> when (lang) {
-                    "pt" -> "Endereço não encontrado. Confira se digitou o IP do console corretamente."
-                    "es" -> "Dirección no encontrada. Comprueba si escribiste correctamente la IP de la consola."
-                    else -> "Address not found. Check if you entered the console IP correctly."
+                is ConsoleWebmanException.Timeout, is SocketTimeoutException -> when (lang) {
+                    "pt" -> "Tempo esgotado. Verifique se o PS3 está ligado, na mesma rede Wi-Fi e se o IP está correto."
+                    "es" -> "Tiempo de espera agotado. Verifica si el PS3 está encendido, en la misma red Wi-Fi y si la IP es correcta."
+                    else -> "Timeout. Check if the PS3 is on, on the same Wi-Fi network, and if the IP is correct."
+                }
+                is ConsoleWebmanException.Network -> when (lang) {
+                    "pt" -> "A conexão com o PS3 foi interrompida."
+                    "es" -> "Se interrumpió la conexión con el PS3."
+                    else -> "The connection to the PS3 was interrupted."
+                }
+                is ConsoleWebmanException.AdminRequired -> when (lang) {
+                    "pt" -> "Este comando exige o modo Admin do webMAN MOD no PS3."
+                    "es" -> "Este comando requiere el modo Admin de webMAN MOD en el PS3."
+                    else -> "This command requires webMAN MOD Admin mode on the PS3."
+                }
+                is ConsoleWebmanException.InvalidAdminPassword -> when (lang) {
+                    "pt" -> "Senha Admin do webMAN MOD recusada pelo PS3."
+                    "es" -> "El PS3 rechazó la contraseña Admin de webMAN MOD."
+                    else -> "The PS3 rejected the webMAN MOD Admin password."
+                }
+                is ConsoleWebmanException.Forbidden -> when (lang) {
+                    "pt" -> "O webMAN MOD no PS3 bloqueou o acesso deste aparelho. Confira as configurações de acesso remoto."
+                    "es" -> "webMAN MOD en el PS3 bloqueó este dispositivo. Revisa los ajustes de acceso remoto."
+                    else -> "webMAN MOD on the PS3 blocked this device. Check remote access settings."
+                }
+                is ConsoleWebmanException.Busy -> when (lang) {
+                    "pt" -> "O webMAN MOD no PS3 está ocupado no momento."
+                    "es" -> "webMAN MOD en el PS3 está ocupado en este momento."
+                    else -> "webMAN MOD on the PS3 is currently busy."
+                }
+                is ConsoleWebmanException.NotFound -> when (lang) {
+                    "pt" -> "Recurso ou comando indisponível nesta versão do webMAN MOD no PS3."
+                    "es" -> "Recurso o comando no disponible en esta versión de webMAN MOD en el PS3."
+                    else -> "Resource or command unavailable in this version of webMAN MOD on the PS3."
+                }
+                is ConsoleWebmanException.InvalidAddress, is UnknownHostException -> when (lang) {
+                    "pt" -> "Endereço não encontrado. Confira se digitou o IP do PS3 corretamente."
+                    "es" -> "Dirección no encontrada. Comprueba si escribiste correctamente la IP del PS3."
+                    else -> "Address not found. Check if you entered the PS3 IP correctly."
+                }
+                is ConsoleWebmanException.Http -> {
+                    val base = when (lang) {
+                        "pt" -> "Resposta inesperada do webMAN MOD no PS3."
+                        "es" -> "Respuesta inesperada de webMAN MOD en el PS3."
+                        else -> "Unexpected response from webMAN MOD on the PS3."
+                    }
+                    if (showTechnicalDetails) "$base (HTTP ${error.code})" else base
+                }
+                is ConsoleWebmanException.BadResponse -> {
+                    val base = when (lang) {
+                        "pt" -> "Resposta inesperada do webMAN MOD no PS3."
+                        "es" -> "Respuesta inesperada de webMAN MOD en el PS3."
+                        else -> "Unexpected response from webMAN MOD on the PS3."
+                    }
+                    val tech = error.serverDetail?.trim()?.takeIf { it.isNotEmpty() }
+                    if (showTechnicalDetails && tech != null) "$base ($tech)" else base
                 }
                 is IOException -> when (lang) {
-                    "pt" -> "Não foi possível alcançar o console. Confira se ele está ligado na mesma rede Wi-Fi e com o webMAN MOD ativo."
-                    "es" -> "No se pudo alcanzar la consola. Comprueba si está encendida en la misma red Wi-Fi y con webMAN MOD activo."
-                    else -> "Could not reach the console. Check if it's on the same Wi-Fi network with webMAN MOD active."
+                    "pt" -> "Não foi possível alcançar o PS3. Confira se ele está ligado na mesma rede Wi-Fi e com o webMAN MOD ativo."
+                    "es" -> "No se pudo alcanzar el PS3. Comprueba si está encendido en la misma red Wi-Fi y con webMAN MOD activo."
+                    else -> "Could not reach the PS3. Check if it's on the same Wi-Fi network with webMAN MOD active."
                 }
-                else -> error?.message?.takeIf { it.isNotBlank() } ?: fallbackMessage(lang)
+                else -> {
+                    val base = fallbackMessage(lang)
+                    val tech = error?.javaClass?.simpleName?.takeIf { showTechnicalDetails && it.isNotBlank() }
+                    if (tech != null) "$base ($tech)" else base
+                }
             }
         }
 
         private fun fallbackMessage(lang: String): String = when (lang) {
-            "pt" -> "Não foi possível conectar ao console. Verifique o IP e a rede Wi-Fi."
-            "es" -> "No se pudo conectar a la consola. Verifica la IP y la red Wi-Fi."
-            else -> "Could not connect to the console. Check the IP and Wi-Fi network."
+            "pt" -> "Não foi possível conectar ao PS3. Verifique o IP e a rede Wi-Fi."
+            "es" -> "No se pudo conectar al PS3. Verifica la IP y la red Wi-Fi."
+            else -> "Could not connect to the PS3. Check the IP and Wi-Fi network."
         }
 
         private fun cancelledConnectionMessage(): String = when (Locale.getDefault().language.lowercase(Locale.ROOT)) {

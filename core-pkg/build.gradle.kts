@@ -28,6 +28,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.apache.commons.compress)
     implementation(libs.tukaani.xz)
+    implementation(libs.zip4j)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

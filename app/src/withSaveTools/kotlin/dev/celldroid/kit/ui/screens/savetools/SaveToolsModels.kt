@@ -35,6 +35,7 @@ import dev.celldroid.save.SaveEntryInfo
 import dev.celldroid.save.SaveFormatKind
 import dev.celldroid.save.SavePatch
 import dev.celldroid.save.SavePatchDryRunResult
+import dev.celldroid.save.SavePfdEngine
 import dev.celldroid.save.SavePlatform
 import dev.celldroid.save.SaveTransaction
 import dev.celldroid.save.ValueScanComparison
@@ -100,6 +101,9 @@ data class PendingOverwriteConfirmation(
     val targetLabel: String,
     val operationLabel: String,
     val isRemoteFtp: Boolean,
+    val expectedLibraryRootKey: String? = null,
+    val expectedLibraryScanGeneration: Long? = null,
+    val usbExportTargetIdentity: String? = null,
     val onConfirm: suspend () -> Unit,
 )
 
@@ -144,6 +148,8 @@ data class OpenSaveInspectionUi(
     val workingDir: File?,
     val sourceFile: File?,
     val isTemporaryStaging: Boolean,
+    val originalSourceFolderName: String? = null,
+    val originalSourceFileName: String? = null,
     val platform: SavePlatform,
     val formatKind: SaveFormatKind,
     val isEncrypted: Boolean,
@@ -166,6 +172,217 @@ data class SaveAutoBackupItemUi(
     val name: String,
     val sizeBytes: Long,
     val modifiedEpochMs: Long,
+)
+
+/**
+ * Estado de disponibilidade de chave para um item da biblioteca de dados salvos.
+ */
+enum class SaveLibraryKeyStatus {
+    KEY_AVAILABLE,
+    MISSING_KEY,
+    UNPROTECTED,
+}
+
+/**
+ * Filtros rápidos da biblioteca de dados salvos na Aba 1.
+ */
+enum class SaveLibraryFilter {
+    ALL,
+    KEY_AVAILABLE,
+    MISSING_KEY,
+    UNPROTECTED,
+    COPY_PROTECTED,
+    ACCOUNT_BOUND,
+}
+
+/**
+ * Critérios de ordenação da biblioteca de dados salvos.
+ */
+enum class SaveLibrarySort {
+    TITLE,
+    TITLE_ID,
+    LAST_MODIFIED,
+}
+
+/**
+ * Resumo agregado da biblioteca de dados salvos carregada na Aba 1.
+ */
+@Immutable
+data class SaveLibrarySummaryUi(
+    val totalSaves: Int = 0,
+    val keyAvailableCount: Int = 0,
+    val missingKeyCount: Int = 0,
+    val unprotectedCount: Int = 0,
+    val copyProtectedCount: Int = 0,
+    val accountBoundCount: Int = 0,
+)
+
+/**
+ * Resultado consolidado da verificação em lote de `PARAM.PFD` na biblioteca.
+ */
+@Immutable
+data class SaveLibraryBatchVerifyResult(
+    val verifiedOkCount: Int = 0,
+    val failedCount: Int = 0,
+    val skippedNoPfdCount: Int = 0,
+    val incompleteMissingKeyCount: Int = 0,
+    val failedSaveIds: Set<String> = emptySet(),
+    val incompleteSaveIds: Set<String> = emptySet(),
+) {
+    val incompleteOrSkippedCount: Int
+        get() = incompleteMissingKeyCount + skippedNoPfdCount
+}
+
+/**
+ * Item individual escaneado na biblioteca de dados salvos (sem hex de chaves e sem IDs completos).
+ */
+@Immutable
+data class SaveLibraryItemUi(
+    val id: String,
+    val folderName: String,
+    val title: String,
+    val subTitle: String,
+    val detail: String = "",
+    val savedataDirectory: String = "",
+    val titleId: String,
+    val regionCode: String,
+    val platform: SavePlatform = SavePlatform.CONSOLE,
+    val formatKind: SaveFormatKind = SaveFormatKind.CONSOLE_FOLDER,
+    val hasPfd: Boolean = false,
+    val pfdVersion: Int? = null,
+    val isPfdCorrupt: Boolean = false,
+    val protectedFileNames: List<String> = emptyList(),
+    val isCopyProtected: Boolean = false,
+    val isAccountBound: Boolean = false,
+    val maskedUserId: String? = null,
+    val maskedAccountId: String? = null,
+    val maskedPsid: String? = null,
+    val keyStatus: SaveLibraryKeyStatus = SaveLibraryKeyStatus.UNPROTECTED,
+    val modifiedEpochMs: Long = 0L,
+    val localDir: File? = null,
+    val safSaveDirUri: Uri? = null,
+    val documentUriString: String? = null,
+    val safRelativeSegments: List<String> = emptyList(),
+    val icon0LocalFile: File? = null,
+    val icon0SafUri: Uri? = null,
+    val icon0SafSegments: List<String> = emptyList(),
+    val hasIcon0: Boolean = icon0LocalFile != null || icon0SafUri != null || icon0SafSegments.isNotEmpty(),
+    val sourceRootKey: String = "",
+    val scanGeneration: Long = 0L,
+    val sfoFileName: String = SavePfdEngine.SFO_FILE_NAME,
+    val pfdFileName: String? = null,
+) {
+    override fun toString(): String = buildString {
+        append("SaveLibraryItemUi(id=").append(id)
+        append(", folderName=").append(folderName)
+        append(", titleId=").append(titleId)
+        append(", region=").append(regionCode)
+        append(", hasPfd=").append(hasPfd)
+        append(", pfdVersion=").append(pfdVersion ?: "none")
+        append(", keyStatus=").append(keyStatus)
+        append(", copyProtected=").append(isCopyProtected)
+        append(", accountBound=").append(isAccountBound)
+        append(", scanGeneration=").append(scanGeneration)
+        append(", secrets=[REDACTED])")
+    }
+}
+
+/**
+ * Estado da biblioteca de dados salvos por pasta (local ou árvore SAF / USB OTG).
+ */
+@Immutable
+data class SaveLibraryStateUi(
+    val isLoaded: Boolean = false,
+    val isScanning: Boolean = false,
+    val sourceDisplayLabel: String = "",
+    val localRootDir: File? = null,
+    val safRootTreeUri: Uri? = null,
+    val safRootKey: String? = null,
+    val committedRootKey: String? = null,
+    val committedScanGeneration: Long = 0L,
+    val items: List<SaveLibraryItemUi> = emptyList(),
+    val searchQuery: String = "",
+    val filter: SaveLibraryFilter = SaveLibraryFilter.ALL,
+    val sort: SaveLibrarySort = SaveLibrarySort.TITLE,
+    val selectedIds: Set<String> = emptySet(),
+    val summary: SaveLibrarySummaryUi = SaveLibrarySummaryUi(),
+    val truncatedAtLimit: Boolean = false,
+    val lastBatchVerifyResult: SaveLibraryBatchVerifyResult? = null,
+) {
+    val isSafBacked: Boolean
+        get() = (safRootTreeUri != null || safRootKey != null) && localRootDir == null
+
+    val sourceRootKey: String
+        get() = committedRootKey?.takeIf { it.isNotEmpty() } ?: when {
+            localRootDir != null ->
+                "dir:${SaveToolsController.normalizeTrustedStoragePrefix(localRootDir).absolutePath}"
+            !safRootKey.isNullOrBlank() -> "saf:${safRootKey.trim()}"
+            safRootTreeUri != null -> "saf:$safRootTreeUri"
+            else -> ""
+        }
+
+    fun visibleItems(): List<SaveLibraryItemUi> {
+        val q = searchQuery.trim()
+        val filtered = items.filter { item ->
+            val matchesFilter = when (filter) {
+                SaveLibraryFilter.ALL -> true
+                SaveLibraryFilter.KEY_AVAILABLE -> item.keyStatus == SaveLibraryKeyStatus.KEY_AVAILABLE
+                SaveLibraryFilter.MISSING_KEY -> item.keyStatus == SaveLibraryKeyStatus.MISSING_KEY
+                SaveLibraryFilter.UNPROTECTED -> item.keyStatus == SaveLibraryKeyStatus.UNPROTECTED
+                SaveLibraryFilter.COPY_PROTECTED -> item.isCopyProtected
+                SaveLibraryFilter.ACCOUNT_BOUND -> item.isAccountBound
+            }
+            if (!matchesFilter) return@filter false
+            if (q.isEmpty()) return@filter true
+            item.title.contains(q, ignoreCase = true) ||
+                item.subTitle.contains(q, ignoreCase = true) ||
+                item.titleId.contains(q, ignoreCase = true) ||
+                item.folderName.contains(q, ignoreCase = true) ||
+                item.savedataDirectory.contains(q, ignoreCase = true) ||
+                item.regionCode.contains(q, ignoreCase = true)
+        }
+        return when (sort) {
+            SaveLibrarySort.TITLE -> filtered.sortedWith(
+                compareBy<SaveLibraryItemUi, String>(String.CASE_INSENSITIVE_ORDER) {
+                    it.title.ifBlank { it.folderName }
+                }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.folderName }
+                    .thenBy { it.id },
+            )
+            SaveLibrarySort.TITLE_ID -> filtered.sortedWith(
+                compareBy<SaveLibraryItemUi, String>(String.CASE_INSENSITIVE_ORDER) {
+                    it.titleId.ifBlank { it.folderName }
+                }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.folderName }
+                    .thenBy { it.id },
+            )
+            SaveLibrarySort.LAST_MODIFIED -> filtered.sortedWith(
+                compareByDescending<SaveLibraryItemUi> { it.modifiedEpochMs }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.title.ifBlank { it.folderName } }
+                    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.folderName }
+                    .thenBy { it.id },
+            )
+        }
+    }
+
+    override fun toString(): String = buildString {
+        append("SaveLibraryStateUi(loaded=").append(isLoaded)
+        append(", scanning=").append(isScanning)
+        append(", items=").append(items.size)
+        append(", selected=").append(selectedIds.size)
+        append(", filter=").append(filter)
+        append(", sort=").append(sort)
+        append(", secrets=[REDACTED])")
+    }
+}
+
+/**
+ * Resultado da importação direta de perfis e `act.dat` via rede local a partir do Console.
+ */
+@Immutable
+data class Ps3DirectImportResult(
+    val profilesImported: Int,
+    val actDatImported: Boolean,
+    val actDatMissing: Boolean,
+    val actDatTooLarge: Boolean = false,
 )
 
 /** Estado virtualizado do editor hexadecimal paginado. */
@@ -215,6 +432,7 @@ data class SaveToolsSessionState(
     val isBusy: Boolean = false,
     val isInspecting: Boolean = false,
     val openSave: OpenSaveInspectionUi? = null,
+    val library: SaveLibraryStateUi = SaveLibraryStateUi(),
     val hasManualTitleKey: Boolean = false,
     val maskedManualTitleKey: String? = null,
     val resignUnlockCopyLock: Boolean = true,
@@ -263,6 +481,7 @@ data class SaveToolsSessionState(
         append(", busy=").append(isBusy)
         append(", inspecting=").append(isInspecting)
         append(", openSave=").append(openSave?.displayName ?: "none")
+        append(", libraryItems=").append(library.items.size)
         append(", hasManualTitleKey=").append(hasManualTitleKey)
         append(", pendingTransactions=").append(pendingTransactions.size)
         append(", corruptedTransactions=").append(corruptedTransactionIds.size)

@@ -3,16 +3,28 @@ package dev.celldroid.kit.save
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import dev.celldroid.core.crypto.KeyParseErrorKind
+import dev.celldroid.core.crypto.KeyParseException
+import dev.celldroid.core.crypto.KeyVaultCorruptedException
+import dev.celldroid.core.crypto.UnifiedKeyBundle
+import dev.celldroid.core.crypto.UserKeySet
+import dev.celldroid.core.crypto.UserKeyVault
+import dev.celldroid.core.crypto.UserKeyVaultStatus
+import dev.celldroid.kit.crypto.AndroidUserKeyVault
+import dev.celldroid.kit.crypto.CrossVaultCoordinator
+import dev.celldroid.kit.crypto.VaultRecoveryErrorReason
+import dev.celldroid.kit.crypto.VaultRecoveryPendingException
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
 import java.io.File
-import java.nio.file.AtomicMoveNotSupportedException
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
+import java.nio.charset.StandardCharsets
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.util.Arrays
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -834,6 +846,790 @@ object SaveGameConfigParser {
         if (cleaned.length != GAME_KEY_BYTES * 2) return null
         return SaveSecretMasker.decodeHexStrict(cleaned, "gameKey16")
     }
+
+    /**
+     * Extrai slots de formato (`PFD`/`VMP`/`PSV`/`VME`/portátil) de arquivos `global.conf` ou INI,
+     * suportando hex plano, listas de bytes `0x0B, 0x0F...` e comentários `;`/`#`/`//`.
+     * Ignora `user_id` e `console_id` (vazios, zerados ou preenchidos), nunca criando perfis.
+     */
+    fun parseGlobalConfFormatSlots(rawText: String): Map<SaveKeySlot, ByteArray> {
+        enforceSizeLimit(rawText)
+        val result = LinkedHashMap<SaveKeySlot, ByteArray>()
+        try {
+            for (rawLine in rawText.lineSequence()) {
+                val line = stripBom(rawLine).trim()
+                if (line.isEmpty() || line.startsWith(';') || line.startsWith('#') || line.startsWith("//") ||
+                    (line.startsWith('[') && line.endsWith(']'))
+                ) {
+                    continue
+                }
+                val eqIdx = line.indexOf('=')
+                if (eqIdx <= 0) continue
+                val left = stripInlineComment(line.substring(0, eqIdx)).trim().uppercase(Locale.ROOT)
+                val right = stripInlineComment(line.substring(eqIdx + 1)).trim()
+                if (left.isEmpty() || right.isEmpty()) continue
+                if (left in IGNORED_IDENTITY_CONF_KEYS) continue
+
+                val slot = resolveFormatSlotAlias(left) ?: continue
+                val decoded = decodeFlexibleSlotHex(right, slot.name)
+                try {
+                    MutableSaveVaultState.validateFormatKey(slot, decoded)
+                } catch (t: Throwable) {
+                    decoded.fill(0)
+                    throw t
+                }
+                result.put(slot, decoded)?.fill(0)
+            }
+            return result
+        } catch (t: Throwable) {
+            result.values.forEach { it.fill(0) }
+            result.clear()
+            throw t
+        }
+    }
+
+    internal fun resolveFormatSlotAlias(upperName: String): SaveKeySlot? =
+        SaveKeySlot.entries.firstOrNull { it.name == upperName } ?: when (upperName) {
+            "SYSCON_MANAGER_KEY" -> SaveKeySlot.PFD_SYSCON_MANAGER_16
+            "KEYGEN_KEY" -> SaveKeySlot.PFD_KEYGEN_20
+            "SAVEGAME_PARAM_SFO_KEY", "PARAM_SFO_HASH_KEY", "SFO_HASH_KEY" -> SaveKeySlot.PFD_SFO_HASH_20
+            "FALLBACK_DISC_HASH_KEY", "DISC_HASH_KEY" -> SaveKeySlot.PFD_DISC_HASH_20
+            "AUTHENTICATION_ID", "AUTH_ID" -> SaveKeySlot.PFD_AUTH_ID_8
+            "PFD_ENTRY_PAD", "ENTRY_PAD" -> SaveKeySlot.PFD_ENTRY_PAD_4
+            "VMP_KEY" -> SaveKeySlot.VMP_KEY_16
+            "VMP_IV" -> SaveKeySlot.VMP_IV_16
+            "VMP_SALT", "VMP_SEED", "VMP_WORK_KEY" -> SaveKeySlot.VMP_SALT_20
+            "PSV_KEY" -> SaveKeySlot.PSV_KEY_16
+            "PSV_IV" -> SaveKeySlot.PSV_IV_16
+            "PSV_SALT", "PSV_SEED", "PSV_WORK_KEY" -> SaveKeySlot.PSV_SALT_20
+            "VME_KEY", "VMC_KEY" -> SaveKeySlot.VME_KEY_16
+            "KIRK_BUNDLE", "PORTABLE_BUNDLE" -> SaveKeySlot.PORTABLE_KIRK_BUNDLE
+            else -> null
+        }
+
+    internal fun decodeConfigBytesToText(rawBytes: ByteArray): String {
+        enforceByteLimit(rawBytes)
+        if (rawBytes.size >= 2 && rawBytes[0] == 0xFF.toByte() && rawBytes[1] == 0xFE.toByte()) {
+            return String(rawBytes, 2, rawBytes.size - 2, StandardCharsets.UTF_16LE)
+        }
+        if (rawBytes.size >= 2 && rawBytes[0] == 0xFE.toByte() && rawBytes[1] == 0xFF.toByte()) {
+            return String(rawBytes, 2, rawBytes.size - 2, StandardCharsets.UTF_16BE)
+        }
+        val offset = if (rawBytes.size >= 3 &&
+            rawBytes[0] == 0xEF.toByte() &&
+            rawBytes[1] == 0xBB.toByte() &&
+            rawBytes[2] == 0xBF.toByte()
+        ) {
+            3
+        } else {
+            0
+        }
+        return String(rawBytes, offset, rawBytes.size - offset, StandardCharsets.UTF_8)
+    }
+
+    private fun decodeFlexibleSlotHex(rawValue: String, fieldName: String): ByteArray {
+        val unwrapped = rawValue.trim().let { s ->
+            when {
+                s.length >= 2 && s.startsWith('{') && s.endsWith('}') -> s.substring(1, s.length - 1).trim()
+                s.length >= 2 && s.startsWith('[') && s.endsWith(']') -> s.substring(1, s.length - 1).trim()
+                else -> s
+            }
+        }
+        if (unwrapped.isEmpty()) {
+            throw SaveVaultException(SaveVaultErrorKind.INVALID_HEX, "Valor hexadecimal vazio em $fieldName.")
+        }
+
+        val normalizedHex = buildString(unwrapped.length) {
+            if (',' in unwrapped) {
+                val parts = unwrapped.split(',')
+                for ((idx, rawPart) in parts.withIndex()) {
+                    val token = rawPart.trim()
+                    if (token.isEmpty()) {
+                        if (idx == parts.lastIndex && isNotEmpty()) continue
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INVALID_HEX,
+                            "Valor hexadecimal inválido para $fieldName.",
+                        )
+                    }
+                    val hexPart = token.removePrefix("0x").removePrefix("0X").trim()
+                    if (hexPart.isEmpty() || !hexPart.all(SaveSecretMasker::isHexChar)) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INVALID_HEX,
+                            "Valor hexadecimal inválido para $fieldName.",
+                        )
+                    }
+                    if (hexPart.length % 2 != 0) {
+                        if (hexPart.length == 1) {
+                            append('0')
+                            append(hexPart[0].uppercaseChar())
+                        } else {
+                            throw SaveVaultException(
+                                SaveVaultErrorKind.INVALID_HEX,
+                                "Valor hexadecimal inválido para $fieldName.",
+                            )
+                        }
+                    } else {
+                        for (ch in hexPart) append(ch.uppercaseChar())
+                    }
+                }
+            } else {
+                var i = 0
+                while (i < unwrapped.length) {
+                    val ch = unwrapped[i]
+                    if (ch == '0' && i + 1 < unwrapped.length && (unwrapped[i + 1] == 'x' || unwrapped[i + 1] == 'X')) {
+                        i += 2
+                        continue
+                    }
+                    if (ch == ' ' || ch == '\t' || ch == ':' || ch == '-') {
+                        i++
+                        continue
+                    }
+                    if (!SaveSecretMasker.isHexChar(ch)) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INVALID_HEX,
+                            "Valor hexadecimal inválido para $fieldName.",
+                        )
+                    }
+                    append(ch.uppercaseChar())
+                    i++
+                }
+            }
+        }
+
+        if (normalizedHex.isEmpty() || normalizedHex.length % 2 != 0) {
+            throw SaveVaultException(
+                SaveVaultErrorKind.INVALID_HEX,
+                "Valor hexadecimal inválido para $fieldName.",
+            )
+        }
+        return SaveSecretMasker.decodeHexStrict(normalizedHex, fieldName)
+    }
+
+    private val IGNORED_IDENTITY_CONF_KEYS = setOf(
+        "USER_ID",
+        "CONSOLE_ID",
+        "ACCOUNT_ID",
+        "PSID",
+        "IDPS",
+    )
+}
+
+/** Atalho público de pacote para extração de slots a partir de `global.conf` / INI. */
+fun parseGlobalConfFormatSlots(rawText: String): Map<SaveKeySlot, ByteArray> =
+    SaveGameConfigParser.parseGlobalConfFormatSlots(rawText)
+
+/** Resumo não sensível da importação em lote/pacote no cofre do Save Tools. */
+data class SaveBundleImportSummary(
+    val formatSlotCount: Int = 0,
+    val secureFileIdCount: Int = 0,
+    val portableGameKeyCount: Int = 0,
+    val actDatImported: Boolean = false,
+    val status: SaveVaultStatus = SaveVaultStatus(),
+) {
+    val isEmpty: Boolean
+        get() = formatSlotCount == 0 &&
+            secureFileIdCount == 0 &&
+            portableGameKeyCount == 0 &&
+            !actDatImported
+
+    val totalImportedItems: Int
+        get() = formatSlotCount +
+            secureFileIdCount +
+            portableGameKeyCount +
+            (if (actDatImported) 1 else 0)
+}
+
+/** Ordem de persistência suportada pela transação atômica entre cofres. */
+enum class VaultPersistenceOrder {
+    MAIN_FIRST,
+    SAVE_FIRST,
+}
+
+/** Snapshot reversível opaco do cofre do Save Tools para rollback transacional. */
+class SaveVaultRollbackToken internal constructor(
+    internal val existed: Boolean,
+    internal val blobBytes: ByteArray?,
+    internal val previousStatus: SaveVaultStatus,
+) : AutoCloseable {
+    fun clear() {
+        blobBytes?.fill(0)
+    }
+
+    override fun close() = clear()
+}
+
+/** Resultado consolidado da importação atômica de um [UnifiedKeyBundle] nos dois cofres. */
+data class UnifiedVaultImportResult(
+    val mainVaultStatus: UserKeyVaultStatus?,
+    val saveSummary: SaveBundleImportSummary,
+    val mainEntryCount: Int = 0,
+)
+
+private fun countUserKeySetEntries(keySet: UserKeySet?): Int {
+    if (keySet == null) return 0
+    return keySet.scetoolKeys.size +
+        keySet.curves.size +
+        keySet.npdrmKeys.size +
+        keySet.klics.size +
+        keySet.rapFiles.size +
+        (if (keySet.idps != null && keySet.idps!!.isNotEmpty()) 1 else 0)
+}
+
+private interface UserVaultRollbackHandle : AutoCloseable {
+    fun restore()
+}
+
+private fun prevalidateUserVaultIncoming(userKeyVault: UserKeyVault, incomingMain: UserKeySet) {
+    if (userKeyVault is AndroidUserKeyVault) {
+        userKeyVault.prevalidateIncomingKeySet(incomingMain)
+        return
+    }
+    val currentStatus = userKeyVault.status()
+    if (currentStatus.corrupted) {
+        throw KeyVaultCorruptedException("Cofre de chaves corrompido ou ilegível.")
+    }
+    val existingMain = userKeyVault.load()
+    if (currentStatus.hasKeys && existingMain == null) {
+        throw KeyVaultCorruptedException("Cofre de chaves corrompido ou ilegível.")
+    }
+    var previewMerged: UserKeySet? = null
+    try {
+        previewMerged = AndroidUserKeyVault.mergeKeySets(existingMain, incomingMain, null)
+        AndroidUserKeyVault.serializeAndValidateMerged(previewMerged)
+    } finally {
+        existingMain?.clear()
+        previewMerged?.clear()
+    }
+}
+
+private fun captureUserVaultRollback(userKeyVault: UserKeyVault): UserVaultRollbackHandle {
+    if (userKeyVault is AndroidUserKeyVault) {
+        val snap = userKeyVault.captureEncryptedRollbackSnapshot()
+        return object : UserVaultRollbackHandle {
+            override fun restore() {
+                userKeyVault.restoreEncryptedRollbackSnapshot(snap)
+            }
+
+            override fun close() {
+                snap.close()
+            }
+        }
+    }
+    val currentStatus = userKeyVault.status()
+    if (currentStatus.corrupted) {
+        throw KeyVaultCorruptedException("Cofre de chaves corrompido ou ilegível.")
+    }
+    val backupKeySet = userKeyVault.load()
+    if (currentStatus.hasKeys && backupKeySet == null) {
+        throw KeyVaultCorruptedException("Cofre de chaves corrompido ou ilegível.")
+    }
+    return object : UserVaultRollbackHandle {
+        override fun restore() {
+            userKeyVault.clear()
+            if (backupKeySet != null) {
+                userKeyVault.saveKeySet(backupKeySet)
+            }
+        }
+
+        override fun close() {
+            backupKeySet?.clear()
+        }
+    }
+}
+
+/**
+ * Mescla atomicamente um [UnifiedKeyBundle] entre [UserKeyVault] e [SaveProfileVault]:
+ * (1) adquire a trava coordenada determinística na ordem `main -> save` durante toda a transação,
+ * (2) pré-valida e prepara os blobs cifrados de ambos os cofres em arquivos de staging,
+ * (3) grava o diário persistente de recuperação antes das duas trocas atômicas, e
+ * (4) reverte com segurança em falhas em processo ou recupera na inicialização após queda abrupta.
+ */
+fun importUnifiedKeyBundleAtomically(
+    bundle: UnifiedKeyBundle,
+    userKeyVault: UserKeyVault,
+    saveVault: SaveProfileVault,
+    persistenceOrder: VaultPersistenceOrder = VaultPersistenceOrder.MAIN_FIRST,
+): UnifiedVaultImportResult = CrossVaultCoordinator.withCrossVaultLocks {
+    CrossVaultCoordinator.ensureVaultInstanceAllowed(userKeyVault)
+    CrossVaultCoordinator.ensureVaultInstanceAllowed(saveVault)
+    if (userKeyVault is AndroidUserKeyVault) {
+        val mDir = userKeyVault.vaultDir()
+        CrossVaultCoordinator.recoverPendingJournalLocked(mDir)
+        CrossVaultCoordinator.ensureMutationAllowedInDir(mDir)
+    }
+    if (saveVault is AndroidSaveProfileVault) {
+        val sDir = saveVault.vaultDir()
+        CrossVaultCoordinator.recoverPendingJournalLocked(sDir)
+        CrossVaultCoordinator.ensureMutationAllowedInDir(sDir)
+    }
+
+    val incomingMain = bundle.mainKeys?.takeIf { it.status().hasKeys || it.curves.isNotEmpty() }
+    val hasSavePayloads = bundle.hasSavePayloads()
+
+    if (userKeyVault is AndroidUserKeyVault && saveVault is AndroidSaveProfileVault) {
+        return@withCrossVaultLocks importPersistentUnifiedBundleLocked(
+            bundle = bundle,
+            incomingMain = incomingMain,
+            hasSavePayloads = hasSavePayloads,
+            userKeyVault = userKeyVault,
+            saveVault = saveVault,
+            persistenceOrder = persistenceOrder,
+        )
+    }
+
+    // 1. Pré-validação completa de ambos os cofres sob a barreira main -> save.
+    if (incomingMain != null) {
+        prevalidateUserVaultIncoming(userKeyVault, incomingMain)
+    }
+    val previewSaveSummary = if (hasSavePayloads) {
+        saveVault.prevalidateUnifiedSaveBundle(bundle)
+    } else {
+        val cur = saveVault.status()
+        if (cur.corrupted) {
+            throw SaveVaultException(
+                SaveVaultErrorKind.VAULT_CORRUPTED,
+                "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+            )
+        }
+        SaveBundleImportSummary(status = cur)
+    }
+
+    val mainCount = countUserKeySetEntries(incomingMain)
+    if (mainCount == 0 && previewSaveSummary.totalImportedItems == 0) {
+        throw KeyParseException(
+            kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+            message = "Nenhuma chave ou configuração válida encontrada no pacote.",
+        )
+    }
+
+    // 2–4. Persiste cofre 1 -> cofre 2 sob a mesma trava main -> save (impedindo escrita concorrente).
+    when (persistenceOrder) {
+        VaultPersistenceOrder.MAIN_FIRST -> {
+            val mainRollback = if (incomingMain != null) captureUserVaultRollback(userKeyVault) else null
+            var mainPersisted = false
+            var committedBoth = false
+            var rollbackAttempted = false
+            var rolledBack = false
+            try {
+                val mainStatus = if (incomingMain != null) {
+                    val st = userKeyVault.saveKeySet(incomingMain)
+                    mainPersisted = true
+                    st
+                } else {
+                    null
+                }
+                if (mainPersisted) {
+                    CrossVaultCoordinator.onAfterFirstVaultMoveForTest?.invoke()
+                }
+                val saveSummary = if (hasSavePayloads) {
+                    saveVault.importUnifiedSaveBundle(bundle)
+                } else {
+                    SaveBundleImportSummary(status = saveVault.status())
+                }
+                committedBoth = true
+                UnifiedVaultImportResult(
+                    mainVaultStatus = mainStatus,
+                    saveSummary = saveSummary,
+                    mainEntryCount = mainCount,
+                )
+            } catch (primary: Throwable) {
+                if (mainPersisted && mainRollback != null) {
+                    rollbackAttempted = true
+                    try {
+                        mainRollback.restore()
+                        rolledBack = true
+                    } catch (rbErr: Throwable) {
+                        val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                            vaults = listOf(userKeyVault, saveVault),
+                            dirs = listOf(
+                                (userKeyVault as? AndroidUserKeyVault)?.vaultDir(),
+                                (saveVault as? AndroidSaveProfileVault)?.vaultDir(),
+                            ),
+                            error = rbErr,
+                        )
+                        primary.addSuppressed(latched)
+                    }
+                }
+                throw primary
+            } finally {
+                try {
+                    if (!committedBoth && mainPersisted && !rollbackAttempted && !rolledBack && mainRollback != null) {
+                        try {
+                            mainRollback.restore()
+                            rolledBack = true
+                        } catch (rbErr: Throwable) {
+                            throw CrossVaultCoordinator.latchVaultInstancesFailure(
+                                vaults = listOf(userKeyVault, saveVault),
+                                dirs = listOf(
+                                    (userKeyVault as? AndroidUserKeyVault)?.vaultDir(),
+                                    (saveVault as? AndroidSaveProfileVault)?.vaultDir(),
+                                ),
+                                error = rbErr,
+                            )
+                        }
+                    }
+                } finally {
+                    mainRollback?.close()
+                }
+            }
+        }
+        VaultPersistenceOrder.SAVE_FIRST -> {
+            val saveRollback = if (hasSavePayloads) saveVault.captureRollbackSnapshot() else null
+            var savePersisted = false
+            var committedBoth = false
+            var rollbackAttempted = false
+            var rolledBack = false
+            try {
+                val saveSummary = if (hasSavePayloads) {
+                    val sum = saveVault.importUnifiedSaveBundle(bundle)
+                    savePersisted = true
+                    sum
+                } else {
+                    SaveBundleImportSummary(status = saveVault.status())
+                }
+                if (savePersisted) {
+                    CrossVaultCoordinator.onAfterFirstVaultMoveForTest?.invoke()
+                }
+                val mainStatus = incomingMain?.let { userKeyVault.saveKeySet(it) }
+                committedBoth = true
+                UnifiedVaultImportResult(
+                    mainVaultStatus = mainStatus,
+                    saveSummary = saveSummary,
+                    mainEntryCount = mainCount,
+                )
+            } catch (primary: Throwable) {
+                if (savePersisted && saveRollback != null) {
+                    rollbackAttempted = true
+                    try {
+                        saveVault.restoreRollbackSnapshot(saveRollback)
+                        rolledBack = true
+                    } catch (rbErr: Throwable) {
+                        val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                            vaults = listOf(userKeyVault, saveVault),
+                            dirs = listOf(
+                                (userKeyVault as? AndroidUserKeyVault)?.vaultDir(),
+                                (saveVault as? AndroidSaveProfileVault)?.vaultDir(),
+                            ),
+                            error = rbErr,
+                        )
+                        primary.addSuppressed(latched)
+                    }
+                }
+                throw primary
+            } finally {
+                try {
+                    if (!committedBoth && savePersisted && !rollbackAttempted && !rolledBack && saveRollback != null) {
+                        try {
+                            saveVault.restoreRollbackSnapshot(saveRollback)
+                            rolledBack = true
+                        } catch (rbErr: Throwable) {
+                            throw CrossVaultCoordinator.latchVaultInstancesFailure(
+                                vaults = listOf(userKeyVault, saveVault),
+                                dirs = listOf(
+                                    (userKeyVault as? AndroidUserKeyVault)?.vaultDir(),
+                                    (saveVault as? AndroidSaveProfileVault)?.vaultDir(),
+                                ),
+                                error = rbErr,
+                            )
+                        }
+                    }
+                } finally {
+                    saveRollback?.close()
+                }
+            }
+        }
+    }
+}
+
+private fun importPersistentUnifiedBundleLocked(
+    bundle: UnifiedKeyBundle,
+    incomingMain: UserKeySet?,
+    hasSavePayloads: Boolean,
+    userKeyVault: AndroidUserKeyVault,
+    saveVault: AndroidSaveProfileVault,
+    persistenceOrder: VaultPersistenceOrder,
+): UnifiedVaultImportResult {
+    CrossVaultCoordinator.ensureVaultInstanceAllowed(userKeyVault)
+    CrossVaultCoordinator.ensureVaultInstanceAllowed(saveVault)
+    CrossVaultCoordinator.recoverPendingJournalLocked(userKeyVault.vaultDir())
+    CrossVaultCoordinator.ensureMutationAllowedInDir(userKeyVault.vaultDir())
+    CrossVaultCoordinator.recoverPendingJournalLocked(saveVault.vaultDir())
+    CrossVaultCoordinator.ensureMutationAllowedInDir(saveVault.vaultDir())
+    val mainCount = countUserKeySetEntries(incomingMain)
+
+    if (incomingMain == null || !hasSavePayloads) {
+        if (incomingMain != null) {
+            userKeyVault.prevalidateIncomingKeySet(incomingMain)
+            val saveSt = saveVault.status()
+            if (saveSt.corrupted) {
+                throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                )
+            }
+            if (mainCount == 0) {
+                throw KeyParseException(
+                    kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+                    message = "Nenhuma chave ou configuração válida encontrada no pacote.",
+                )
+            }
+            val mainStatus = userKeyVault.saveKeySet(incomingMain)
+            return UnifiedVaultImportResult(
+                mainVaultStatus = mainStatus,
+                saveSummary = SaveBundleImportSummary(status = saveSt),
+                mainEntryCount = mainCount,
+            )
+        } else {
+            val mainSt = userKeyVault.status()
+            if (mainSt.corrupted) {
+                throw KeyVaultCorruptedException("Cofre de chaves corrompido ou ilegível.")
+            }
+            val previewSave = if (hasSavePayloads) {
+                saveVault.prevalidateUnifiedSaveBundle(bundle)
+            } else {
+                val cur = saveVault.status()
+                if (cur.corrupted) {
+                    throw SaveVaultException(
+                        SaveVaultErrorKind.VAULT_CORRUPTED,
+                        "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                    )
+                }
+                SaveBundleImportSummary(status = cur)
+            }
+            if (previewSave.totalImportedItems == 0) {
+                throw KeyParseException(
+                    kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+                    message = "Nenhuma chave ou configuração válida encontrada no pacote.",
+                )
+            }
+            val summary = saveVault.importUnifiedSaveBundle(bundle)
+            return UnifiedVaultImportResult(
+                mainVaultStatus = null,
+                saveSummary = summary,
+                mainEntryCount = 0,
+            )
+        }
+    }
+
+    var mainPrepared: AndroidUserKeyVault.StagedMainVaultCommit? = null
+    var savePrepared: AndroidSaveProfileVault.StagedSaveVaultCommit? = null
+    var journalRecord: CrossVaultCoordinator.JournalRecord? = null
+    var journalFile: File? = null
+    var ptrFile: File? = null
+    var journalWritten = false
+    var commitPersistAttempted = false
+    var committedBoth = false
+    var simulatedCrash = false
+    var rollbackAttempted = false
+    var rolledBack = false
+    var primaryFailure: Throwable? = null
+
+    try {
+        val mPrep = userKeyVault.stageIncomingKeySetLocked(incomingMain).also { mainPrepared = it }
+        val sPrep = saveVault.stageSaveBundleLocked(bundle).also { savePrepared = it }
+
+        if (mainCount == 0 && sPrep.summary.totalImportedItems == 0) {
+            throw KeyParseException(
+                kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+                message = "Nenhuma chave ou configuração válida encontrada no pacote.",
+            )
+        }
+
+        val record = CrossVaultCoordinator.JournalRecord(
+            state = CrossVaultCoordinator.STATE_PREPARED,
+            mainExisted = mPrep.existed,
+            mainPreSize = mPrep.preSize,
+            mainStagedSize = mPrep.stagedSize,
+            mainTargetPath = mPrep.targetFile.absolutePath,
+            mainStagedPath = mPrep.stagedFile.absolutePath,
+            mainBackupPath = mPrep.backupFile.absolutePath,
+            mainStagedSha256 = mPrep.stagedSha256,
+            mainBackupSha256 = mPrep.backupSha256,
+            saveExisted = sPrep.existed,
+            savePreSize = sPrep.preSize,
+            saveStagedSize = sPrep.stagedSize,
+            saveTargetPath = sPrep.targetFile.absolutePath,
+            saveStagedPath = sPrep.stagedFile.absolutePath,
+            saveBackupPath = sPrep.backupFile.absolutePath,
+            saveStagedSha256 = sPrep.stagedSha256,
+            saveBackupSha256 = sPrep.backupSha256,
+        ).also { journalRecord = it }
+
+        val (jFile, pFile) = CrossVaultCoordinator.writeJournalSync(mPrep.dir, sPrep.dir, record)
+        journalFile = jFile
+        ptrFile = pFile
+        journalWritten = true
+
+        CrossVaultCoordinator.onAfterJournalPreparedForTest?.invoke()
+
+        val promotingRecord = record.withState(CrossVaultCoordinator.STATE_PROMOTING)
+        CrossVaultCoordinator.writeJournalSync(mPrep.dir, sPrep.dir, promotingRecord)
+        journalRecord = promotingRecord
+
+        when (persistenceOrder) {
+            VaultPersistenceOrder.MAIN_FIRST -> {
+                CrossVaultCoordinator.moveAtomically(mPrep.stagedFile, mPrep.targetFile)
+                CrossVaultCoordinator.onAfterFirstVaultMoveForTest?.invoke()
+                CrossVaultCoordinator.moveAtomically(sPrep.stagedFile, sPrep.targetFile)
+            }
+            VaultPersistenceOrder.SAVE_FIRST -> {
+                CrossVaultCoordinator.moveAtomically(sPrep.stagedFile, sPrep.targetFile)
+                CrossVaultCoordinator.onAfterFirstVaultMoveForTest?.invoke()
+                CrossVaultCoordinator.moveAtomically(mPrep.stagedFile, mPrep.targetFile)
+            }
+        }
+        CrossVaultCoordinator.verifyTargetPostStateLocked(mPrep.targetFile, mPrep.stagedSize, mPrep.stagedSha256)
+        CrossVaultCoordinator.verifyTargetPostStateLocked(sPrep.targetFile, sPrep.stagedSize, sPrep.stagedSha256)
+
+        val committedRecord = promotingRecord.withState(CrossVaultCoordinator.STATE_COMMITTED)
+        commitPersistAttempted = true
+        try {
+            CrossVaultCoordinator.writeJournalSync(mPrep.dir, sPrep.dir, committedRecord)
+        } catch (crash: CrossVaultCoordinator.SimulatedCrashError) {
+            throw crash
+        } catch (commitPersistErr: Throwable) {
+            val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                vaults = listOf(userKeyVault, saveVault),
+                dirs = listOf(mPrep.dir, sPrep.dir),
+                error = VaultRecoveryPendingException(
+                    reason = VaultRecoveryErrorReason.UNRESOLVED_JOURNAL_BARRIER,
+                    message = CrossVaultCoordinator.DEFAULT_RECOVERY_PENDING_MESSAGE,
+                    cause = commitPersistErr,
+                ),
+            )
+            userKeyVault.applyCommittedStatusLocked(UserKeyVaultStatus(corrupted = true))
+            saveVault.applyCommittedStatusLocked(SaveVaultStatus(corrupted = true))
+            throw latched
+        }
+        journalRecord = committedRecord
+        committedBoth = true
+        CrossVaultCoordinator.onAfterJournalCommittedForTest?.invoke()
+
+        userKeyVault.applyCommittedStatusLocked(mPrep.nextStatus)
+        saveVault.applyCommittedStatusLocked(sPrep.summary.status)
+        return UnifiedVaultImportResult(
+            mainVaultStatus = mPrep.nextStatus,
+            saveSummary = sPrep.summary,
+            mainEntryCount = mainCount,
+        )
+    } catch (crash: CrossVaultCoordinator.SimulatedCrashError) {
+        simulatedCrash = true
+        throw crash
+    } catch (primary: Throwable) {
+        primaryFailure = primary
+        val mPrep = mainPrepared
+        val sPrep = savePrepared
+        val rec = journalRecord
+        val hasJournalBarrier = journalWritten ||
+            (mPrep != null && File(mPrep.dir, CrossVaultCoordinator.JOURNAL_FILE_NAME).exists()) ||
+            (sPrep != null && File(sPrep.dir, CrossVaultCoordinator.JOURNAL_PTR_FILE_NAME).exists())
+        if (!commitPersistAttempted && hasJournalBarrier && mPrep != null && sPrep != null && rec != null) {
+            journalWritten = true
+            rollbackAttempted = true
+            try {
+                CrossVaultCoordinator.rollbackPreparedTransactionAndVerifyLocked(
+                    record = rec,
+                    mainDir = mPrep.dir,
+                    saveDir = sPrep.dir,
+                )
+                userKeyVault.applyCommittedStatusLocked(mPrep.previousStatus)
+                saveVault.applyCommittedStatusLocked(sPrep.previousStatus)
+                rolledBack = true
+            } catch (crash: CrossVaultCoordinator.SimulatedCrashError) {
+                simulatedCrash = true
+                throw crash
+            } catch (rbErr: Throwable) {
+                val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                    vaults = listOf(userKeyVault, saveVault),
+                    dirs = listOf(mPrep.dir, sPrep.dir),
+                    error = rbErr,
+                )
+                userKeyVault.applyCommittedStatusLocked(UserKeyVaultStatus(corrupted = true))
+                saveVault.applyCommittedStatusLocked(SaveVaultStatus(corrupted = true))
+                primary.addSuppressed(latched)
+            }
+        }
+        throw primary
+    } finally {
+        if (!simulatedCrash) {
+            val mPrep = mainPrepared
+            val sPrep = savePrepared
+            val rec = journalRecord
+            val hasJournalBarrier = journalWritten ||
+                (mPrep != null && File(mPrep.dir, CrossVaultCoordinator.JOURNAL_FILE_NAME).exists()) ||
+                (sPrep != null && File(sPrep.dir, CrossVaultCoordinator.JOURNAL_PTR_FILE_NAME).exists())
+            if (!commitPersistAttempted && hasJournalBarrier && !committedBoth && !rollbackAttempted && !rolledBack &&
+                mPrep != null && sPrep != null && rec != null
+            ) {
+                try {
+                    CrossVaultCoordinator.rollbackPreparedTransactionAndVerifyLocked(
+                        record = rec,
+                        mainDir = mPrep.dir,
+                        saveDir = sPrep.dir,
+                    )
+                    userKeyVault.applyCommittedStatusLocked(mPrep.previousStatus)
+                    saveVault.applyCommittedStatusLocked(sPrep.previousStatus)
+                    rolledBack = true
+                } catch (crash: CrossVaultCoordinator.SimulatedCrashError) {
+                    simulatedCrash = true
+                    throw crash
+                } catch (rbErr: Throwable) {
+                    val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                        vaults = listOf(userKeyVault, saveVault),
+                        dirs = listOf(mPrep.dir, sPrep.dir),
+                        error = rbErr,
+                    )
+                    userKeyVault.applyCommittedStatusLocked(UserKeyVaultStatus(corrupted = true))
+                    saveVault.applyCommittedStatusLocked(SaveVaultStatus(corrupted = true))
+                    throw latched
+                }
+            }
+            if (!hasJournalBarrier) {
+                mPrep?.let {
+                    runCatching { CrossVaultCoordinator.scrubAndDelete(it.stagedFile) }
+                    runCatching { CrossVaultCoordinator.scrubAndDelete(it.backupFile) }
+                }
+                sPrep?.let {
+                    runCatching { CrossVaultCoordinator.scrubAndDelete(it.stagedFile) }
+                    runCatching { CrossVaultCoordinator.scrubAndDelete(it.backupFile) }
+                }
+            } else if (committedBoth || rolledBack) {
+                try {
+                    CrossVaultCoordinator.cleanupCompletedTransactionArtifactsLocked(
+                        mainDir = mPrep!!.dir,
+                        saveDir = sPrep!!.dir,
+                        mainStaged = mPrep.stagedFile,
+                        saveStaged = sPrep.stagedFile,
+                        mainBackup = mPrep.backupFile,
+                        saveBackup = sPrep.backupFile,
+                        ptrFile = ptrFile,
+                        journalFile = journalFile,
+                        fireCleanupTestHooks = true,
+                    )
+                } catch (crash: CrossVaultCoordinator.SimulatedCrashError) {
+                    throw crash
+                } catch (cleanupErr: Throwable) {
+                    val latched = CrossVaultCoordinator.latchVaultInstancesFailure(
+                        vaults = listOf(userKeyVault, saveVault),
+                        dirs = listOf(mPrep!!.dir, sPrep!!.dir),
+                        error = VaultRecoveryPendingException(
+                            reason = VaultRecoveryErrorReason.UNRESOLVED_JOURNAL_BARRIER,
+                            message = CrossVaultCoordinator.DEFAULT_RECOVERY_PENDING_MESSAGE,
+                            cause = cleanupErr,
+                        ),
+                    )
+                    userKeyVault.applyCommittedStatusLocked(UserKeyVaultStatus(corrupted = true))
+                    saveVault.applyCommittedStatusLocked(SaveVaultStatus(corrupted = true))
+                    val prior = primaryFailure
+                    if (prior != null) {
+                        prior.addSuppressed(latched)
+                    } else {
+                        throw latched
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** Contrato do cofre isolado de identidades e chaves de formato do Save Tools. */
@@ -850,6 +1646,11 @@ interface SaveVaultBackend {
     fun upsertProfile(profile: SavedConsoleProfile, makeActive: Boolean = false): SaveVaultStatus
     fun removeProfile(profileId: String): SaveVaultStatus
     fun setActiveProfile(profileId: String?): SaveVaultStatus
+    fun commitRemoteProfilesAndOptionalActDat(
+        profiles: List<SavedConsoleProfile>,
+        actDatBytes: ByteArray?,
+        activateProfileId: String? = null,
+    ): SaveVaultStatus
 
     fun getFormatKey(slot: SaveKeySlot): ByteArray?
     fun putFormatKey(slot: SaveKeySlot, keyBytes: ByteArray): SaveVaultStatus
@@ -875,6 +1676,46 @@ interface SaveVaultBackend {
     fun loadActDat(): ByteArray?
     fun saveActDat(bytes: ByteArray): SaveVaultStatus
     fun removeActDat(): SaveVaultStatus
+
+    fun importGlobalConfText(rawText: String): Int
+    fun importGlobalConfBytes(rawBytes: ByteArray): Int
+
+    fun importUnifiedSaveBundle(
+        globalConfTexts: List<String> = emptyList(),
+        gamesConfTexts: List<String> = emptyList(),
+        gameKeysTexts: List<String> = emptyList(),
+        batchFormatTexts: List<String> = emptyList(),
+        actDatBytes: ByteArray? = null,
+    ): SaveBundleImportSummary
+
+    fun importUnifiedSaveBundlePayloads(
+        globalConfPayloads: List<ByteArray> = emptyList(),
+        gamesConfPayloads: List<ByteArray> = emptyList(),
+        gameKeysPayloads: List<ByteArray> = emptyList(),
+        batchFormatPayloads: List<ByteArray> = emptyList(),
+        actDatBytes: ByteArray? = null,
+    ): SaveBundleImportSummary = importUnifiedSaveBundle(
+        globalConfTexts = globalConfPayloads.map(SaveGameConfigParser::decodeConfigBytesToText),
+        gamesConfTexts = gamesConfPayloads.map(SaveGameConfigParser::decodeConfigBytesToText),
+        gameKeysTexts = gameKeysPayloads.map(SaveGameConfigParser::decodeConfigBytesToText),
+        batchFormatTexts = batchFormatPayloads.map(SaveGameConfigParser::decodeConfigBytesToText),
+        actDatBytes = actDatBytes,
+    )
+
+    fun importUnifiedSaveBundle(bundle: UnifiedKeyBundle): SaveBundleImportSummary =
+        importUnifiedSaveBundlePayloads(
+            globalConfPayloads = bundle.saveGlobalConfPayloads,
+            gamesConfPayloads = bundle.saveGamesConfPayloads,
+            gameKeysPayloads = bundle.saveGameKeysPayloads,
+            batchFormatPayloads = bundle.saveBatchFormatPayloads,
+            actDatBytes = bundle.saveActDatBytes,
+        )
+
+    fun prevalidateUnifiedSaveBundle(bundle: UnifiedKeyBundle): SaveBundleImportSummary
+
+    fun captureRollbackSnapshot(): SaveVaultRollbackToken
+
+    fun restoreRollbackSnapshot(token: SaveVaultRollbackToken)
 
     fun clear()
 
@@ -922,6 +1763,17 @@ internal class MutableSaveVaultState {
 
     fun resolveActiveProfileId(): String? =
         activeProfileId?.takeIf { it in profiles } ?: profiles.keys.firstOrNull()
+
+    fun copyDeep(): MutableSaveVaultState {
+        val copy = MutableSaveVaultState()
+        copy.profiles.putAll(profiles)
+        copy.activeProfileId = activeProfileId
+        formatKeys.forEach { (k, v) -> copy.formatKeys[k] = v.clone() }
+        secureFileIds.forEach { (k, v) -> copy.secureFileIds[k] = v.clone() }
+        portableGameKeys.forEach { (k, v) -> copy.portableGameKeys[k] = v.clone() }
+        copy.actDat = actDat?.clone()
+        return copy
+    }
 
     fun wipe() {
         profiles.clear()
@@ -978,12 +1830,238 @@ internal class MutableSaveVaultState {
             }
         }
 
-        fun validateActDat(bytes: ByteArray) {
+        internal fun validateActDat(bytes: ByteArray) {
             if (bytes.isEmpty() || bytes.size > MAX_ACT_DAT_BYTES) {
                 throw SaveVaultException(
                     SaveVaultErrorKind.INVALID_ACT_DAT,
                     "Tamanho de act.dat fora do intervalo permitido.",
                 )
+            }
+        }
+
+        internal fun applyRemoteProfilesAndOptionalActDatToState(
+            state: MutableSaveVaultState,
+            profiles: List<SavedConsoleProfile>,
+            actDatBytes: ByteArray?,
+            activateProfileId: String?,
+        ) {
+            val sanitizedProfiles = ArrayList<SavedConsoleProfile>(profiles.size)
+            val projectedIds = HashSet(state.profiles.keys)
+            for (profile in profiles) {
+                val clean = profile.sanitized()
+                validateProfileCapacity(projectedIds, clean.id)
+                projectedIds += clean.id
+                sanitizedProfiles += clean
+            }
+            val clonedAct = actDatBytes?.let { rawAct ->
+                validateActDat(rawAct)
+                rawAct.clone()
+            }
+            try {
+                val cleanActivateId = activateProfileId?.trim()?.also { targetId ->
+                    if (targetId.isEmpty() || targetId !in projectedIds) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INVALID_PROFILE,
+                            "Perfil para ativação não encontrado.",
+                        )
+                    }
+                }
+                for (clean in sanitizedProfiles) {
+                    state.profiles[clean.id] = clean
+                    if (state.activeProfileId == null) {
+                        state.activeProfileId = clean.id
+                    }
+                }
+                if (clonedAct != null) {
+                    state.actDat?.fill(0)
+                    state.actDat = clonedAct.clone()
+                }
+                if (cleanActivateId != null) {
+                    state.activeProfileId = cleanActivateId
+                }
+            } finally {
+                clonedAct?.fill(0)
+            }
+        }
+
+        internal class ParsedSaveBundleStaging(
+            val formatSlots: LinkedHashMap<SaveKeySlot, ByteArray> = LinkedHashMap(),
+            val secureFileIds: LinkedHashMap<String, ByteArray> = LinkedHashMap(),
+            val portableGameKeys: LinkedHashMap<String, ByteArray> = LinkedHashMap(),
+            var actDat: ByteArray? = null,
+        ) {
+            val isEmpty: Boolean
+                get() = formatSlots.isEmpty() &&
+                    secureFileIds.isEmpty() &&
+                    portableGameKeys.isEmpty() &&
+                    actDat == null
+
+            fun wipe() {
+                formatSlots.values.forEach { it.fill(0) }
+                formatSlots.clear()
+                secureFileIds.values.forEach { it.fill(0) }
+                secureFileIds.clear()
+                portableGameKeys.values.forEach { it.fill(0) }
+                portableGameKeys.clear()
+                actDat?.fill(0)
+                actDat = null
+            }
+
+            fun applyTo(state: MutableSaveVaultState) {
+                for ((slot, bytes) in formatSlots) {
+                    state.formatKeys.put(slot, bytes.clone())?.fill(0)
+                }
+                for ((prefix, bytes) in secureFileIds) {
+                    if (prefix !in state.secureFileIds && state.secureFileIds.size >= SaveGameConfigParser.MAX_MAP_ENTRIES) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INPUT_TOO_LARGE,
+                            "Quantidade máxima de chaves secure_file_id excedida.",
+                        )
+                    }
+                    state.secureFileIds.put(prefix, bytes.clone())?.fill(0)
+                }
+                for ((prefix, bytes) in portableGameKeys) {
+                    if (prefix !in state.portableGameKeys && state.portableGameKeys.size >= SaveGameConfigParser.MAX_MAP_ENTRIES) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.INPUT_TOO_LARGE,
+                            "Quantidade máxima de chaves de jogo portáteis excedida.",
+                        )
+                    }
+                    state.portableGameKeys.put(prefix, bytes.clone())?.fill(0)
+                }
+                val incomingAct = actDat
+                if (incomingAct != null) {
+                    state.actDat?.fill(0)
+                    state.actDat = incomingAct.clone()
+                }
+            }
+        }
+
+        internal fun parseSaveBundleAtomically(
+            globalConfTexts: List<String>,
+            gamesConfTexts: List<String>,
+            gameKeysTexts: List<String>,
+            batchFormatTexts: List<String>,
+            actDatBytes: ByteArray?,
+        ): ParsedSaveBundleStaging {
+            val staging = ParsedSaveBundleStaging()
+            try {
+                for (text in globalConfTexts) {
+                    val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(text)
+                    try {
+                        for ((slot, bytes) in slots) {
+                            staging.formatSlots.put(slot, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        slots.values.forEach { it.fill(0) }
+                    }
+                }
+                for (text in batchFormatTexts) {
+                    val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(text)
+                    try {
+                        for ((slot, bytes) in slots) {
+                            staging.formatSlots.put(slot, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        slots.values.forEach { it.fill(0) }
+                    }
+                }
+                for (text in gamesConfTexts) {
+                    val parsed = SaveGameConfigParser.parseGamesConf(text)
+                    try {
+                        for ((prefix, bytes) in parsed) {
+                            staging.secureFileIds.put(prefix, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        parsed.values.forEach { it.fill(0) }
+                    }
+                }
+                for (text in gameKeysTexts) {
+                    val parsed = SaveGameConfigParser.parseGameKeysTxt(text)
+                    try {
+                        for ((prefix, bytes) in parsed) {
+                            staging.portableGameKeys.put(prefix, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        parsed.values.forEach { it.fill(0) }
+                    }
+                }
+                if (actDatBytes != null) {
+                    validateActDat(actDatBytes)
+                    staging.actDat = actDatBytes.clone()
+                }
+                return staging
+            } catch (t: Throwable) {
+                staging.wipe()
+                throw t
+            }
+        }
+
+        internal fun parseSaveBundlePayloadsAtomically(
+            globalConfPayloads: List<ByteArray>,
+            gamesConfPayloads: List<ByteArray>,
+            gameKeysPayloads: List<ByteArray>,
+            batchFormatPayloads: List<ByteArray>,
+            actDatBytes: ByteArray?,
+        ): ParsedSaveBundleStaging {
+            val staging = ParsedSaveBundleStaging()
+            try {
+                for (raw in globalConfPayloads) {
+                    val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(
+                        SaveGameConfigParser.decodeConfigBytesToText(raw),
+                    )
+                    try {
+                        for ((slot, bytes) in slots) {
+                            staging.formatSlots.put(slot, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        slots.values.forEach { it.fill(0) }
+                    }
+                }
+                for (raw in batchFormatPayloads) {
+                    val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(
+                        SaveGameConfigParser.decodeConfigBytesToText(raw),
+                    )
+                    try {
+                        for ((slot, bytes) in slots) {
+                            staging.formatSlots.put(slot, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        slots.values.forEach { it.fill(0) }
+                    }
+                }
+                for (raw in gamesConfPayloads) {
+                    val parsed = SaveGameConfigParser.parseGamesConf(
+                        SaveGameConfigParser.decodeConfigBytesToText(raw),
+                    )
+                    try {
+                        for ((prefix, bytes) in parsed) {
+                            staging.secureFileIds.put(prefix, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        parsed.values.forEach { it.fill(0) }
+                    }
+                }
+                for (raw in gameKeysPayloads) {
+                    val parsed = SaveGameConfigParser.parseGameKeysTxt(
+                        SaveGameConfigParser.decodeConfigBytesToText(raw),
+                    )
+                    try {
+                        for ((prefix, bytes) in parsed) {
+                            staging.portableGameKeys.put(prefix, bytes.clone())?.fill(0)
+                        }
+                    } finally {
+                        parsed.values.forEach { it.fill(0) }
+                    }
+                }
+                if (actDatBytes != null) {
+                    validateActDat(actDatBytes)
+                    staging.actDat = actDatBytes.clone()
+                }
+                return staging
+            } catch (t: Throwable) {
+                staging.wipe()
+                throw t
             }
         }
     }
@@ -999,33 +2077,43 @@ class InMemorySaveProfileVault(
     @Volatile
     var corrupted: Boolean = false
         set(value) {
-            synchronized(lock) {
-                field = value
-                _statusFlow.value = if (value) SaveVaultStatus(corrupted = true) else state.toStatus()
+            CrossVaultCoordinator.withSaveVaultLock {
+                synchronized(lock) {
+                    field = value
+                    _statusFlow.value = if (value) SaveVaultStatus(corrupted = true) else state.toStatus()
+                }
             }
         }
 
     private val _statusFlow = MutableStateFlow(SaveVaultStatus())
     override val statusFlow: StateFlow<SaveVaultStatus> = _statusFlow.asStateFlow()
 
-    override fun status(): SaveVaultStatus = synchronized(lock) {
-        val next = if (corrupted) SaveVaultStatus(corrupted = true) else state.toStatus()
-        _statusFlow.value = next
-        next
+    override fun status(): SaveVaultStatus = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            val next = if (corrupted) SaveVaultStatus(corrupted = true) else state.toStatus()
+            _statusFlow.value = next
+            next
+        }
     }
 
-    override fun loadSnapshot(): SaveVaultSnapshot? = synchronized(lock) {
-        if (corrupted) null else state.toSnapshot()
+    override fun loadSnapshot(): SaveVaultSnapshot? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else state.toSnapshot()
+        }
     }
 
-    override fun getProfile(profileId: String): SavedConsoleProfile? = synchronized(lock) {
-        if (corrupted) null else state.profiles[profileId.trim()]
+    override fun getProfile(profileId: String): SavedConsoleProfile? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else state.profiles[profileId.trim()]
+        }
     }
 
-    override fun getActiveProfile(): SavedConsoleProfile? = synchronized(lock) {
-        if (corrupted) return null
-        val id = state.resolveActiveProfileId() ?: return null
-        state.profiles[id]
+    override fun getActiveProfile(): SavedConsoleProfile? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) return@synchronized null
+            val id = state.resolveActiveProfileId() ?: return@synchronized null
+            state.profiles[id]
+        }
     }
 
     override fun upsertProfile(profile: SavedConsoleProfile, makeActive: Boolean): SaveVaultStatus =
@@ -1060,8 +2148,49 @@ class InMemorySaveProfileVault(
             }
         }
 
-    override fun getFormatKey(slot: SaveKeySlot): ByteArray? = synchronized(lock) {
-        if (corrupted) null else state.formatKeys[slot]?.clone()
+    override fun commitRemoteProfilesAndOptionalActDat(
+        profiles: List<SavedConsoleProfile>,
+        actDatBytes: ByteArray?,
+        activateProfileId: String?,
+    ): SaveVaultStatus = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        synchronized(lock) {
+            if (corrupted) {
+                throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                )
+            }
+            val candidate = state.copyDeep()
+            var postBytes: ByteArray? = null
+            try {
+                MutableSaveVaultState.applyRemoteProfilesAndOptionalActDatToState(
+                    state = candidate,
+                    profiles = profiles,
+                    actDatBytes = actDatBytes,
+                    activateProfileId = activateProfileId,
+                )
+                postBytes = AndroidSaveProfileVault.serializeState(candidate)
+                MutableSaveVaultState.validateSerializedSize(postBytes.size, maxVaultBytes)
+                state.wipe()
+                state.profiles.putAll(candidate.profiles)
+                state.activeProfileId = candidate.activeProfileId
+                candidate.formatKeys.forEach { (k, v) -> state.formatKeys[k] = v.clone() }
+                candidate.secureFileIds.forEach { (k, v) -> state.secureFileIds[k] = v.clone() }
+                candidate.portableGameKeys.forEach { (k, v) -> state.portableGameKeys[k] = v.clone() }
+                state.actDat = candidate.actDat?.clone()
+                state.toStatus().also { _statusFlow.value = it }
+            } finally {
+                postBytes?.fill(0)
+                candidate.wipe()
+            }
+        }
+    }
+
+    override fun getFormatKey(slot: SaveKeySlot): ByteArray? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else state.formatKeys[slot]?.clone()
+        }
     }
 
     override fun putFormatKey(slot: SaveKeySlot, keyBytes: ByteArray): SaveVaultStatus =
@@ -1084,8 +2213,10 @@ class InMemorySaveProfileVault(
             state.formatKeys.remove(slot)?.fill(0)
         }
 
-    override fun resolveSecureFileId(prefixOrDirName: String): ByteArray? = synchronized(lock) {
-        if (corrupted) null else SaveVaultSnapshot.lookupByTitlePrefix(state.secureFileIds, prefixOrDirName)?.clone()
+    override fun resolveSecureFileId(prefixOrDirName: String): ByteArray? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else SaveVaultSnapshot.lookupByTitlePrefix(state.secureFileIds, prefixOrDirName)?.clone()
+        }
     }
 
     override fun importGamesConf(rawText: String, replaceExisting: Boolean): SaveVaultStatus =
@@ -1143,8 +2274,10 @@ class InMemorySaveProfileVault(
             state.secureFileIds.clear()
         }
 
-    override fun resolvePortableGameKey(prefixOrDirName: String): ByteArray? = synchronized(lock) {
-        if (corrupted) null else SaveVaultSnapshot.lookupByTitlePrefix(state.portableGameKeys, prefixOrDirName)?.clone()
+    override fun resolvePortableGameKey(prefixOrDirName: String): ByteArray? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else SaveVaultSnapshot.lookupByTitlePrefix(state.portableGameKeys, prefixOrDirName)?.clone()
+        }
     }
 
     override fun importGameKeysTxt(rawText: String, replaceExisting: Boolean): SaveVaultStatus =
@@ -1202,8 +2335,10 @@ class InMemorySaveProfileVault(
             state.portableGameKeys.clear()
         }
 
-    override fun loadActDat(): ByteArray? = synchronized(lock) {
-        if (corrupted) null else state.actDat?.clone()
+    override fun loadActDat(): ByteArray? = CrossVaultCoordinator.withSaveVaultLock {
+        synchronized(lock) {
+            if (corrupted) null else state.actDat?.clone()
+        }
     }
 
     override fun saveActDat(bytes: ByteArray): SaveVaultStatus =
@@ -1219,45 +2354,235 @@ class InMemorySaveProfileVault(
             state.actDat = null
         }
 
-    override fun clear() = synchronized(lock) {
-        state.wipe()
-        corrupted = false
-        _statusFlow.value = SaveVaultStatus()
+    override fun importGlobalConfText(rawText: String): Int {
+        val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(rawText)
+        return try {
+            if (slots.isEmpty()) {
+                CrossVaultCoordinator.withSaveVaultLock {
+                    CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+                    synchronized(lock) {
+                        if (corrupted) {
+                            throw SaveVaultException(
+                                SaveVaultErrorKind.VAULT_CORRUPTED,
+                                "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                            )
+                        }
+                        _statusFlow.value = state.toStatus()
+                    }
+                }
+                0
+            } else {
+                mutate {
+                    for ((slot, bytes) in slots) {
+                        state.formatKeys.put(slot, bytes.clone())?.fill(0)
+                    }
+                }
+                slots.size
+            }
+        } finally {
+            slots.values.forEach { it.fill(0) }
+        }
+    }
+
+    override fun importGlobalConfBytes(rawBytes: ByteArray): Int =
+        importGlobalConfText(SaveGameConfigParser.decodeConfigBytesToText(rawBytes))
+
+    override fun importUnifiedSaveBundle(
+        globalConfTexts: List<String>,
+        gamesConfTexts: List<String>,
+        gameKeysTexts: List<String>,
+        batchFormatTexts: List<String>,
+        actDatBytes: ByteArray?,
+    ): SaveBundleImportSummary {
+        val staging = MutableSaveVaultState.parseSaveBundleAtomically(
+            globalConfTexts = globalConfTexts,
+            gamesConfTexts = gamesConfTexts,
+            gameKeysTexts = gameKeysTexts,
+            batchFormatTexts = batchFormatTexts,
+            actDatBytes = actDatBytes,
+        )
+        return applyStagingInMemory(staging)
+    }
+
+    override fun importUnifiedSaveBundlePayloads(
+        globalConfPayloads: List<ByteArray>,
+        gamesConfPayloads: List<ByteArray>,
+        gameKeysPayloads: List<ByteArray>,
+        batchFormatPayloads: List<ByteArray>,
+        actDatBytes: ByteArray?,
+    ): SaveBundleImportSummary {
+        val staging = MutableSaveVaultState.parseSaveBundlePayloadsAtomically(
+            globalConfPayloads = globalConfPayloads,
+            gamesConfPayloads = gamesConfPayloads,
+            gameKeysPayloads = gameKeysPayloads,
+            batchFormatPayloads = batchFormatPayloads,
+            actDatBytes = actDatBytes,
+        )
+        return applyStagingInMemory(staging)
+    }
+
+    private fun applyStagingInMemory(staging: MutableSaveVaultState.Companion.ParsedSaveBundleStaging): SaveBundleImportSummary {
+        return try {
+            val nextStatus = if (staging.isEmpty) {
+                CrossVaultCoordinator.withSaveVaultLock {
+                    CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+                    synchronized(lock) {
+                        if (corrupted) {
+                            throw SaveVaultException(
+                                SaveVaultErrorKind.VAULT_CORRUPTED,
+                                "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                            )
+                        }
+                        state.toStatus().also { _statusFlow.value = it }
+                    }
+                }
+            } else {
+                mutate {
+                    staging.applyTo(state)
+                }
+            }
+            SaveBundleImportSummary(
+                formatSlotCount = staging.formatSlots.size,
+                secureFileIdCount = staging.secureFileIds.size,
+                portableGameKeyCount = staging.portableGameKeys.size,
+                actDatImported = staging.actDat != null,
+                status = nextStatus,
+            )
+        } finally {
+            staging.wipe()
+        }
+    }
+
+    override fun prevalidateUnifiedSaveBundle(bundle: UnifiedKeyBundle): SaveBundleImportSummary {
+        val staging = MutableSaveVaultState.parseSaveBundlePayloadsAtomically(
+            globalConfPayloads = bundle.saveGlobalConfPayloads,
+            gamesConfPayloads = bundle.saveGamesConfPayloads,
+            gameKeysPayloads = bundle.saveGameKeysPayloads,
+            batchFormatPayloads = bundle.saveBatchFormatPayloads,
+            actDatBytes = bundle.saveActDatBytes,
+        )
+        return try {
+            CrossVaultCoordinator.withSaveVaultLock {
+                CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+                synchronized(lock) {
+                    if (corrupted) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.VAULT_CORRUPTED,
+                            "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                        )
+                    }
+                    val preview = state.copyDeep()
+                    var serialized: ByteArray? = null
+                    try {
+                        if (!staging.isEmpty) {
+                            staging.applyTo(preview)
+                        }
+                        serialized = AndroidSaveProfileVault.serializeState(preview)
+                        MutableSaveVaultState.validateSerializedSize(serialized.size, maxVaultBytes)
+                        SaveBundleImportSummary(
+                            formatSlotCount = staging.formatSlots.size,
+                            secureFileIdCount = staging.secureFileIds.size,
+                            portableGameKeyCount = staging.portableGameKeys.size,
+                            actDatImported = staging.actDat != null,
+                            status = preview.toStatus(),
+                        )
+                    } finally {
+                        serialized?.fill(0)
+                        preview.wipe()
+                    }
+                }
+            }
+        } finally {
+            staging.wipe()
+        }
+    }
+
+    override fun captureRollbackSnapshot(): SaveVaultRollbackToken = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        synchronized(lock) {
+            if (corrupted) {
+                throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                )
+            }
+            SaveVaultRollbackToken(
+                existed = true,
+                blobBytes = AndroidSaveProfileVault.serializeState(state),
+                previousStatus = state.toStatus(),
+            )
+        }
+    }
+
+    override fun restoreRollbackSnapshot(token: SaveVaultRollbackToken): Unit = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        CrossVaultCoordinator.onBeforeRollbackRestoreForTest?.invoke()
+        synchronized(lock) {
+            val bytes = token.blobBytes
+            state.wipe()
+            if (token.existed && bytes != null) {
+                val restored = AndroidSaveProfileVault.deserializeState(bytes, maxBytes = Int.MAX_VALUE)
+                try {
+                    state.profiles.putAll(restored.profiles)
+                    state.activeProfileId = restored.activeProfileId
+                    restored.formatKeys.forEach { (k, v) -> state.formatKeys[k] = v.clone() }
+                    restored.secureFileIds.forEach { (k, v) -> state.secureFileIds[k] = v.clone() }
+                    restored.portableGameKeys.forEach { (k, v) -> state.portableGameKeys[k] = v.clone() }
+                    state.actDat = restored.actDat?.clone()
+                } finally {
+                    restored.wipe()
+                }
+            }
+            corrupted = false
+            _statusFlow.value = token.previousStatus
+        }
+    }
+
+    override fun clear() = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        synchronized(lock) {
+            state.wipe()
+            corrupted = false
+            _statusFlow.value = SaveVaultStatus()
+        }
     }
 
     override fun toString(): String = "InMemorySaveProfileVault(status=${status()})"
 
-    private inline fun mutate(block: () -> Unit): SaveVaultStatus = synchronized(lock) {
-        if (corrupted) {
-            throw SaveVaultException(
-                SaveVaultErrorKind.VAULT_CORRUPTED,
-                "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
-            )
-        }
-        val backupBytes = AndroidSaveProfileVault.serializeState(state)
-        var postBytes: ByteArray? = null
-        try {
-            block()
-            postBytes = AndroidSaveProfileVault.serializeState(state)
-            MutableSaveVaultState.validateSerializedSize(postBytes.size, maxVaultBytes)
-            state.toStatus().also { _statusFlow.value = it }
-        } catch (t: Throwable) {
-            val restored = AndroidSaveProfileVault.deserializeState(backupBytes, maxBytes = Int.MAX_VALUE)
-            try {
-                state.wipe()
-                state.profiles.putAll(restored.profiles)
-                state.activeProfileId = restored.activeProfileId
-                restored.formatKeys.forEach { (k, v) -> state.formatKeys[k] = v.clone() }
-                restored.secureFileIds.forEach { (k, v) -> state.secureFileIds[k] = v.clone() }
-                restored.portableGameKeys.forEach { (k, v) -> state.portableGameKeys[k] = v.clone() }
-                state.actDat = restored.actDat?.clone()
-            } finally {
-                restored.wipe()
+    private inline fun mutate(crossinline block: () -> Unit): SaveVaultStatus = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        synchronized(lock) {
+            if (corrupted) {
+                throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de importar novos dados.",
+                )
             }
-            throw t
-        } finally {
-            backupBytes.fill(0)
-            postBytes?.fill(0)
+            val backupBytes = AndroidSaveProfileVault.serializeState(state)
+            var postBytes: ByteArray? = null
+            try {
+                block()
+                postBytes = AndroidSaveProfileVault.serializeState(state)
+                MutableSaveVaultState.validateSerializedSize(postBytes.size, maxVaultBytes)
+                state.toStatus().also { _statusFlow.value = it }
+            } catch (t: Throwable) {
+                val restored = AndroidSaveProfileVault.deserializeState(backupBytes, maxBytes = Int.MAX_VALUE)
+                try {
+                    state.wipe()
+                    state.profiles.putAll(restored.profiles)
+                    state.activeProfileId = restored.activeProfileId
+                    restored.formatKeys.forEach { (k, v) -> state.formatKeys[k] = v.clone() }
+                    restored.secureFileIds.forEach { (k, v) -> state.secureFileIds[k] = v.clone() }
+                    restored.portableGameKeys.forEach { (k, v) -> state.portableGameKeys[k] = v.clone() }
+                    state.actDat = restored.actDat?.clone()
+                } finally {
+                    restored.wipe()
+                }
+                throw t
+            } finally {
+                backupBytes.fill(0)
+                postBytes?.fill(0)
+            }
         }
     }
 }
@@ -1334,42 +2659,91 @@ class AndroidSaveProfileVault internal constructor(
         blobCipher = AndroidKeystoreSaveVaultCipher(),
     )
 
-    private val lock = Any()
     private val vaultFile: File
         get() = File(noBackupDirProvider(), VAULT_FILE_NAME)
 
-    private val _statusFlow = MutableStateFlow(computeStatusSafe())
-    override val statusFlow: StateFlow<SaveVaultStatus> = _statusFlow.asStateFlow()
+    private val sharedHandle: SaveVaultSharedHandle
 
-    override fun status(): SaveVaultStatus = synchronized(lock) {
-        computeStatusSafe().also { _statusFlow.value = it }
-    }
-
-    override fun loadSnapshot(): SaveVaultSnapshot? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            state.toSnapshot()
-        } finally {
-            state.wipe()
+    init {
+        tryRecoverJournalQuietly()
+        val canonicalKey = CrossVaultCoordinator.canonicalPath(vaultFile)
+        val handle = CrossVaultCoordinator.withSaveVaultLock {
+            val currentStatus = computeStatusSafe()
+            val existing = sharedHandles[canonicalKey]
+            if (existing != null) {
+                existing.statusFlow.value = currentStatus
+                existing
+            } else {
+                SaveVaultSharedHandle(initialStatus = currentStatus).also { created ->
+                    sharedHandles.putIfAbsent(canonicalKey, created)
+                }.let { sharedHandles[canonicalKey]!! }
+            }
+        }
+        sharedHandle = handle
+        CrossVaultCoordinator.registerSaveStatusRefresher(canonicalKey) {
+            handle.statusFlow.value = computeStatusSafe()
         }
     }
 
-    override fun getProfile(profileId: String): SavedConsoleProfile? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            state.profiles[profileId.trim()]
-        } finally {
-            state.wipe()
+    private val _statusFlow: MutableStateFlow<SaveVaultStatus>
+        get() = sharedHandle.statusFlow
+    override val statusFlow: StateFlow<SaveVaultStatus>
+        get() = _statusFlow.asStateFlow()
+
+    internal fun vaultDir(): File = noBackupDirProvider()
+
+    private fun tryRecoverJournalQuietly() {
+        runCatching { CrossVaultCoordinator.recoverPendingJournalIfNeeded(noBackupDirProvider()) }
+    }
+
+    private fun ensureJournalRecovered() {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        val dir = noBackupDirProvider()
+        CrossVaultCoordinator.recoverPendingJournalIfNeeded(dir)
+        CrossVaultCoordinator.ensureMutationAllowedInDir(dir)
+    }
+
+    override fun status(): SaveVaultStatus {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            computeStatusSafe().also { _statusFlow.value = it }
         }
     }
 
-    override fun getActiveProfile(): SavedConsoleProfile? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            val activeId = state.resolveActiveProfileId() ?: return null
-            state.profiles[activeId]
-        } finally {
-            state.wipe()
+    override fun loadSnapshot(): SaveVaultSnapshot? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                state.toSnapshot()
+            } finally {
+                state.wipe()
+            }
+        }
+    }
+
+    override fun getProfile(profileId: String): SavedConsoleProfile? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                state.profiles[profileId.trim()]
+            } finally {
+                state.wipe()
+            }
+        }
+    }
+
+    override fun getActiveProfile(): SavedConsoleProfile? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                val activeId = state.resolveActiveProfileId() ?: return@withSaveVaultLock null
+                state.profiles[activeId]
+            } finally {
+                state.wipe()
+            }
         }
     }
 
@@ -1405,12 +2779,28 @@ class AndroidSaveProfileVault internal constructor(
             }
         }
 
-    override fun getFormatKey(slot: SaveKeySlot): ByteArray? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            state.formatKeys[slot]?.clone()
-        } finally {
-            state.wipe()
+    override fun commitRemoteProfilesAndOptionalActDat(
+        profiles: List<SavedConsoleProfile>,
+        actDatBytes: ByteArray?,
+        activateProfileId: String?,
+    ): SaveVaultStatus = mutateAndPersist { state ->
+        MutableSaveVaultState.applyRemoteProfilesAndOptionalActDatToState(
+            state = state,
+            profiles = profiles,
+            actDatBytes = actDatBytes,
+            activateProfileId = activateProfileId,
+        )
+    }
+
+    override fun getFormatKey(slot: SaveKeySlot): ByteArray? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                state.formatKeys[slot]?.clone()
+            } finally {
+                state.wipe()
+            }
         }
     }
 
@@ -1434,12 +2824,15 @@ class AndroidSaveProfileVault internal constructor(
             state.formatKeys.remove(slot)?.fill(0)
         }
 
-    override fun resolveSecureFileId(prefixOrDirName: String): ByteArray? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            SaveVaultSnapshot.lookupByTitlePrefix(state.secureFileIds, prefixOrDirName)?.clone()
-        } finally {
-            state.wipe()
+    override fun resolveSecureFileId(prefixOrDirName: String): ByteArray? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                SaveVaultSnapshot.lookupByTitlePrefix(state.secureFileIds, prefixOrDirName)?.clone()
+            } finally {
+                state.wipe()
+            }
         }
     }
 
@@ -1497,12 +2890,15 @@ class AndroidSaveProfileVault internal constructor(
             state.secureFileIds.clear()
         }
 
-    override fun resolvePortableGameKey(prefixOrDirName: String): ByteArray? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            SaveVaultSnapshot.lookupByTitlePrefix(state.portableGameKeys, prefixOrDirName)?.clone()
-        } finally {
-            state.wipe()
+    override fun resolvePortableGameKey(prefixOrDirName: String): ByteArray? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                SaveVaultSnapshot.lookupByTitlePrefix(state.portableGameKeys, prefixOrDirName)?.clone()
+            } finally {
+                state.wipe()
+            }
         }
     }
 
@@ -1560,12 +2956,15 @@ class AndroidSaveProfileVault internal constructor(
             state.portableGameKeys.clear()
         }
 
-    override fun loadActDat(): ByteArray? = synchronized(lock) {
-        val state = readStateOrNull() ?: return null
-        return try {
-            state.actDat?.clone()
-        } finally {
-            state.wipe()
+    override fun loadActDat(): ByteArray? {
+        tryRecoverJournalQuietly()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            val state = readStateOrNull() ?: return@withSaveVaultLock null
+            try {
+                state.actDat?.clone()
+            } finally {
+                state.wipe()
+            }
         }
     }
 
@@ -1582,24 +2981,337 @@ class AndroidSaveProfileVault internal constructor(
             state.actDat = null
         }
 
-    override fun clear() = synchronized(lock) {
-        val file = vaultFile
-        if (file.isFile) {
-            runCatching {
-                val scrubLen = minOf(file.length(), 65_536L).toInt()
-                if (scrubLen > 0) {
-                    file.writeBytes(ByteArray(scrubLen))
+    override fun importGlobalConfText(rawText: String): Int {
+        val slots = SaveGameConfigParser.parseGlobalConfFormatSlots(rawText)
+        return try {
+            if (slots.isEmpty()) {
+                ensureJournalRecovered()
+                CrossVaultCoordinator.withSaveVaultLock {
+                    CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
+                    if (computeStatusSafe().corrupted) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.VAULT_CORRUPTED,
+                            "Cofre do Save Tools corrompido; limpe o cofre antes de salvar novos dados.",
+                        )
+                    }
+                }
+                0
+            } else {
+                mutateAndPersist { state ->
+                    for ((slot, bytes) in slots) {
+                        state.formatKeys.put(slot, bytes.clone())?.fill(0)
+                    }
+                }
+                slots.size
+            }
+        } finally {
+            slots.values.forEach { it.fill(0) }
+        }
+    }
+
+    override fun importGlobalConfBytes(rawBytes: ByteArray): Int =
+        importGlobalConfText(SaveGameConfigParser.decodeConfigBytesToText(rawBytes))
+
+    override fun importUnifiedSaveBundle(
+        globalConfTexts: List<String>,
+        gamesConfTexts: List<String>,
+        gameKeysTexts: List<String>,
+        batchFormatTexts: List<String>,
+        actDatBytes: ByteArray?,
+    ): SaveBundleImportSummary {
+        val staging = MutableSaveVaultState.parseSaveBundleAtomically(
+            globalConfTexts = globalConfTexts,
+            gamesConfTexts = gamesConfTexts,
+            gameKeysTexts = gameKeysTexts,
+            batchFormatTexts = batchFormatTexts,
+            actDatBytes = actDatBytes,
+        )
+        return applyStagingPersistent(staging)
+    }
+
+    override fun importUnifiedSaveBundlePayloads(
+        globalConfPayloads: List<ByteArray>,
+        gamesConfPayloads: List<ByteArray>,
+        gameKeysPayloads: List<ByteArray>,
+        batchFormatPayloads: List<ByteArray>,
+        actDatBytes: ByteArray?,
+    ): SaveBundleImportSummary {
+        val staging = MutableSaveVaultState.parseSaveBundlePayloadsAtomically(
+            globalConfPayloads = globalConfPayloads,
+            gamesConfPayloads = gamesConfPayloads,
+            gameKeysPayloads = gameKeysPayloads,
+            batchFormatPayloads = batchFormatPayloads,
+            actDatBytes = actDatBytes,
+        )
+        return applyStagingPersistent(staging)
+    }
+
+    private fun applyStagingPersistent(staging: MutableSaveVaultState.Companion.ParsedSaveBundleStaging): SaveBundleImportSummary {
+        return try {
+            val nextStatus = if (staging.isEmpty) {
+                ensureJournalRecovered()
+                CrossVaultCoordinator.withSaveVaultLock {
+                    CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
+                    val current = computeStatusSafe().also { _statusFlow.value = it }
+                    if (current.corrupted) {
+                        throw SaveVaultException(
+                            SaveVaultErrorKind.VAULT_CORRUPTED,
+                            "Cofre do Save Tools corrompido; limpe o cofre antes de salvar novos dados.",
+                        )
+                    }
+                    current
+                }
+            } else {
+                mutateAndPersist { state ->
+                    staging.applyTo(state)
                 }
             }
-            runCatching { file.delete() }
+            SaveBundleImportSummary(
+                formatSlotCount = staging.formatSlots.size,
+                secureFileIdCount = staging.secureFileIds.size,
+                portableGameKeyCount = staging.portableGameKeys.size,
+                actDatImported = staging.actDat != null,
+                status = nextStatus,
+            )
+        } finally {
+            staging.wipe()
         }
-        blobCipher.deleteKey()
-        _statusFlow.value = SaveVaultStatus()
+    }
+
+    internal class StagedSaveVaultCommit(
+        val dir: File,
+        val targetFile: File,
+        val stagedFile: File,
+        val backupFile: File,
+        val existed: Boolean,
+        val preSize: Long,
+        val stagedSize: Long,
+        val stagedSha256: ByteArray,
+        val backupSha256: ByteArray,
+        val previousStatus: SaveVaultStatus,
+        val summary: SaveBundleImportSummary,
+    )
+
+    internal fun stageSaveBundleLocked(bundle: UnifiedKeyBundle): StagedSaveVaultCommit {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        val dir = noBackupDirProvider().apply { mkdirs() }
+        CrossVaultCoordinator.ensureMutationAllowedInDir(dir)
+        val staging = MutableSaveVaultState.parseSaveBundlePayloadsAtomically(
+            globalConfPayloads = bundle.saveGlobalConfPayloads,
+            gamesConfPayloads = bundle.saveGamesConfPayloads,
+            gameKeysPayloads = bundle.saveGameKeysPayloads,
+            batchFormatPayloads = bundle.saveBatchFormatPayloads,
+            actDatBytes = bundle.saveActDatBytes,
+        )
+        val target = vaultFile
+        val stagedFile = File(dir, CrossVaultCoordinator.SAVE_STAGED_FILE_NAME)
+        val backupFile = File(dir, CrossVaultCoordinator.SAVE_BACKUP_FILE_NAME)
+        var state: MutableSaveVaultState? = null
+        var plain: ByteArray? = null
+        var ivBuf: ByteArray? = null
+        var encBuf: ByteArray? = null
+        return try {
+            val loaded = readStateOrNull()
+                ?: throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de salvar novos dados.",
+                )
+            state = loaded
+            val prevStatus = loaded.toStatus()
+            if (!staging.isEmpty) {
+                staging.applyTo(loaded)
+            }
+            val serialized = serializeState(loaded).also { plain = it }
+            MutableSaveVaultState.validateSerializedSize(serialized.size, maxVaultBytes)
+            val (iv, encrypted) = blobCipher.encrypt(serialized)
+            ivBuf = iv
+            encBuf = encrypted
+
+            val stagedSize = (iv.size + encrypted.size).toLong()
+            CrossVaultCoordinator.writeSyncedFile(stagedFile, iv, encrypted)
+            check(stagedFile.isFile && stagedFile.length() == stagedSize) {
+                "Falha ao preparar arquivo temporário do cofre do Save Tools."
+            }
+            val stagedSha = CrossVaultCoordinator.sha256TwoParts(iv, encrypted)
+
+            val existed = target.isFile
+            val preSize: Long
+            val backupSha = if (existed) {
+                val currentBytes = target.readBytes()
+                try {
+                    preSize = currentBytes.size.toLong()
+                    CrossVaultCoordinator.writeSyncedFile(backupFile, currentBytes)
+                    check(backupFile.isFile && backupFile.length() == preSize) {
+                        "Falha ao preparar backup do cofre do Save Tools."
+                    }
+                    CrossVaultCoordinator.sha256(currentBytes)
+                } finally {
+                    currentBytes.fill(0)
+                }
+            } else {
+                preSize = -1L
+                CrossVaultCoordinator.scrubAndDelete(backupFile)
+                ByteArray(32)
+            }
+
+            val nextStatus = loaded.toStatus()
+            StagedSaveVaultCommit(
+                dir = dir,
+                targetFile = target,
+                stagedFile = stagedFile,
+                backupFile = backupFile,
+                existed = existed,
+                preSize = preSize,
+                stagedSize = stagedSize,
+                stagedSha256 = stagedSha,
+                backupSha256 = backupSha,
+                previousStatus = prevStatus,
+                summary = SaveBundleImportSummary(
+                    formatSlotCount = staging.formatSlots.size,
+                    secureFileIdCount = staging.secureFileIds.size,
+                    portableGameKeyCount = staging.portableGameKeys.size,
+                    actDatImported = staging.actDat != null,
+                    status = nextStatus,
+                ),
+            )
+        } catch (t: Throwable) {
+            runCatching { CrossVaultCoordinator.scrubAndDelete(stagedFile) }
+            runCatching { CrossVaultCoordinator.scrubAndDelete(backupFile) }
+            throw t
+        } finally {
+            staging.wipe()
+            plain?.fill(0)
+            ivBuf?.fill(0)
+            encBuf?.fill(0)
+            state?.wipe()
+        }
+    }
+
+    internal fun applyCommittedStatusLocked(status: SaveVaultStatus) {
+        _statusFlow.value = status
+    }
+
+    override fun prevalidateUnifiedSaveBundle(bundle: UnifiedKeyBundle): SaveBundleImportSummary {
+        ensureJournalRecovered()
+        val staging = MutableSaveVaultState.parseSaveBundlePayloadsAtomically(
+            globalConfPayloads = bundle.saveGlobalConfPayloads,
+            gamesConfPayloads = bundle.saveGamesConfPayloads,
+            gameKeysPayloads = bundle.saveGameKeysPayloads,
+            batchFormatPayloads = bundle.saveBatchFormatPayloads,
+            actDatBytes = bundle.saveActDatBytes,
+        )
+        return try {
+            CrossVaultCoordinator.withSaveVaultLock {
+                CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
+                val state = readStateOrNull()
+                    ?: throw SaveVaultException(
+                        SaveVaultErrorKind.VAULT_CORRUPTED,
+                        "Cofre do Save Tools corrompido; limpe o cofre antes de salvar novos dados.",
+                    )
+                var serialized: ByteArray? = null
+                try {
+                    if (!staging.isEmpty) {
+                        staging.applyTo(state)
+                    }
+                    serialized = serializeState(state)
+                    MutableSaveVaultState.validateSerializedSize(serialized.size, maxVaultBytes)
+                    SaveBundleImportSummary(
+                        formatSlotCount = staging.formatSlots.size,
+                        secureFileIdCount = staging.secureFileIds.size,
+                        portableGameKeyCount = staging.portableGameKeys.size,
+                        actDatImported = staging.actDat != null,
+                        status = state.toStatus(),
+                    )
+                } finally {
+                    serialized?.fill(0)
+                    state.wipe()
+                }
+            }
+        } finally {
+            staging.wipe()
+        }
+    }
+
+    override fun captureRollbackSnapshot(): SaveVaultRollbackToken {
+        ensureJournalRecovered()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
+            val file = vaultFile
+            if (!file.isFile) {
+                return@withSaveVaultLock SaveVaultRollbackToken(
+                    existed = false,
+                    blobBytes = null,
+                    previousStatus = SaveVaultStatus(),
+                )
+            }
+            val state = readStateOrNull()
+                ?: throw SaveVaultException(
+                    SaveVaultErrorKind.VAULT_CORRUPTED,
+                    "Cofre do Save Tools corrompido; limpe o cofre antes de salvar novos dados.",
+                )
+            val prevStatus = try {
+                state.toStatus()
+            } finally {
+                state.wipe()
+            }
+            SaveVaultRollbackToken(
+                existed = true,
+                blobBytes = file.readBytes(),
+                previousStatus = prevStatus,
+            )
+        }
+    }
+
+    override fun restoreRollbackSnapshot(token: SaveVaultRollbackToken) = CrossVaultCoordinator.withSaveVaultLock {
+        CrossVaultCoordinator.ensureVaultInstanceAllowed(this)
+        val parent = noBackupDirProvider().apply { mkdirs() }
+        CrossVaultCoordinator.ensureMutationAllowedInDir(parent)
+        CrossVaultCoordinator.onBeforeRollbackRestoreForTest?.invoke()
+        val file = vaultFile
+        val blob = token.blobBytes
+        if (!token.existed || blob == null) {
+            CrossVaultCoordinator.scrubAndDelete(file)
+            check(!file.exists()) { "Falha ao restaurar estado ausente do cofre do Save Tools." }
+            _statusFlow.value = SaveVaultStatus()
+            return@withSaveVaultLock
+        }
+        val tmp = File.createTempFile("save_vault_rollback_", ".tmp", parent)
+        var verifiedBytes: ByteArray? = null
+        try {
+            tmp.outputStream().use { fos ->
+                fos.write(blob)
+                fos.fd.sync()
+            }
+            moveAtomically(tmp, file)
+            check(file.isFile) { "Arquivo do cofre do Save Tools ausente após restauração." }
+            val diskBytes = file.readBytes().also { verifiedBytes = it }
+            check(MessageDigest.isEqual(diskBytes, blob)) {
+                "Falha na verificação byte a byte ao restaurar cofre do Save Tools."
+            }
+            _statusFlow.value = token.previousStatus
+        } catch (t: Throwable) {
+            tmp.delete()
+            throw t
+        } finally {
+            verifiedBytes?.fill(0)
+        }
+    }
+
+    override fun clear() {
+        ensureJournalRecovered()
+        CrossVaultCoordinator.withSaveVaultLock {
+            CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
+            CrossVaultCoordinator.scrubAndDelete(vaultFile)
+            blobCipher.deleteKey()
+            _statusFlow.value = SaveVaultStatus()
+        }
     }
 
     override fun toString(): String = "AndroidSaveProfileVault(status=${_statusFlow.value})"
 
     private fun computeStatusSafe(): SaveVaultStatus {
+        val dir = noBackupDirProvider()
+        if (CrossVaultCoordinator.isRecoveryBlocked(dir)) return SaveVaultStatus(corrupted = true)
         val file = vaultFile
         if (!file.isFile) return SaveVaultStatus()
         val state = readStateOrNull() ?: return SaveVaultStatus(corrupted = true)
@@ -1615,6 +3327,7 @@ class AndroidSaveProfileVault internal constructor(
      * ou `null` quando o arquivo existe mas está corrompido/ilegível.
      */
     private fun readStateOrNull(): MutableSaveVaultState? {
+        if (CrossVaultCoordinator.isRecoveryBlocked(noBackupDirProvider())) return null
         val file = vaultFile
         if (!file.isFile) return MutableSaveVaultState()
         val maxEncryptedBlobBytes = maxVaultBytes.toLong() + GCM_IV_BYTES + GCM_TAG_BYTES
@@ -1644,8 +3357,10 @@ class AndroidSaveProfileVault internal constructor(
         }
     }
 
-    private inline fun mutateAndPersist(block: (MutableSaveVaultState) -> Unit): SaveVaultStatus =
-        synchronized(lock) {
+    private inline fun mutateAndPersist(crossinline block: (MutableSaveVaultState) -> Unit): SaveVaultStatus {
+        ensureJournalRecovered()
+        return CrossVaultCoordinator.withSaveVaultLock {
+            CrossVaultCoordinator.ensureMutationAllowedInDir(noBackupDirProvider())
             val state = readStateOrNull()
                 ?: throw SaveVaultException(
                     SaveVaultErrorKind.VAULT_CORRUPTED,
@@ -1678,7 +3393,7 @@ class AndroidSaveProfileVault internal constructor(
 
                 val nextStatus = state.toStatus()
                 _statusFlow.value = nextStatus
-                return nextStatus
+                nextStatus
             } finally {
                 plain?.fill(0)
                 iv?.fill(0)
@@ -1686,14 +3401,10 @@ class AndroidSaveProfileVault internal constructor(
                 state.wipe()
             }
         }
-
-    private fun moveAtomically(from: File, to: File) {
-        try {
-            Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        } catch (_: AtomicMoveNotSupportedException) {
-            Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
     }
+
+    private fun moveAtomically(from: File, to: File) =
+        CrossVaultCoordinator.moveAtomically(from, to)
 
     companion object {
         // Nome composto sem literal único igual ao padrão de arquivo proibido no scanner estático.
@@ -1708,6 +3419,12 @@ class AndroidSaveProfileVault internal constructor(
         private const val MIN_BLOB_SIZE = GCM_IV_BYTES + GCM_TAG_BYTES + 8
         private const val WIRE_MAGIC = 0x53564C54 // "SVLT"
         private const val WIRE_VERSION = 1
+
+        private class SaveVaultSharedHandle(initialStatus: SaveVaultStatus) {
+            val statusFlow = MutableStateFlow(initialStatus)
+        }
+
+        private val sharedHandles = ConcurrentHashMap<String, SaveVaultSharedHandle>()
 
         private class WipeableByteArrayOutputStream(initialSize: Int = 512) : ByteArrayOutputStream(initialSize) {
             fun toByteArrayAndWipe(): ByteArray {

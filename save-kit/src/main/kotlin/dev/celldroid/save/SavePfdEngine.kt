@@ -8,6 +8,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder.BIG_ENDIAN
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
 import java.security.MessageDigest
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -65,8 +66,18 @@ class PfdKeyMaterial(
     val secureFileIdsByPrefix: Map<String, ByteArray>
         get() = secureIdsMap.mapValues { (_, v) -> v.copyOf() }
 
-    fun resolveSecureFileId(dirName: String, fileName: String? = null): ByteArray? =
-        SavePfdEngine.resolveSecureFileId(dirName, fileName, secureIdsMap)
+    fun resolveSecureFileId(
+        dirName: String,
+        fileName: String? = null,
+        savedataDirectory: String? = null,
+        titleId: String? = null,
+    ): ByteArray? = SavePfdEngine.resolveSecureFileId(
+        folderName = dirName,
+        savedataDirectory = savedataDirectory,
+        titleId = titleId,
+        fileName = fileName,
+        map = secureIdsMap,
+    )
 
     fun clear() {
         sysconBytes.fill(0)
@@ -115,11 +126,21 @@ data class PfdInspection(
     val activeEntries: List<PfdEntryInfo> get() = entries.filter { it.isUsed }
 }
 
+data class PfdHeaderSummary(
+    val version: Int,
+    val capacity: Int,
+    val numReserved: Int,
+    val numUsed: Int,
+    val activeFileNames: List<String>,
+    val protectedFileNames: List<String>,
+)
+
 data class PfdEntryVerification(
     val fileName: String,
     val fileExists: Boolean,
     val sizeMatches: Boolean,
     val hashResults: List<Boolean?>,
+    val isProtected: Boolean = false,
 ) {
     val isSfo: Boolean
         get() = fileName.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)
@@ -129,6 +150,9 @@ data class PfdEntryVerification(
 
     val primaryHashValid: Boolean
         get() = hashResults.firstOrNull() == true
+
+    val hasSkippedProtectedHash: Boolean
+        get() = isProtected && primaryHashResult == null
 
     val allCheckedHashesValid: Boolean
         get() = hashResults.all { it != false }
@@ -149,7 +173,17 @@ data class PfdVerificationReport(
     val invalidBuckets: List<Int>,
     val entryReports: List<PfdEntryVerification>,
     val suspectedUnlockSavedataMutation: Boolean,
-)
+    val skippedProtectedEntries: List<String> = emptyList(),
+) {
+    val hasSkippedProtectedHashes: Boolean
+        get() = skippedProtectedEntries.isNotEmpty() || entryReports.any { it.hasSkippedProtectedHash }
+
+    val isFullyVerified: Boolean
+        get() = isValid &&
+            !suspectedUnlockSavedataMutation &&
+            !hasSkippedProtectedHashes &&
+            entryReports.all { !it.isProtected || it.primaryHashValid }
+}
 
 object SavePfdEngine {
     const val PFD_FILE_NAME = "PARAM.PFD"
@@ -161,6 +195,8 @@ object SavePfdEngine {
     const val ENTRY_BYTES = 272
     const val STREAM_BUFFER_BYTES = 65_536
     const val DEFAULT_MAX_CONF_BYTES = 2 * 1024 * 1024
+    const val MAX_AUX_TREE_DEPTH = 32
+    const val MAX_AUX_ENTRIES = 4096
 
     private const val HEADER_KEY_OFFSET = 0x10
     private const val HEADER_KEY_BYTES = 16
@@ -283,19 +319,150 @@ object SavePfdEngine {
         )
     }
 
+    fun inspectHeaderSummary(pfdFile: File): PfdHeaderSummary = io {
+        val identity = SaveFileIdentity.read(pfdFile)
+        checkSave(identity.sizeBytes == PFD_FILE_BYTES.toLong(), SaveErrorCode.INVALID_FORMAT)
+        Files.newInputStream(pfdFile.toPath(), NOFOLLOW_LINKS).use { input ->
+            inspectHeaderSummary(input, knownFileSize = identity.sizeBytes)
+        }
+    }
+
+    fun inspectHeaderSummary(
+        input: InputStream,
+        knownFileSize: Long? = null,
+    ): PfdHeaderSummary = io {
+        if (knownFileSize != null) {
+            checkSave(knownFileSize == PFD_FILE_BYTES.toLong(), SaveErrorCode.INVALID_FORMAT)
+        }
+        val fixedPrefixLen = HASH_TABLE_OFFSET + 24
+        val fixedPrefix = ByteArray(fixedPrefixLen)
+        readExactOrInvalidFormat(input, fixedPrefix, 0, fixedPrefixLen)
+        var streamPos = fixedPrefixLen
+
+        val prefixBuf = ByteBuffer.wrap(fixedPrefix).order(BIG_ENDIAN)
+        val magic = prefixBuf.getLong(0x00)
+        val versionLong = prefixBuf.getLong(0x08)
+        checkSave(magic == PFD_MAGIC_BE && versionLong in 3L..4L, SaveErrorCode.CORRUPT_HEADER)
+
+        val capLong = prefixBuf.getLong(HASH_TABLE_OFFSET)
+        val resLong = prefixBuf.getLong(HASH_TABLE_OFFSET + 8)
+        val usedLong = prefixBuf.getLong(HASH_TABLE_OFFSET + 16)
+        checkSave(
+            capLong in 1L..256L && resLong in 1L..114L && usedLong in 0L..resLong,
+            SaveErrorCode.CORRUPT_HEADER,
+        )
+        val capacity = capLong.toInt()
+        val numReserved = resLong.toInt()
+        val numUsed = usedLong.toInt()
+        val entryTableOffset = fixedPrefixLen + capacity * 8
+        val sigTableOffset = entryTableOffset + numReserved * ENTRY_BYTES
+        checkSave(sigTableOffset.toLong() + capacity * HASH_BYTES <= PFD_FILE_BYTES, SaveErrorCode.CORRUPT_HEADER)
+
+        val bucketBytes = ByteArray(capacity * 8)
+        readExactOrInvalidFormat(input, bucketBytes, 0, bucketBytes.size)
+        streamPos += bucketBytes.size
+        val bucketBuf = ByteBuffer.wrap(bucketBytes).order(BIG_ENDIAN)
+        val buckets = IntArray(capacity)
+        for (b in 0 until capacity) {
+            val headLong = bucketBuf.getLong(b * 8)
+            checkSave(headLong in 0L..resLong, SaveErrorCode.CORRUPT_HEADER)
+            buckets[b] = headLong.toInt()
+        }
+
+        val activeNames = ArrayList<String>(numUsed)
+        val protectedNames = ArrayList<String>(numUsed)
+        if (numUsed == 0) {
+            checkSave(buckets.all { it == numReserved }, SaveErrorCode.CORRUPT_HEADER)
+        } else {
+            var loadedSlots = 0
+            var entryTableBytes = ByteArray(0)
+            fun ensureSlotLoaded(slot: Int) {
+                if (slot < loadedSlots) return
+                val targetSlots = slot + 1
+                val neededBytes = targetSlots * ENTRY_BYTES
+                if (entryTableBytes.size < neededBytes) {
+                    entryTableBytes = entryTableBytes.copyOf(neededBytes)
+                }
+                val prevBytes = loadedSlots * ENTRY_BYTES
+                readExactOrInvalidFormat(input, entryTableBytes, prevBytes, neededBytes - prevBytes)
+                streamPos += neededBytes - prevBytes
+                loadedSlots = targetSlots
+            }
+
+            val reachable = HashSet<Int>(numUsed * 2)
+            for (b in 0 until capacity) {
+                var cur = buckets[b]
+                while (cur < numReserved) {
+                    checkSave(reachable.add(cur), SaveErrorCode.CORRUPT_HEADER)
+                    ensureSlotLoaded(cur)
+                    val entryPos = cur * ENTRY_BYTES
+                    val nextLong = ByteBuffer.wrap(entryTableBytes, entryPos, 8).order(BIG_ENDIAN).long
+                    checkSave(nextLong in 0L..resLong, SaveErrorCode.CORRUPT_HEADER)
+                    cur = nextLong.toInt()
+                }
+            }
+            checkSave(reachable.size == numUsed, SaveErrorCode.CORRUPT_HEADER)
+
+            for (slot in reachable.sorted()) {
+                val pos = slot * ENTRY_BYTES
+                val rawNameEnd = (0 until ENTRY_FILE_NAME_BYTES)
+                    .firstOrNull { entryTableBytes[pos + ENTRY_FILE_NAME_OFFSET + it] == 0.toByte() }
+                    ?: throw SaveKitException(SaveErrorCode.CORRUPT_HEADER)
+                val name = String(entryTableBytes, pos + ENTRY_FILE_NAME_OFFSET, rawNameEnd, Charsets.US_ASCII)
+                checkSave(name.isNotEmpty() && '/' !in name, SaveErrorCode.CORRUPT_HEADER)
+                SavePathSafety.validateRelative(name)
+                val size = ByteBuffer.wrap(entryTableBytes, pos + ENTRY_FILE_SIZE_OFFSET, 8).order(BIG_ENDIAN).long
+                checkSave(size >= 0L, SaveErrorCode.CORRUPT_HEADER)
+                activeNames += name
+                val isSfo = name.equals(SFO_FILE_NAME, ignoreCase = true)
+                if (!isSfo) {
+                    var hasNonZeroKey = false
+                    for (k in 0 until ENTRY_KEY_BYTES) {
+                        if (entryTableBytes[pos + ENTRY_KEY_OFFSET + k] != 0.toByte()) {
+                            hasNonZeroKey = true
+                            break
+                        }
+                    }
+                    if (hasNonZeroKey) {
+                        protectedNames += name
+                    }
+                }
+            }
+        }
+
+        if (knownFileSize == null) {
+            verifyRemainingStreamExactBytes(input, PFD_FILE_BYTES - streamPos)
+        }
+
+        PfdHeaderSummary(
+            version = versionLong.toInt(),
+            capacity = capacity,
+            numReserved = numReserved,
+            numUsed = numUsed,
+            activeFileNames = activeNames,
+            protectedFileNames = protectedNames,
+        )
+    }
+
     fun verifyDirectory(
         saveDir: File,
         keys: PfdKeyMaterial,
         secureFileId16: ByteArray? = null,
         requireProtectedFileKeys: Boolean = true,
+        savedataDirectory: String? = null,
+        titleId: String? = null,
     ): PfdVerificationReport = io {
         if (secureFileId16 != null) checkSave(secureFileId16.size == 16, SaveErrorCode.INVALID_INPUT)
         val root = SavePathSafety.checked(saveDir)
         checkSave(Files.isDirectory(root, NOFOLLOW_LINKS), SaveErrorCode.INVALID_INPUT)
 
-        val pfdBytes = readBoundedBytes(SavePathSafety.resolve(saveDir, PFD_FILE_NAME), PFD_FILE_BYTES)
+        val pfdFile = findDirectRegularFileCaseAware(saveDir, PFD_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val pfdBytes = readBoundedBytes(pfdFile, PFD_FILE_BYTES)
         checkSave(pfdBytes.size == PFD_FILE_BYTES, SaveErrorCode.INVALID_FORMAT)
         val inspection = inspect(pfdBytes)
+        val effectiveSavedataDir = savedataDirectory?.takeIf { it.isNotBlank() }
+            ?: readSavedataDirectoryHintOrNull(saveDir)
 
         val syscon = keys.sysconManagerKey16
         val keygen = keys.keygenKey20
@@ -350,10 +517,24 @@ object SavePfdEngine {
 
             var suspectedUnlockMutation = false
             val entryReports = mutableListOf<PfdEntryVerification>()
+            val skippedProtected = mutableListOf<String>()
             for (entry in inspection.activeEntries) {
-                val targetFile = SavePathSafety.resolve(saveDir, entry.fileName)
-                if (!Files.isRegularFile(targetFile.toPath(), NOFOLLOW_LINKS)) {
-                    entryReports.add(PfdEntryVerification(entry.fileName, false, false, listOf(false)))
+                val exactCandidate = SavePathSafety.resolve(saveDir, entry.fileName)
+                val targetFile = if (Files.isRegularFile(exactCandidate.toPath(), NOFOLLOW_LINKS)) {
+                    exactCandidate
+                } else {
+                    findDirectRegularFileCaseAware(saveDir, entry.fileName)
+                }
+                if (targetFile == null || !Files.isRegularFile(targetFile.toPath(), NOFOLLOW_LINKS)) {
+                    entryReports.add(
+                        PfdEntryVerification(
+                            fileName = entry.fileName,
+                            fileExists = false,
+                            sizeMatches = false,
+                            hashResults = listOf(false),
+                            isProtected = entry.isProtected,
+                        ),
+                    )
                     continue
                 }
                 val diskSize = SaveFileIdentity.read(targetFile).sizeBytes
@@ -377,7 +558,13 @@ object SavePfdEngine {
                 } else if (entry.isProtected) {
                     val expectedDiskSize = align16(entry.fileSize)
                     val sizeOk = diskSize == expectedDiskSize
-                    val sfid = secureFileId16?.copyOf() ?: keys.resolveSecureFileId(saveDir.name, entry.fileName)
+                    val sfid = secureFileId16?.copyOf()
+                        ?: keys.resolveSecureFileId(
+                            dirName = saveDir.name,
+                            fileName = entry.fileName,
+                            savedataDirectory = effectiveSavedataDir,
+                            titleId = titleId,
+                        )
                     val h0 = if (sfid != null && entryPad != null) {
                         val dhash = deriveProtectedDhashKey(sfid, entryPad)
                         try {
@@ -392,9 +579,18 @@ object SavePfdEngine {
                         if (requireProtectedFileKeys) {
                             throw SaveKitException(SaveErrorCode.MISSING_KEY)
                         }
+                        skippedProtected += entry.fileName
                         null
                     }
-                    entryReports.add(PfdEntryVerification(entry.fileName, true, sizeOk, listOf(h0)))
+                    entryReports.add(
+                        PfdEntryVerification(
+                            fileName = entry.fileName,
+                            fileExists = true,
+                            sizeMatches = sizeOk,
+                            hashResults = listOf(h0),
+                            isProtected = true,
+                        ),
+                    )
                 } else {
                     val sizeOk = diskSize == entry.fileSize
                     val h0 = discHashKey?.let {
@@ -414,6 +610,7 @@ object SavePfdEngine {
                 invalidBuckets = invalidBuckets,
                 entryReports = entryReports,
                 suspectedUnlockSavedataMutation = suspectedUnlockMutation,
+                skippedProtectedEntries = skippedProtected,
             )
         } finally {
             syscon.fill(0)
@@ -436,17 +633,25 @@ object SavePfdEngine {
         secureFileId16: ByteArray? = null,
         progress: SaveProgressListener? = null,
         cancel: SaveCancellationToken = SaveCancellationToken { false },
+        savedataDirectory: String? = null,
+        titleId: String? = null,
     ) = io {
         if (secureFileId16 != null) checkSave(secureFileId16.size == 16, SaveErrorCode.INVALID_INPUT)
         val srcRoot = SavePathSafety.checked(sourceDir)
-        val dstRoot = prepareFreshOutputDirectory(srcRoot, destDir)
-        val pfdBytes = readBoundedBytes(SavePathSafety.resolve(sourceDir, PFD_FILE_NAME), PFD_FILE_BYTES)
+        val sourcePlan = scanSourceDirectoryPlan(sourceDir, cancel)
+        val pfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val pfdBytes = readBoundedBytes(pfdFile, PFD_FILE_BYTES)
         val inspection = inspect(pfdBytes)
+        val effectiveSavedataDir = savedataDirectory?.takeIf { it.isNotBlank() }
+            ?: readSavedataDirectoryHintOrNull(sourceDir)
         val entryTableOffset = HASH_TABLE_OFFSET + 24 + inspection.capacity * 8
         val entryByName = inspection.activeEntries.associateBy { it.fileName }
+        val dstRoot = prepareFreshOutputDirectory(srcRoot, destDir)
 
-        val sourceFiles = listDirectRegularFiles(sourceDir)
-        val totalBytes = sourceFiles.sumOf { SaveFileIdentity.read(it).sizeBytes }
+        val sourceFiles = sourcePlan.directRegularFiles
+        val totalBytes = sourceFiles.sumOf { SaveFileIdentity.read(it).sizeBytes } +
+            sourcePlan.auxRegularFiles.sumOf { it.identity.sizeBytes }
         var bytesDone = 0L
         val syscon = keys.sysconManagerKey16
         val entryPad = keys.entryPaddingConstants4
@@ -456,11 +661,17 @@ object SavePfdEngine {
                 cancel.check()
                 val name = srcFile.name
                 val entry = entryByName[name]
+                    ?: inspection.activeEntries.firstOrNull { it.fileName.equals(name, ignoreCase = true) }
                 val destFile = SavePathSafety.resolve(dstRoot.toFile(), name)
                 if (entry != null && entry.isProtected) {
                     val pad4 = entryPad ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
                     val sfid = secureFileId16?.copyOf()
-                        ?: keys.resolveSecureFileId(sourceDir.name, name)
+                        ?: keys.resolveSecureFileId(
+                            dirName = sourceDir.name,
+                            fileName = entry.fileName,
+                            savedataDirectory = effectiveSavedataDir,
+                            titleId = titleId,
+                        )
                         ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
                     val entryKeyOffset = entryTableOffset + entry.slotIndex * ENTRY_BYTES + ENTRY_KEY_OFFSET
                     var entryHashKey: ByteArray? = null
@@ -502,6 +713,14 @@ object SavePfdEngine {
                     }
                 }
             }
+            copyAuxiliarySubtreeToDest(
+                dstRoot = dstRoot,
+                plan = sourcePlan,
+                cancel = cancel,
+            ) { delta ->
+                bytesDone += delta
+                progress?.onProgress(bytesDone, totalBytes)
+            }
         } finally {
             syscon.fill(0)
             entryPad?.fill(0)
@@ -519,18 +738,15 @@ object SavePfdEngine {
         cancel: SaveCancellationToken = SaveCancellationToken { false },
     ) = io {
         if (secureFileId16 != null) checkSave(secureFileId16.size == 16, SaveErrorCode.INVALID_INPUT)
-        val existingPfdFile = SavePathSafety.resolve(sourceDir, PFD_FILE_NAME)
-        val existingPfdBytes = if (Files.isRegularFile(existingPfdFile.toPath(), NOFOLLOW_LINKS)) {
-            readBoundedBytes(existingPfdFile, PFD_FILE_BYTES)
-        } else {
-            null
-        }
+        val existingPfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+        val existingPfdBytes = existingPfdFile?.let { readBoundedBytes(it, PFD_FILE_BYTES) }
         val existingInspection = existingPfdBytes?.let(::inspect)
         val targetVersion = version ?: existingInspection?.version ?: 4
         checkSave(targetVersion in 3..4, SaveErrorCode.INVALID_INPUT)
         val resolvedProtected = protectedFileNames
             ?: existingInspection?.activeEntries?.filter { it.isProtected }?.mapTo(LinkedHashSet()) { it.fileName }
             ?: emptySet()
+        val sfoDirHint = readSavedataDirectoryHintOrNull(sourceDir)
         writeSignedDirectory(
             sourceDir = sourceDir,
             destDir = destDir,
@@ -540,9 +756,12 @@ object SavePfdEngine {
             protectedFileNames = resolvedProtected,
             sourceIsEncrypted = false,
             existingPfdBytes = existingPfdBytes,
+            pfdOutputFileName = existingPfdFile?.name ?: PFD_FILE_NAME,
             sfoOverrideBytes = null,
             idpsOverride16 = null,
             targetDirNameForLookup = destDir.name,
+            sourceSavedataDirectory = sfoDirHint,
+            targetSavedataDirectory = sfoDirHint,
             version = targetVersion,
             progress = progress,
             cancel = cancel,
@@ -556,12 +775,16 @@ object SavePfdEngine {
         secureFileId16: ByteArray? = null,
         cancel: SaveCancellationToken = SaveCancellationToken { false },
     ) = io {
-        val sfoFile = SavePathSafety.resolve(sourceDir, SFO_FILE_NAME)
+        val sfoFile = findDirectRegularFileCaseAware(sourceDir, SFO_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
         val doc = SaveSfoDocument.parse(readBoundedBytes(sfoFile, 1_048_576))
+        val sfoDirHint = doc.savedataDirectory?.takeIf { it.isNotBlank() }
         if (doc.attribute != null) {
             doc.setCopyProtected(false)
         }
-        val existingPfd = readBoundedBytes(SavePathSafety.resolve(sourceDir, PFD_FILE_NAME), PFD_FILE_BYTES)
+        val existingPfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val existingPfd = readBoundedBytes(existingPfdFile, PFD_FILE_BYTES)
         val inspection = inspect(existingPfd)
         writeSignedDirectory(
             sourceDir = sourceDir,
@@ -572,9 +795,12 @@ object SavePfdEngine {
             protectedFileNames = inspection.activeEntries.filter { it.isProtected }.mapTo(LinkedHashSet()) { it.fileName },
             sourceIsEncrypted = true,
             existingPfdBytes = existingPfd,
+            pfdOutputFileName = existingPfdFile.name,
             sfoOverrideBytes = doc.toBytes(),
             idpsOverride16 = null,
             targetDirNameForLookup = sourceDir.name,
+            sourceSavedataDirectory = sfoDirHint,
+            targetSavedataDirectory = sfoDirHint,
             version = inspection.version,
             progress = null,
             cancel = cancel,
@@ -590,13 +816,17 @@ object SavePfdEngine {
         unlockCopyProtection: Boolean = false,
         cancel: SaveCancellationToken = SaveCancellationToken { false },
     ) = io {
-        val sfoFile = SavePathSafety.resolve(sourceDir, SFO_FILE_NAME)
+        val sfoFile = findDirectRegularFileCaseAware(sourceDir, SFO_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
         val doc = SaveSfoDocument.parse(readBoundedBytes(sfoFile, 1_048_576))
+        val sfoDirHint = doc.savedataDirectory?.takeIf { it.isNotBlank() }
         doc.applyOwnerProfile(profile)
         if (unlockCopyProtection && doc.attribute != null) {
             doc.setCopyProtected(false)
         }
-        val existingPfd = readBoundedBytes(SavePathSafety.resolve(sourceDir, PFD_FILE_NAME), PFD_FILE_BYTES)
+        val existingPfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val existingPfd = readBoundedBytes(existingPfdFile, PFD_FILE_BYTES)
         val inspection = inspect(existingPfd)
         val profileIdps = profile.idps
         try {
@@ -609,9 +839,12 @@ object SavePfdEngine {
                 protectedFileNames = inspection.activeEntries.filter { it.isProtected }.mapTo(LinkedHashSet()) { it.fileName },
                 sourceIsEncrypted = true,
                 existingPfdBytes = existingPfd,
+                pfdOutputFileName = existingPfdFile.name,
                 sfoOverrideBytes = doc.toBytes(),
                 idpsOverride16 = profileIdps,
                 targetDirNameForLookup = sourceDir.name,
+                sourceSavedataDirectory = sfoDirHint,
+                targetSavedataDirectory = sfoDirHint,
                 version = inspection.version,
                 progress = null,
                 cancel = cancel,
@@ -632,13 +865,17 @@ object SavePfdEngine {
         targetSecureFileId16: ByteArray? = null,
         cancel: SaveCancellationToken = SaveCancellationToken { false },
     ) = io {
-        val sfoFile = SavePathSafety.resolve(sourceDir, SFO_FILE_NAME)
+        val sfoFile = findDirectRegularFileCaseAware(sourceDir, SFO_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
         val doc = SaveSfoDocument.parse(readBoundedBytes(sfoFile, 1_048_576))
+        val oldSavedataDir = doc.savedataDirectory?.takeIf { it.isNotBlank() }
         doc.setSavedataDirectory(newSavedataDirectory)
         if (newTitle != null) doc.title = newTitle
         if (profile != null) doc.applyOwnerProfile(profile)
 
-        val existingPfd = readBoundedBytes(SavePathSafety.resolve(sourceDir, PFD_FILE_NAME), PFD_FILE_BYTES)
+        val existingPfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val existingPfd = readBoundedBytes(existingPfdFile, PFD_FILE_BYTES)
         val inspection = inspect(existingPfd)
         val profileIdps = profile?.idps
         try {
@@ -651,9 +888,12 @@ object SavePfdEngine {
                 protectedFileNames = inspection.activeEntries.filter { it.isProtected }.mapTo(LinkedHashSet()) { it.fileName },
                 sourceIsEncrypted = true,
                 existingPfdBytes = existingPfd,
+                pfdOutputFileName = existingPfdFile.name,
                 sfoOverrideBytes = doc.toBytes(),
                 idpsOverride16 = profileIdps,
                 targetDirNameForLookup = newSavedataDirectory,
+                sourceSavedataDirectory = oldSavedataDir,
+                targetSavedataDirectory = newSavedataDirectory,
                 version = inspection.version,
                 progress = null,
                 cancel = cancel,
@@ -674,12 +914,9 @@ object SavePfdEngine {
         cancel: SaveCancellationToken = SaveCancellationToken { false },
     ) = io {
         checkSave(version in 3..4, SaveErrorCode.INVALID_INPUT)
-        val existingPfdFile = SavePathSafety.resolve(sourceDir, PFD_FILE_NAME)
-        val existingBytes = if (Files.isRegularFile(existingPfdFile.toPath(), NOFOLLOW_LINKS)) {
-            readBoundedBytes(existingPfdFile, PFD_FILE_BYTES)
-        } else {
-            null
-        }
+        val existingPfdFile = findDirectRegularFileCaseAware(sourceDir, PFD_FILE_NAME)
+        val existingBytes = existingPfdFile?.let { readBoundedBytes(it, PFD_FILE_BYTES) }
+        val sfoDirHint = readSavedataDirectoryHintOrNull(sourceDir)
         writeSignedDirectory(
             sourceDir = sourceDir,
             destDir = destDir,
@@ -689,9 +926,12 @@ object SavePfdEngine {
             protectedFileNames = protectedFileNames,
             sourceIsEncrypted = sourceAlreadyEncrypted,
             existingPfdBytes = existingBytes,
+            pfdOutputFileName = existingPfdFile?.name ?: PFD_FILE_NAME,
             sfoOverrideBytes = null,
             idpsOverride16 = null,
             targetDirNameForLookup = destDir.name,
+            sourceSavedataDirectory = sfoDirHint,
+            targetSavedataDirectory = sfoDirHint,
             version = version,
             progress = null,
             cancel = cancel,
@@ -878,7 +1118,77 @@ object SavePfdEngine {
         }
     }
 
+    fun extractCanonicalTitleId(dirOrTitle: String): String {
+        val clean = dirOrTitle.trim().uppercase()
+        if (clean.length >= 9 &&
+            (0 until 4).all { clean[it] in 'A'..'Z' } &&
+            (4 until 9).all { clean[it] in '0'..'9' }
+        ) {
+            return clean.substring(0, 9)
+        }
+        if (clean.length >= 10 &&
+            (0 until 4).all { clean[it] in 'A'..'Z' } &&
+            clean[4] == '-' &&
+            (5 until 10).all { clean[it] in '0'..'9' }
+        ) {
+            return clean.substring(0, 4) + clean.substring(5, 10)
+        }
+        val beforeSep = clean.substringBefore('-').substringBefore('_')
+        return if (beforeSep.length >= 4) beforeSep else clean
+    }
+
+    fun buildSecureFileIdLookupCandidates(
+        folderName: String,
+        savedataDirectory: String? = null,
+        titleId: String? = null,
+    ): List<String> {
+        val out = LinkedHashSet<String>(6)
+        fun addCandidate(raw: String?) {
+            val trimmed = raw?.trim()?.uppercase().orEmpty()
+            if (trimmed.isEmpty()) return
+            out += trimmed
+            val canonical = extractCanonicalTitleId(trimmed)
+            if (canonical.isNotEmpty()) out += canonical
+        }
+        addCandidate(folderName)
+        addCandidate(savedataDirectory)
+        addCandidate(titleId)
+        return out.toList()
+    }
+
+    fun resolveSecureFileId(
+        folderName: String,
+        savedataDirectory: String?,
+        titleId: String?,
+        fileName: String?,
+        map: Map<String, ByteArray>,
+    ): ByteArray? {
+        if (map.isEmpty()) return null
+        val candidates = buildSecureFileIdLookupCandidates(
+            folderName = folderName,
+            savedataDirectory = savedataDirectory,
+            titleId = titleId,
+        )
+        for (candidate in candidates) {
+            val resolved = resolveSingleCandidateSecureFileId(candidate, fileName, map)
+            if (resolved != null) return resolved
+        }
+        return null
+    }
+
     internal fun resolveSecureFileId(
+        dirName: String,
+        fileName: String?,
+        map: Map<String, ByteArray>,
+    ): ByteArray? = resolveSecureFileId(
+        folderName = dirName,
+        savedataDirectory = null,
+        titleId = null,
+        fileName = fileName,
+        map = map,
+    )
+
+    private fun resolveSingleCandidateSecureFileId(
         dirName: String,
         fileName: String?,
         map: Map<String, ByteArray>,
@@ -895,8 +1205,8 @@ object SavePfdEngine {
             for ((k, v) in map) {
                 val colon = k.indexOf(':')
                 if (colon <= 0) continue
-                val prefix = k.substring(0, colon)
-                val specFile = k.substring(colon + 1)
+                val prefix = k.substring(0, colon).uppercase()
+                val specFile = k.substring(colon + 1).uppercase()
                 if (!upperDir.startsWith(prefix)) continue
                 val hasWildcard = '*' in specFile || '?' in specFile
                 if (!hasWildcard) {
@@ -917,8 +1227,9 @@ object SavePfdEngine {
         var bestVal: ByteArray? = null
         for ((k, v) in map) {
             if (':' in k) continue
-            if (upperDir.startsWith(k) && k.length > bestLen) {
-                bestLen = k.length
+            val upperKey = k.uppercase()
+            if (upperDir.startsWith(upperKey) && upperKey.length > bestLen) {
+                bestLen = upperKey.length
                 bestVal = v
             }
         }
@@ -934,21 +1245,29 @@ object SavePfdEngine {
         protectedFileNames: Set<String>,
         sourceIsEncrypted: Boolean,
         existingPfdBytes: ByteArray? = null,
+        pfdOutputFileName: String = PFD_FILE_NAME,
         sfoOverrideBytes: ByteArray?,
         idpsOverride16: ByteArray?,
         targetDirNameForLookup: String,
+        sourceSavedataDirectory: String? = null,
+        targetSavedataDirectory: String? = null,
         version: Int,
         progress: SaveProgressListener?,
         cancel: SaveCancellationToken,
     ) {
         val srcRoot = SavePathSafety.checked(sourceDir)
         checkSave(Files.isDirectory(srcRoot, NOFOLLOW_LINKS), SaveErrorCode.INVALID_INPUT)
+        val sourcePlan = scanSourceDirectoryPlan(sourceDir, cancel)
         val dstRoot = prepareFreshOutputDirectory(srcRoot, destDir)
 
-        val sourceFiles = listDirectRegularFiles(sourceDir)
-            .filter { it.name != PFD_FILE_NAME }
-            .sortedWith(compareBy<File> { it.name != SFO_FILE_NAME }.thenBy { it.name })
-        checkSave(sourceFiles.any { it.name == SFO_FILE_NAME } || sfoOverrideBytes != null, SaveErrorCode.INVALID_INPUT)
+        val allRegularSourceFiles = sourcePlan.directRegularFiles
+        val sourceFiles = allRegularSourceFiles
+            .filter { !it.name.equals(PFD_FILE_NAME, ignoreCase = true) }
+            .sortedWith(compareBy<File> { !it.name.equals(SFO_FILE_NAME, ignoreCase = true) }.thenBy { it.name })
+        checkSave(
+            sourceFiles.any { it.name.equals(SFO_FILE_NAME, ignoreCase = true) } || sfoOverrideBytes != null,
+            SaveErrorCode.INVALID_INPUT,
+        )
         checkSave(sourceFiles.size <= DEFAULT_NUM_RESERVED, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
 
         val existingInspection = existingPfdBytes?.let(::inspect)
@@ -974,21 +1293,31 @@ object SavePfdEngine {
         )
 
         val builtRecords = ArrayList<BuiltFileRecord>(sourceFiles.size)
-        val totalBytes = sourceFiles.sumOf { SaveFileIdentity.read(it).sizeBytes }
+        val totalBytes = sourceFiles.sumOf { SaveFileIdentity.read(it).sizeBytes } +
+            sourcePlan.auxRegularFiles.sumOf { it.identity.sizeBytes }
         var bytesDone = 0L
 
         try {
             for (srcFile in sourceFiles) {
                 cancel.check()
-                val name = srcFile.name
-                val destFile = SavePathSafety.resolve(dstRoot.toFile(), name)
-                val isSfo = name == SFO_FILE_NAME
-                val isProtected = !isSfo && name !in UNPROTECTED_SYSTEM_FILES && name in protectedFileNames
+                val rawName = srcFile.name
+                val isSfo = rawName.equals(SFO_FILE_NAME, ignoreCase = true)
+                val existingMatchedEntry = existingEntryMap[rawName]
+                    ?: existingInspection?.activeEntries?.firstOrNull { it.fileName.equals(rawName, ignoreCase = true) }
+                val name = when {
+                    isSfo -> SFO_FILE_NAME
+                    existingMatchedEntry != null -> existingMatchedEntry.fileName
+                    else -> rawName
+                }
+                val destFile = SavePathSafety.resolve(dstRoot.toFile(), rawName)
+                val isUnprotectedSystem = UNPROTECTED_SYSTEM_FILES.any { it.equals(name, ignoreCase = true) }
+                val isProtected = !isSfo && !isUnprotectedSystem &&
+                    protectedFileNames.any { it.equals(name, ignoreCase = true) || it.equals(rawName, ignoreCase = true) }
 
                 if (isSfo) {
                     val sfoBytes = sfoOverrideBytes ?: readBoundedBytes(srcFile, 1_048_576)
                     createNew(destFile) { out -> out.write(sfoBytes) }
-                    val existingSfoEntry = existingEntryMap[name]
+                    val existingSfoEntry = existingMatchedEntry
                     val sfoEntryKey64 = if (existingPfdBytes != null && existingSfoEntry != null) {
                         val off = existingEntryTableOffset + existingSfoEntry.slotIndex * ENTRY_BYTES + ENTRY_KEY_OFFSET
                         existingPfdBytes.copyOfRange(off, off + ENTRY_KEY_BYTES)
@@ -1030,9 +1359,17 @@ object SavePfdEngine {
                     )
                 } else if (isProtected) {
                     val srcSfid = sourceSecureFileId16?.copyOf()
-                        ?: keys.resolveSecureFileId(sourceDir.name, name)
+                        ?: keys.resolveSecureFileId(
+                            dirName = sourceDir.name,
+                            fileName = name,
+                            savedataDirectory = sourceSavedataDirectory,
+                        )
                     val dstSfid = targetSecureFileId16?.copyOf()
-                        ?: keys.resolveSecureFileId(targetDirNameForLookup, name)
+                        ?: keys.resolveSecureFileId(
+                            dirName = targetDirNameForLookup,
+                            fileName = name,
+                            savedataDirectory = targetSavedataDirectory,
+                        )
                         ?: srcSfid?.copyOf()
 
                     var plainEntryKey64 = ByteArray(ENTRY_KEY_BYTES)
@@ -1042,7 +1379,7 @@ object SavePfdEngine {
                     var oldIv16: ByteArray? = null
                     var newIv16: ByteArray? = null
                     try {
-                        val existingEntry = existingEntryMap[name]
+                        val existingEntry = existingMatchedEntry
                         val canPreserveWithoutTranscode = sourceIsEncrypted && existingPfdBytes != null && existingEntry != null && (
                             (srcSfid == null && dstSfid == null) ||
                                 (srcSfid != null && dstSfid != null && MessageDigest.isEqual(srcSfid, dstSfid))
@@ -1170,7 +1507,7 @@ object SavePfdEngine {
                             }
                         }
                     }
-                    val existingEntry = existingEntryMap[name]
+                    val existingEntry = existingMatchedEntry
                     if (existingEntry != null) {
                         val h0 = discHashKey?.let { hmacSha1File(it, destFile) }
                             ?: existingSfoHashOrZero(existingPfdBytes, existingEntry, existingEntryTableOffset, 0)
@@ -1264,8 +1601,20 @@ object SavePfdEngine {
                     plainSig64.fill(0)
                 }
 
-                val destPfdFile = SavePathSafety.resolve(dstRoot.toFile(), PFD_FILE_NAME)
+                val safePfdOutName = pfdOutputFileName
+                    .takeIf { it.equals(PFD_FILE_NAME, ignoreCase = true) }
+                    ?: PFD_FILE_NAME
+                val destPfdFile = SavePathSafety.resolve(dstRoot.toFile(), safePfdOutName)
                 createNew(destPfdFile) { out -> out.write(pfdOut) }
+
+                copyAuxiliarySubtreeToDest(
+                    dstRoot = dstRoot,
+                    plan = sourcePlan,
+                    cancel = cancel,
+                ) { delta ->
+                    bytesDone += delta
+                    progress?.onProgress(bytesDone, totalBytes)
+                }
             } finally {
                 headerKey16.fill(0)
                 rawHashKey20.fill(0)
@@ -1299,18 +1648,184 @@ object SavePfdEngine {
         return dstPath
     }
 
-    private fun listDirectRegularFiles(dir: File): List<File> {
+    fun findDirectRegularFileCaseAware(dir: File, expectedName: String): File? = io {
+        SavePathSafety.validateRelative(expectedName)
         val root = SavePathSafety.checked(dir)
-        val list = mutableListOf<File>()
+        if (!Files.isDirectory(root, NOFOLLOW_LINKS)) return@io null
+        val matches = ArrayList<File>(2)
+        var seenEntries = 0
         Files.newDirectoryStream(root).use { stream ->
             for (p in stream) {
+                checkSave(++seenEntries <= MAX_AUX_ENTRIES, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
                 checkSave(!Files.isSymbolicLink(p), SaveErrorCode.SYMLINK_REJECTED)
-                if (Files.isRegularFile(p, NOFOLLOW_LINKS)) {
-                    list.add(p.toFile())
+                val fname = p.fileName?.toString() ?: continue
+                if (fname.equals(expectedName, ignoreCase = true)) {
+                    checkSave(Files.isRegularFile(p, NOFOLLOW_LINKS), SaveErrorCode.INVALID_FORMAT)
+                    matches.add(p.toFile())
                 }
             }
         }
-        return list.sortedBy { it.name }
+        checkSave(matches.size <= 1, SaveErrorCode.INVALID_FORMAT)
+        matches.firstOrNull { it.name == expectedName } ?: matches.singleOrNull()
+    }
+
+    private fun readSavedataDirectoryHintOrNull(dir: File): String? = runCatching {
+        val sfoFile = findDirectRegularFileCaseAware(dir, SFO_FILE_NAME) ?: return@runCatching null
+        val sfoBytes = readBoundedBytes(sfoFile, 1_048_576)
+        SaveSfoDocument.parse(sfoBytes).savedataDirectory?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun readExactOrInvalidFormat(input: InputStream, dest: ByteArray, offset: Int, length: Int) {
+        var got = 0
+        while (got < length) {
+            val n = input.read(dest, offset + got, length - got)
+            checkSave(n > 0, SaveErrorCode.INVALID_FORMAT)
+            got += n
+        }
+    }
+
+    private fun verifyRemainingStreamExactBytes(input: InputStream, expectedRemaining: Int) {
+        checkSave(expectedRemaining >= 0, SaveErrorCode.INVALID_FORMAT)
+        val scratch = ByteArray(4096)
+        var remaining = expectedRemaining
+        while (remaining > 0) {
+            val toRead = minOf(remaining, scratch.size)
+            val n = input.read(scratch, 0, toRead)
+            checkSave(n > 0, SaveErrorCode.INVALID_FORMAT)
+            remaining -= n
+        }
+        checkSave(input.read() == -1, SaveErrorCode.INVALID_FORMAT)
+    }
+
+    private data class AuxRegularFileSpec(
+        val relPath: String,
+        val srcFile: File,
+        val identity: SaveFileIdentity,
+    )
+
+    private data class SourceDirectoryPlan(
+        val directRegularFiles: List<File>,
+        val auxDirRelPaths: List<String>,
+        val auxRegularFiles: List<AuxRegularFileSpec>,
+    )
+
+    private fun scanSourceDirectoryPlan(
+        sourceDir: File,
+        cancel: SaveCancellationToken,
+    ): SourceDirectoryPlan {
+        val root = SavePathSafety.checked(sourceDir)
+        checkSave(Files.isDirectory(root, NOFOLLOW_LINKS), SaveErrorCode.INVALID_INPUT)
+        val directFiles = ArrayList<File>()
+        val directAuxDirs = ArrayList<Path>()
+        val seenRootUpper = HashSet<String>()
+        var totalEntries = 0
+
+        Files.newDirectoryStream(root).use { stream ->
+            for (p in stream) {
+                cancel.check()
+                checkSave(++totalEntries <= MAX_AUX_ENTRIES, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                checkSave(!Files.isSymbolicLink(p), SaveErrorCode.SYMLINK_REJECTED)
+                val childName = p.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                SavePathSafety.validateRelative(childName)
+                checkSave(seenRootUpper.add(childName.uppercase()), SaveErrorCode.INVALID_FORMAT)
+                when {
+                    Files.isRegularFile(p, NOFOLLOW_LINKS) -> directFiles.add(p.toFile())
+                    Files.isDirectory(p, NOFOLLOW_LINKS) -> {
+                        checkSave(
+                            !childName.equals(PFD_FILE_NAME, ignoreCase = true) &&
+                                !childName.equals(SFO_FILE_NAME, ignoreCase = true),
+                            SaveErrorCode.INVALID_FORMAT,
+                        )
+                        directAuxDirs.add(p)
+                    }
+                    else -> throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                }
+            }
+        }
+        directFiles.sortBy { it.name }
+        directAuxDirs.sortBy { it.fileName?.toString().orEmpty() }
+
+        val auxDirRelPaths = ArrayList<String>()
+        val auxRegularFiles = ArrayList<AuxRegularFileSpec>()
+
+        fun walkAuxDir(dirPath: Path, relPrefix: String, segmentDepth: Int) {
+            cancel.check()
+            checkSave(segmentDepth <= MAX_AUX_TREE_DEPTH, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            SavePathSafety.validateRelative(relPrefix)
+            auxDirRelPaths.add(relPrefix)
+
+            val children = ArrayList<Path>()
+            Files.newDirectoryStream(dirPath).use { subStream ->
+                for (child in subStream) {
+                    cancel.check()
+                    val childDepth = segmentDepth + 1
+                    checkSave(childDepth <= MAX_AUX_TREE_DEPTH, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    checkSave(++totalEntries <= MAX_AUX_ENTRIES, SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    checkSave(!Files.isSymbolicLink(child), SaveErrorCode.SYMLINK_REJECTED)
+                    children.add(child)
+                }
+            }
+            children.sortBy { it.fileName?.toString().orEmpty() }
+
+            val seenSiblingUpper = HashSet<String>(children.size)
+            for (child in children) {
+                cancel.check()
+                val cname = child.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                val childRel = "$relPrefix/$cname"
+                val childDepth = segmentDepth + 1
+                SavePathSafety.validateRelative(childRel)
+                checkSave(seenSiblingUpper.add(cname.uppercase()), SaveErrorCode.INVALID_FORMAT)
+                when {
+                    Files.isDirectory(child, NOFOLLOW_LINKS) -> walkAuxDir(child, childRel, childDepth)
+                    Files.isRegularFile(child, NOFOLLOW_LINKS) -> {
+                        val cf = child.toFile()
+                        auxRegularFiles.add(AuxRegularFileSpec(childRel, cf, SaveFileIdentity.read(cf)))
+                    }
+                    else -> throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                }
+            }
+        }
+
+        for (auxDir in directAuxDirs) {
+            val dirName = auxDir.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+            walkAuxDir(auxDir, dirName, segmentDepth = 1)
+        }
+
+        return SourceDirectoryPlan(
+            directRegularFiles = directFiles,
+            auxDirRelPaths = auxDirRelPaths,
+            auxRegularFiles = auxRegularFiles,
+        )
+    }
+
+    private fun copyAuxiliarySubtreeToDest(
+        dstRoot: Path,
+        plan: SourceDirectoryPlan,
+        cancel: SaveCancellationToken,
+        onChunk: (Long) -> Unit,
+    ) {
+        val dstRootFile = dstRoot.toFile()
+        for (dirRel in plan.auxDirRelPaths) {
+            cancel.check()
+            val destAuxDir = SavePathSafety.resolve(dstRootFile, dirRel).toPath()
+            checkSave(!Files.isSymbolicLink(destAuxDir), SaveErrorCode.SYMLINK_REJECTED)
+            Files.createDirectories(destAuxDir)
+        }
+        for (aux in plan.auxRegularFiles) {
+            cancel.check()
+            val destAuxFile = SavePathSafety.resolve(dstRootFile, aux.relPath)
+            val parentPath = destAuxFile.toPath().parent
+            if (parentPath != null) {
+                checkSave(!Files.isSymbolicLink(parentPath), SaveErrorCode.SYMLINK_REJECTED)
+                Files.createDirectories(parentPath)
+            }
+            createNew(destAuxFile) { out ->
+                Files.newInputStream(aux.srcFile.toPath(), NOFOLLOW_LINKS).use { input ->
+                    copyStream(input, out, aux.identity.sizeBytes, cancel, onChunk)
+                }
+            }
+            checkSave(SaveFileIdentity.read(aux.srcFile) == aux.identity, SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
     }
 
     private fun existingSfoHashOrZero(

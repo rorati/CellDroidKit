@@ -60,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -68,9 +69,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.kit.BuildConfig
 import dev.celldroid.kit.R
+import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.model.AppLanguage
 import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ColorPalettePreset
+import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.PkgTaskUi
 import dev.celldroid.kit.model.ThemeMode
 import dev.celldroid.kit.service.ActiveTaskMetrics
@@ -81,6 +84,7 @@ import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
 import dev.celldroid.kit.ui.components.CellDroidSectionHeader
 import dev.celldroid.kit.ui.components.CellDroidSegmentedGroup
 import dev.celldroid.kit.ui.components.CellDroidSettingsRowItem
+import dev.celldroid.kit.ui.components.ConsoleSelectorChip
 import dev.celldroid.kit.ui.components.LanguageSelectorSheet
 import dev.celldroid.kit.ui.components.TasksHeaderIconButton
 import dev.celldroid.kit.ui.components.labelRes
@@ -121,6 +125,9 @@ fun SettingsScreen(
     onSaveManifestChange: (Boolean) -> Unit,
     onOpenAbout: () -> Unit,
     onOpenPrivateTokenDialog: () -> Unit,
+    activeConsole: ConsoleProfile? = null,
+    consoleState: ConsoleConnectionState = ConsoleConnectionState.Disconnected,
+    onOpenConsoleConnect: (() -> Unit)? = null,
     activeTaskFlow: StateFlow<PkgTaskUi?>? = null,
     activeMetricsFlow: StateFlow<ActiveTaskMetrics?>? = null,
     onOpenTasksPanel: () -> Unit = {},
@@ -130,6 +137,7 @@ fun SettingsScreen(
     val motionScheme = MaterialTheme.motionScheme
     val scheme = MaterialTheme.colorScheme
     val isDark = CellDroidCardTokens.isDarkSurface()
+    val isCompactHeader = LocalConfiguration.current.screenWidthDp < 380
     val activeTask = activeTaskFlow?.collectAsStateWithLifecycle()?.value
     val activeMetrics = activeMetricsFlow?.collectAsStateWithLifecycle()?.value
 
@@ -404,9 +412,17 @@ fun SettingsScreen(
                 actions = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.padding(end = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(if (isCompactHeader) 0.dp else 4.dp),
+                        modifier = Modifier.padding(end = if (isCompactHeader) 4.dp else 8.dp),
                     ) {
+                        if (onOpenConsoleConnect != null) {
+                            ConsoleSelectorChip(
+                                activeConsole = activeConsole,
+                                connectionState = consoleState,
+                                onClick = onOpenConsoleConnect,
+                                compact = true,
+                            )
+                        }
                         TasksHeaderIconButton(
                             activeTask = activeTask,
                             activeMetrics = activeMetrics,

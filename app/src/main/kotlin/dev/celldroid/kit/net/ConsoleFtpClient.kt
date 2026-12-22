@@ -2,7 +2,6 @@ package dev.celldroid.kit.net
 
 import java.io.BufferedReader
 import java.io.BufferedWriter
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -432,14 +431,24 @@ class ConsoleFtpClient(
     suspend fun listDirectory(
         config: FtpTargetConfig,
         remotePath: String,
+        strict: Boolean = false,
+        maxEntries: Int = MAX_DIRECTORY_ENTRIES,
     ): List<FtpRemoteEntry> = withContext(Dispatchers.IO) {
+        if (maxEntries < 0) {
+            throw ConsoleFtpException(FtpErrorCode.INVALID_INPUT, detail = "maxEntries < 0")
+        }
         val validatedConfig = validateTargetConfig(config)
         val cleanDir = normalizeAndValidateRemoteDir(remotePath)
         enforceRemotePathAllowlist(cleanDir, FtpAccessMode.READ, allowXRegistryRead = false)
         val serverAddress = resolveAndVerifyLocalAddress(validatedConfig.cleanHost)
 
         withHostSession(validatedConfig, serverAddress) { session ->
-            session.listDirectoryEntries(cleanDir, allowMissingAsEmpty = false)
+            session.listDirectoryEntries(
+                remoteDir = cleanDir,
+                allowMissingAsEmpty = false,
+                strict = strict,
+                maxEntries = maxEntries,
+            )
         }
     }
 
@@ -478,7 +487,8 @@ class ConsoleFtpClient(
     }
 
     /**
-     * Baixa um arquivo remoto permitido integralmente em memória respeitando [maxBytes].
+     * Baixa um arquivo remoto permitido integralmente em memória respeitando [maxBytes] e
+     * zerando todos os buffers intermediários em `finally`.
      */
     suspend fun downloadBytes(
         config: FtpTargetConfig,
@@ -488,28 +498,108 @@ class ConsoleFtpClient(
         if (maxBytes < 0L || maxBytes > MAX_IN_MEMORY_DOWNLOAD_BYTES) {
             throw ConsoleFtpException(FtpErrorCode.TOO_LARGE, detail = "maxBytes=$maxBytes")
         }
-        val out = ByteArrayOutputStream(minOf(maxBytes, 64L * 1024L).toInt().coerceAtLeast(256))
-        downloadFile(
-            config = config,
-            remotePath = remotePath,
-            outputStream = out,
-            maxBytes = maxBytes,
-            onProgress = null,
-        )
-        out.toByteArray()
+        val out = ZeroingFtpByteSink(minOf(maxBytes, 64L * 1024L).toInt().coerceAtLeast(256))
+        var succeeded = false
+        try {
+            downloadFile(
+                config = config,
+                remotePath = remotePath,
+                outputStream = out,
+                maxBytes = maxBytes,
+                onProgress = null,
+            )
+            val result = out.copyBytes()
+            succeeded = true
+            result
+        } finally {
+            out.wipe()
+            if (!succeeded) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
     }
 
     /**
-     * Leitura opt-in explícita de `/dev_flash2/etc/xRegistry.sys` (somente leitura, bloqueada por padrão).
+     * Leitura opt-in explícita de `/dev_flash2/etc/xRegistry.sys` (somente leitura, bloqueada por padrão),
+     * zerando todos os buffers intermediários em `finally`.
      */
     suspend fun downloadXRegistrySys(
         config: FtpTargetConfig,
         maxBytes: Long = MAX_XREGISTRY_BYTES,
-    ): ByteArray = downloadBytes(
-        config = config.copy(allowXRegistryRead = true),
-        remotePath = XREGISTRY_REMOTE_PATH,
-        maxBytes = maxBytes,
-    )
+    ): ByteArray = withContext(Dispatchers.IO) {
+        if (maxBytes < 0L || maxBytes > MAX_XREGISTRY_BYTES) {
+            throw ConsoleFtpException(FtpErrorCode.TOO_LARGE, detail = "maxBytes=$maxBytes")
+        }
+        val out = ZeroingFtpByteSink(minOf(maxBytes, 64L * 1024L).toInt().coerceAtLeast(256))
+        var succeeded = false
+        try {
+            downloadFile(
+                config = config.copy(allowXRegistryRead = true),
+                remotePath = XREGISTRY_REMOTE_PATH,
+                outputStream = out,
+                maxBytes = maxBytes,
+                onProgress = null,
+            )
+            val result = out.copyBytes()
+            succeeded = true
+            result
+        } finally {
+            out.wipe()
+            if (!succeeded) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+    }
+
+    /**
+     * Baixa `/dev_hdd0/home/<8 dígitos>/exdata/act.dat` em modo estritamente somente leitura,
+     * limitando o tamanho a [DEFAULT_MAX_ACT_DAT_BYTES] (64 KiB) e mapeando FTP 550 para
+     * [FtpErrorCode.SOURCE_UNAVAILABLE].
+     */
+    suspend fun downloadUserActDat(
+        config: FtpTargetConfig,
+        userId8: String,
+        maxBytes: Long = DEFAULT_MAX_ACT_DAT_BYTES,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val cleanUserId = validateUserId8(userId8)
+        if (maxBytes < 1L) {
+            throw ConsoleFtpException(FtpErrorCode.INVALID_INPUT, detail = "maxBytes=$maxBytes")
+        }
+        if (maxBytes > DEFAULT_MAX_ACT_DAT_BYTES) {
+            throw ConsoleFtpException(FtpErrorCode.TOO_LARGE, detail = "maxBytes=$maxBytes")
+        }
+        val validatedConfig = validateTargetConfig(config.copy(allowXRegistryRead = false))
+        val cleanPath = normalizeAndValidateRemoteDir("$HOME_ROOT_DIR/$cleanUserId/exdata/$ACT_DAT_FILE_NAME")
+        enforceRemotePathAllowlist(
+            normalizedPath = cleanPath,
+            mode = FtpAccessMode.READ_ACT_DAT,
+            allowXRegistryRead = false,
+        )
+        val (parentDir, fileName) = splitParentAndName(cleanPath)
+        val serverAddress = resolveAndVerifyLocalAddress(validatedConfig.cleanHost)
+
+        val out = ZeroingFtpByteSink(minOf(maxBytes, 8_192L).toInt().coerceAtLeast(256))
+        var succeeded = false
+        try {
+            withHostSession(validatedConfig, serverAddress) { session ->
+                session.retrieveRequiredSmallFile(
+                    parentDir = parentDir,
+                    fileName = fileName,
+                    outputStream = out,
+                    maxBytes = maxBytes,
+                    accessMode = FtpAccessMode.READ_ACT_DAT,
+                )
+            }
+            val result = out.copyBytes()
+            succeeded = true
+            result
+        } finally {
+            out.wipe()
+            if (!succeeded) {
+                currentCoroutineContext().ensureActive()
+            }
+        }
+    }
 
     /**
      * Descobre os usuários locais do Console em `/dev_hdd0/home/<8 dígitos>` e lê `localusername`.
@@ -531,20 +621,28 @@ class ConsoleFtpClient(
                 currentCoroutineContext().ensureActive()
                 val userId = dir.name
                 val homePath = "$HOME_ROOT_DIR/$userId"
-                val usernameBuf = ByteArrayOutputStream(64)
-                val found = session.tryRetrieveOptionalSmallFile(
-                    parentDir = homePath,
-                    fileName = LOCAL_USERNAME_FILE,
-                    outputStream = usernameBuf,
-                    maxBytes = MAX_LOCAL_USERNAME_BYTES,
-                )
-                val parsedName = if (found) {
-                    usernameBuf.toByteArray()
-                        .toString(Charsets.UTF_8)
-                        .trim { it <= ' ' || it == '\u0000' }
-                        .ifEmpty { userId }
-                } else {
-                    userId
+                val usernameBuf = ZeroingFtpByteSink(64)
+                val parsedName = try {
+                    val found = session.tryRetrieveOptionalSmallFile(
+                        parentDir = homePath,
+                        fileName = LOCAL_USERNAME_FILE,
+                        outputStream = usernameBuf,
+                        maxBytes = MAX_LOCAL_USERNAME_BYTES,
+                    )
+                    if (found) {
+                        val rawBytes = usernameBuf.copyBytes()
+                        try {
+                            rawBytes.toString(Charsets.UTF_8)
+                                .trim { it <= ' ' || it == '\u0000' }
+                                .ifEmpty { userId }
+                        } finally {
+                            rawBytes.fill(0)
+                        }
+                    } else {
+                        userId
+                    }
+                } finally {
+                    usernameBuf.wipe()
                 }
                 users += ConsoleRemoteUser(
                     userId8 = userId,
@@ -1135,6 +1233,9 @@ class ConsoleFtpClient(
 
         private suspend fun corroborateMissing(dir: String, name: String, reply: FtpReply): RemoteTargetExistence {
             if (reply.code != 550 || isExplicitNonAbsence550(reply.message)) return RemoteTargetExistence.UNKNOWN
+            if (isExdataSubtree(dir) || (dir.startsWith("$HOME_ROOT_DIR/") && name.equals("exdata", ignoreCase = true))) {
+                return RemoteTargetExistence.UNKNOWN
+            }
             val previous = currentDir
             return try {
                 val entries = try {
@@ -1143,7 +1244,7 @@ class ConsoleFtpClient(
                     if (previous != null && !isClosed && !changeDirectory(previous)) {
                         throw ConsoleFtpException(FtpErrorCode.DIRECTORY_ERROR)
                     }
-                } ?: return RemoteTargetExistence.UNKNOWN
+                }
                 if (entries.none { it.name == name }) RemoteTargetExistence.NOT_FOUND else RemoteTargetExistence.UNKNOWN
             } catch (e: CancellationException) {
                 throw e
@@ -1230,24 +1331,41 @@ class ConsoleFtpClient(
         suspend fun listDirectoryEntries(
             remoteDir: String,
             allowMissingAsEmpty: Boolean,
-        ): List<FtpRemoteEntry> = fetchAndParseDirectoryEntries(
-            remoteDir = remoteDir,
-            allowMissingAsEmpty = allowMissingAsEmpty,
-            strict = false,
-        ) ?: emptyList()
+            strict: Boolean = false,
+            maxEntries: Int = MAX_DIRECTORY_ENTRIES,
+        ): List<FtpRemoteEntry> {
+            if (maxEntries < 0) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_INPUT, detail = "maxEntries < 0")
+            }
+            return fetchAndParseDirectoryEntries(
+                remoteDir = remoteDir,
+                allowMissingAsEmpty = allowMissingAsEmpty,
+                strict = strict,
+                maxEntries = maxEntries,
+            )
+        }
 
-        private suspend fun listDirectoryEntriesStrict(remoteDir: String): List<FtpRemoteEntry>? =
-            fetchAndParseDirectoryEntries(
+        private suspend fun listDirectoryEntriesStrict(remoteDir: String): List<FtpRemoteEntry> =
+            listDirectoryEntries(
                 remoteDir = remoteDir,
                 allowMissingAsEmpty = false,
                 strict = true,
+                maxEntries = MAX_DIRECTORY_ENTRIES,
             )
 
         private suspend fun fetchAndParseDirectoryEntries(
             remoteDir: String,
             allowMissingAsEmpty: Boolean,
             strict: Boolean,
-        ): List<FtpRemoteEntry>? {
+            maxEntries: Int,
+        ): List<FtpRemoteEntry> {
+            if (maxEntries < 0) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_INPUT, detail = "maxEntries < 0")
+            }
+            val effectiveMaxEntries = maxEntries.coerceIn(0, MAX_DIRECTORY_ENTRIES)
+            if (isExdataSubtree(remoteDir)) {
+                throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = remoteDir)
+            }
             val cwdReply = sendCommand("CWD $remoteDir")
             if (cwdReply.code != 250) {
                 if (allowMissingAsEmpty && cwdReply.code == 550 &&
@@ -1258,82 +1376,133 @@ class ConsoleFtpClient(
             currentDir = remoteDir
 
             if (mlsdSupported) {
-                val mlsdLines = tryReadListingWithCommand("MLSD")
-                if (mlsdLines != null) {
-                    return parseListingLines(mlsdLines, strict) { parseMlsdLineStrict(it, remoteDir) }
+                when (
+                    val mlsdOutcome = tryReadListingWithCommand(
+                        command = "MLSD",
+                        strict = strict,
+                        effectiveMaxEntries = effectiveMaxEntries,
+                    ) { parseMlsdLineStrict(it, remoteDir) }
+                ) {
+                    is ListingCommandOutcome.Entries -> return mlsdOutcome.entries
+                    ListingCommandOutcome.UnsupportedCommand -> {
+                        // Servidor não suporta MLSD: reconecta canal limpo para evitar PASV órfão e usa LIST.
+                        mlsdSupported = false
+                        connectAndLogin()
+                        val retryCwd = sendCommand("CWD $remoteDir")
+                        if (retryCwd.code != 250) {
+                            throw ConsoleFtpException(
+                                FtpErrorCode.DIRECTORY_ERROR,
+                                replyCode = retryCwd.code,
+                                detail = remoteDir,
+                            )
+                        }
+                        currentDir = remoteDir
+                    }
                 }
-                // Servidor não suporta MLSD: reconecta canal limpo para evitar PASV órfão e usa LIST.
-                mlsdSupported = false
-                connectAndLogin()
-                val retryCwd = sendCommand("CWD $remoteDir")
-                if (retryCwd.code != 250) {
-                    throw ConsoleFtpException(FtpErrorCode.DIRECTORY_ERROR, replyCode = retryCwd.code, detail = remoteDir)
-                }
-                currentDir = remoteDir
             }
 
-            val listLines = tryReadListingWithCommand("LIST")
-                ?: throw ConsoleFtpException(FtpErrorCode.UNSUPPORTED_COMMAND, detail = "MLSD/LIST unsupported")
-            return parseListingLines(listLines, strict) { parseUnixListLineStrict(it, remoteDir) }
+            return when (
+                val listOutcome = tryReadListingWithCommand(
+                    command = "LIST",
+                    strict = strict,
+                    effectiveMaxEntries = effectiveMaxEntries,
+                ) { parseUnixListLineStrict(it, remoteDir) }
+            ) {
+                is ListingCommandOutcome.Entries -> listOutcome.entries
+                ListingCommandOutcome.UnsupportedCommand ->
+                    throw ConsoleFtpException(FtpErrorCode.UNSUPPORTED_COMMAND, detail = "MLSD/LIST unsupported")
+            }
         }
 
-        private fun parseListingLines(
-            lines: List<String>,
+        private suspend fun tryReadListingWithCommand(
+            command: String,
             strict: Boolean,
+            effectiveMaxEntries: Int,
             parse: (String) -> ParsedListingLine,
-        ): List<FtpRemoteEntry>? {
-            val entries = ArrayList<FtpRemoteEntry>(lines.size)
-            for (line in lines) {
-                when (val parsed = parse(line)) {
-                    is ParsedListingLine.Entry -> entries += parsed.entry
-                    ParsedListingLine.IgnoredSpecial -> Unit
-                    ParsedListingLine.Unrecognized -> if (strict) return null
-                }
-            }
-            return entries
-        }
-
-        private suspend fun tryReadListingWithCommand(command: String): List<String>? {
+        ): ListingCommandOutcome {
             val dataSocket = openConnectedPassiveDataSocket()
             var transferCompleted = false
             try {
                 val cmdReply = sendCommand(command)
                 if (cmdReply.code in setOf(500, 501, 502, 504)) {
-                    runCatching { dataSocket.close() }
                     dataSocketRef.compareAndSet(dataSocket, null)
-                    return null
+                    runCatching { dataSocket.close() }
+                    return ListingCommandOutcome.UnsupportedCommand
                 }
                 if (cmdReply.code != 150 && cmdReply.code != 125) {
                     throw ConsoleFtpException(FtpErrorCode.DIRECTORY_ERROR, replyCode = cmdReply.code, detail = command)
                 }
 
-                val lines = ArrayList<String>()
-                BufferedReader(InputStreamReader(dataSocket.getInputStream(), Charsets.UTF_8)).use { dataReader ->
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val line = dataReader.readLine() ?: break
-                        if (lines.size >= MAX_DIRECTORY_ENTRIES) {
-                            throw ConsoleFtpException(FtpErrorCode.TOO_LARGE, detail = "Too many directory entries")
+                val entries = ArrayList<FtpRemoteEntry>(minOf(effectiveMaxEntries, 64))
+                var ignoredSpecialCount = 0
+                var totalReadLines = 0
+                val closeDataImmediately = {
+                    dataSocketRef.compareAndSet(dataSocket, null)
+                    runCatching { dataSocket.close() }
+                    Unit
+                }
+                val lineReader = BoundedUtf8ListingReader(
+                    input = dataSocket.getInputStream(),
+                    maxLineBytes = MAX_LISTING_LINE_BYTES,
+                    onAbortClose = closeDataImmediately,
+                )
+
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val line = lineReader.readLine() ?: break
+                    totalReadLines++
+                    when (val parsed = parse(line)) {
+                        is ParsedListingLine.Entry -> {
+                            if (entries.size >= effectiveMaxEntries) {
+                                closeDataImmediately()
+                                throw ConsoleFtpException(
+                                    FtpErrorCode.TOO_LARGE,
+                                    detail = "Too many directory entries",
+                                )
+                            }
+                            entries += parsed.entry
                         }
-                        lines += line
+                        ParsedListingLine.IgnoredSpecial -> {
+                            if (++ignoredSpecialCount > MAX_IGNORED_LISTING_LINES) {
+                                closeDataImmediately()
+                                throw ConsoleFtpException(
+                                    FtpErrorCode.TOO_LARGE,
+                                    detail = "Too many ignored directory listing lines",
+                                )
+                            }
+                        }
+                        ParsedListingLine.Unrecognized -> {
+                            if (strict) {
+                                closeDataImmediately()
+                                throw ConsoleFtpException(
+                                    FtpErrorCode.DIRECTORY_ERROR,
+                                    detail = "Unrecognized directory listing entry",
+                                )
+                            }
+                            if (totalReadLines > MAX_DIRECTORY_ENTRIES) {
+                                closeDataImmediately()
+                                throw ConsoleFtpException(
+                                    FtpErrorCode.TOO_LARGE,
+                                    detail = "Too many directory entries",
+                                )
+                            }
+                        }
                     }
                 }
-                dataSocketRef.compareAndSet(dataSocket, null)
-                runCatching { dataSocket.close() }
+
+                closeDataImmediately()
 
                 val doneReply = readCurrentReply()
                 if (doneReply.code !in 200..299) {
                     throw ConsoleFtpException(FtpErrorCode.DIRECTORY_ERROR, replyCode = doneReply.code, detail = command)
                 }
                 transferCompleted = true
-                return lines
+                return ListingCommandOutcome.Entries(entries)
             } finally {
                 dataSocketRef.compareAndSet(dataSocket, null)
                 runCatching { dataSocket.close() }
-                if (!transferCompleted && mlsdSupported) {
-                    // Se falhou fora do caso de comando não suportado, fecha a sessão inteira por segurança.
-                }
-                if (!transferCompleted && command != "MLSD") {
+                if (!transferCompleted) {
+                    // Fecha a sessão inteira ao abortar listagem em voo ou PASV não consumido para jamais contaminar comandos seguintes.
                     closeQuietly()
                 }
             }
@@ -1384,15 +1553,78 @@ class ConsoleFtpClient(
             }
         }
 
+        suspend fun retrieveRequiredSmallFile(
+            parentDir: String,
+            fileName: String,
+            outputStream: OutputStream,
+            maxBytes: Long,
+            accessMode: FtpAccessMode = FtpAccessMode.READ,
+        ): Long {
+            val effectiveMaxBytes = if (accessMode == FtpAccessMode.READ_ACT_DAT) {
+                minOf(maxBytes, DEFAULT_MAX_ACT_DAT_BYTES)
+            } else {
+                maxBytes
+            }
+            if (currentDir != parentDir) {
+                val cwdReply = sendCommand("CWD $parentDir")
+                when (cwdReply.code) {
+                    250 -> currentDir = parentDir
+                    550 -> throw ConsoleFtpException(
+                        FtpErrorCode.SOURCE_UNAVAILABLE,
+                        replyCode = 550,
+                        detail = fileName,
+                    )
+                    else -> throw ConsoleFtpException(
+                        FtpErrorCode.DIRECTORY_ERROR,
+                        replyCode = cwdReply.code,
+                        detail = parentDir,
+                    )
+                }
+            }
+            val sizeReply = sendCommand("SIZE $fileName")
+            val knownSize = when (sizeReply.code) {
+                213 -> parseSizeReplyBytes(sizeReply.message)
+                550 -> throw ConsoleFtpException(
+                    FtpErrorCode.SOURCE_UNAVAILABLE,
+                    replyCode = 550,
+                    detail = fileName,
+                )
+                else -> null
+            }
+            if (knownSize != null && knownSize > effectiveMaxBytes) {
+                throw ConsoleFtpException(
+                    FtpErrorCode.TOO_LARGE,
+                    detail = "$fileName: $knownSize > $effectiveMaxBytes",
+                )
+            }
+            return retrieveInCurrentDirectory(
+                fileName = fileName,
+                knownSize = knownSize,
+                outputStream = outputStream,
+                maxBytes = effectiveMaxBytes,
+                onProgress = null,
+                accessMode = accessMode,
+            )
+        }
+
         suspend fun retrieveToStream(
             parentDir: String,
             fileName: String,
             outputStream: OutputStream,
             maxBytes: Long?,
             onProgress: ((FtpProgress) -> Unit)?,
+            accessMode: FtpAccessMode = FtpAccessMode.READ,
         ): Long {
+            if (accessMode != FtpAccessMode.READ_ACT_DAT && isExdataSubtree("$parentDir/$fileName")) {
+                throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = "$parentDir/$fileName")
+            }
             if (!changeDirectory(parentDir)) {
                 throw ConsoleFtpException(FtpErrorCode.DIRECTORY_ERROR, detail = parentDir)
+            }
+            val effectiveMaxBytes = if (accessMode == FtpAccessMode.READ_ACT_DAT) {
+                if (maxBytes != null) minOf(maxBytes, DEFAULT_MAX_ACT_DAT_BYTES) else DEFAULT_MAX_ACT_DAT_BYTES
+            } else {
+                maxBytes
             }
             val sizeReply = sendCommand("SIZE $fileName")
             val knownSize = when (sizeReply.code) {
@@ -1400,18 +1632,19 @@ class ConsoleFtpClient(
                 550 -> throw ConsoleFtpException(FtpErrorCode.SOURCE_UNAVAILABLE, replyCode = 550, detail = fileName)
                 else -> null
             }
-            if (maxBytes != null && knownSize != null && knownSize > maxBytes) {
+            if (effectiveMaxBytes != null && knownSize != null && knownSize > effectiveMaxBytes) {
                 throw ConsoleFtpException(
                     FtpErrorCode.TOO_LARGE,
-                    detail = "$fileName: $knownSize > $maxBytes",
+                    detail = "$fileName: $knownSize > $effectiveMaxBytes",
                 )
             }
             return retrieveInCurrentDirectory(
                 fileName = fileName,
                 knownSize = knownSize,
                 outputStream = outputStream,
-                maxBytes = maxBytes,
+                maxBytes = effectiveMaxBytes,
                 onProgress = onProgress,
+                accessMode = accessMode,
             )
         }
 
@@ -1421,7 +1654,21 @@ class ConsoleFtpClient(
             outputStream: OutputStream,
             maxBytes: Long?,
             onProgress: ((FtpProgress) -> Unit)?,
+            accessMode: FtpAccessMode = FtpAccessMode.READ,
         ): Long {
+            val effectiveMaxBytes = if (accessMode == FtpAccessMode.READ_ACT_DAT ||
+                fileName.equals(ACT_DAT_FILE_NAME, ignoreCase = true)
+            ) {
+                if (maxBytes != null) minOf(maxBytes, DEFAULT_MAX_ACT_DAT_BYTES) else DEFAULT_MAX_ACT_DAT_BYTES
+            } else {
+                maxBytes
+            }
+            if (effectiveMaxBytes != null && knownSize != null && knownSize > effectiveMaxBytes) {
+                throw ConsoleFtpException(
+                    FtpErrorCode.TOO_LARGE,
+                    detail = "$fileName: $knownSize > $effectiveMaxBytes",
+                )
+            }
             val dataSocket = openConnectedPassiveDataSocket()
             var completed = false
             try {
@@ -1448,39 +1695,46 @@ class ConsoleFtpClient(
 
                 val buffer = ByteArray(BUFFER_SIZE)
                 var totalRead = 0L
-                val dataIn = dataSocket.getInputStream()
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val read = dataIn.read(buffer)
-                    if (read < 0) break
-                    if (read == 0) continue
-                    currentCoroutineContext().ensureActive()
-                    if (maxBytes != null && totalRead + read > maxBytes) {
-                        throw ConsoleFtpException(
-                            FtpErrorCode.TOO_LARGE,
-                            detail = "$fileName exceeded $maxBytes bytes",
+                try {
+                    val dataIn = dataSocket.getInputStream()
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = dataIn.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        currentCoroutineContext().ensureActive()
+                        if (effectiveMaxBytes != null && totalRead + read > effectiveMaxBytes) {
+                            throw ConsoleFtpException(
+                                FtpErrorCode.TOO_LARGE,
+                                detail = "$fileName exceeded $effectiveMaxBytes bytes",
+                            )
+                        }
+                        outputStream.write(buffer, 0, read)
+                        totalRead += read
+                        onProgress?.invoke(
+                            FtpProgress(
+                                bytesSent = totalRead,
+                                totalBytes = if (totalExpected >= 0L) totalExpected else totalRead,
+                                fileName = fileName,
+                                fileIndex = 0,
+                                totalFiles = 1,
+                                fileBytesSent = totalRead,
+                                fileTotalBytes = if (totalExpected >= 0L) totalExpected else totalRead,
+                            ),
                         )
                     }
-                    outputStream.write(buffer, 0, read)
-                    totalRead += read
-                    onProgress?.invoke(
-                        FtpProgress(
-                            bytesSent = totalRead,
-                            totalBytes = if (totalExpected >= 0L) totalExpected else totalRead,
-                            fileName = fileName,
-                            fileIndex = 0,
-                            totalFiles = 1,
-                            fileBytesSent = totalRead,
-                            fileTotalBytes = if (totalExpected >= 0L) totalExpected else totalRead,
-                        ),
-                    )
+                    outputStream.flush()
+                } finally {
+                    buffer.fill(0)
                 }
-                outputStream.flush()
                 dataSocketRef.compareAndSet(dataSocket, null)
                 runCatching { dataSocket.close() }
 
                 currentCoroutineContext().ensureActive()
                 val doneReply = readCurrentReply()
+                if (doneReply.code == 550) {
+                    throw ConsoleFtpException(FtpErrorCode.SOURCE_UNAVAILABLE, replyCode = 550, detail = fileName)
+                }
                 if (doneReply.code !in 200..299) {
                     throw ConsoleFtpException(FtpErrorCode.TRANSFER_FAILED, replyCode = doneReply.code, detail = fileName)
                 }
@@ -1808,8 +2062,130 @@ class ConsoleFtpClient(
         val openInputStream: () -> InputStream,
     )
 
+    internal class ZeroingFtpByteSink(initialSize: Int = 4096) : OutputStream(), AutoCloseable {
+        private var buf = ByteArray(initialSize.coerceAtLeast(16))
+        private var count = 0
+
+        val size: Int get() = count
+
+        override fun write(b: Int) {
+            ensureCapacity(count + 1)
+            buf[count++] = b.toByte()
+        }
+
+        override fun write(src: ByteArray, off: Int, len: Int) {
+            if (off < 0 || len < 0 || off + len > src.size) {
+                throw IndexOutOfBoundsException("off=$off len=$len size=${src.size}")
+            }
+            if (len == 0) return
+            ensureCapacity(count + len)
+            src.copyInto(buf, destinationOffset = count, startIndex = off, endIndex = off + len)
+            count += len
+        }
+
+        fun copyBytes(): ByteArray = buf.copyOf(count)
+
+        fun wipe() {
+            buf.fill(0)
+            count = 0
+        }
+
+        override fun close() = wipe()
+
+        private fun ensureCapacity(needed: Int) {
+            if (needed <= buf.size) return
+            var nextSize = buf.size
+            while (nextSize < needed) {
+                nextSize = if (nextSize > Int.MAX_VALUE / 2) needed else nextSize * 2
+            }
+            val old = buf
+            val grown = ByteArray(nextSize)
+            old.copyInto(grown, destinationOffset = 0, startIndex = 0, endIndex = count)
+            old.fill(0)
+            buf = grown
+        }
+    }
+
+    private sealed class ListingCommandOutcome {
+        data object UnsupportedCommand : ListingCommandOutcome()
+        data class Entries(val entries: List<FtpRemoteEntry>) : ListingCommandOutcome()
+    }
+
+    private class BoundedUtf8ListingReader(
+        private val input: InputStream,
+        private val maxLineBytes: Int = MAX_LISTING_LINE_BYTES,
+        private val onAbortClose: () -> Unit,
+    ) {
+        private val chunk = ByteArray(8_192)
+        private var chunkPos = 0
+        private var chunkLimit = 0
+        private var lineBuf = ByteArray(512)
+        private var skipNextLf = false
+        private var eof = false
+
+        suspend fun readLine(): String? {
+            if (eof) return null
+            var lineLen = 0
+            while (true) {
+                if (chunkPos >= chunkLimit) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(chunk)
+                    if (read < 0) {
+                        eof = true
+                        return if (lineLen == 0) {
+                            null
+                        } else {
+                            val out = String(lineBuf, 0, lineLen, Charsets.UTF_8)
+                            lineBuf.fill(0, 0, lineLen)
+                            out
+                        }
+                    }
+                    if (read == 0) continue
+                    chunkPos = 0
+                    chunkLimit = read
+                }
+
+                val b = chunk[chunkPos++].toInt() and 0xFF
+                if (skipNextLf) {
+                    skipNextLf = false
+                    if (b == '\n'.code) {
+                        continue
+                    }
+                }
+                if (b == '\r'.code) {
+                    skipNextLf = true
+                    val out = String(lineBuf, 0, lineLen, Charsets.UTF_8)
+                    if (lineLen > 0) lineBuf.fill(0, 0, lineLen)
+                    return out
+                }
+                if (b == '\n'.code) {
+                    val out = String(lineBuf, 0, lineLen, Charsets.UTF_8)
+                    if (lineLen > 0) lineBuf.fill(0, 0, lineLen)
+                    return out
+                }
+                if (lineLen >= maxLineBytes) {
+                    if (lineLen > 0) lineBuf.fill(0, 0, lineLen)
+                    onAbortClose()
+                    throw ConsoleFtpException(
+                        FtpErrorCode.TOO_LARGE,
+                        detail = "Directory listing line too long",
+                    )
+                }
+                if (lineLen == lineBuf.size) {
+                    val nextCap = minOf(lineBuf.size * 2, maxLineBytes)
+                    val grown = ByteArray(nextCap)
+                    lineBuf.copyInto(grown, 0, 0, lineLen)
+                    lineBuf.fill(0)
+                    lineBuf = grown
+                }
+                lineBuf[lineLen++] = b.toByte()
+            }
+        }
+    }
+
     internal enum class FtpAccessMode {
         READ,
+        READ_ACT_DAT,
         WRITE_UPLOAD,
         RESTORE_TARGET_DIR,
     }
@@ -1832,14 +2208,19 @@ class ConsoleFtpClient(
         const val DEFAULT_MAX_DOWNLOAD_BYTES = 32L * 1024L * 1024L
         const val MAX_IN_MEMORY_DOWNLOAD_BYTES = 64L * 1024L * 1024L
         const val MAX_XREGISTRY_BYTES = 4L * 1024L * 1024L
+        const val DEFAULT_MAX_ACT_DAT_BYTES = 65_536L
 
         private const val MAX_LOCAL_USERNAME_BYTES = 256L
         private const val LOCAL_USERNAME_FILE = "localusername"
+        private const val ACT_DAT_FILE_NAME = "act.dat"
         private const val MAX_DIRECTORY_ENTRIES = 10_000
+        private const val MAX_LISTING_LINE_BYTES = 16 * 1024
+        private const val MAX_IGNORED_LISTING_LINES = 64
         private const val MAX_REPLY_LINES = 64
 
         private val PASV_REGEX = Regex("""(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3}),(\d{1,3})""")
         private val USER_ID8_REGEX = Regex("""^\d{8}$""")
+        private val ACT_DAT_REMOTE_PATH_REGEX = Regex("""^/dev_hdd0/home/\d{8}/exdata/act\.dat$""")
         private val STAGING_ID_REGEX = Regex("""^[A-Za-z0-9_-]{4,48}$""")
         private val UNIX_LIST_REGEX = Regex(
             """^([d-])([rwxstST-]{9})\s+\d+\s+\S+\s+\S+\s+(\d+)\s+([A-Za-z]{3})\s+(\d{1,2})\s+(\d{2}:\d{2}|\d{4})\s+(.+)$""",
@@ -1976,6 +2357,16 @@ class ConsoleFtpClient(
             mode: FtpAccessMode,
             allowXRegistryRead: Boolean = false,
         ) {
+            if (hasControlChars(normalizedPath)) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_INPUT, detail = "Control char in path")
+            }
+            if (!normalizedPath.startsWith('/') || '\\' in normalizedPath) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_REMOTE_PATH, detail = normalizedPath)
+            }
+            val rawParts = normalizedPath.split('/')
+            if (rawParts.drop(1).any { it == "." || it == ".." || ".." in it }) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_REMOTE_PATH, detail = normalizedPath)
+            }
             if (normalizedPath == "/") {
                 throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
             }
@@ -2000,12 +2391,18 @@ class ConsoleFtpClient(
                 throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
             }
 
+            if (mode == FtpAccessMode.READ_ACT_DAT) {
+                if (ACT_DAT_REMOTE_PATH_REGEX.matches(normalizedPath)) return
+                throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
+            }
+
             val segments = normalizedPath.split('/').filter { it.isNotEmpty() }
             if (segments.isEmpty() || segments[0] != "dev_hdd0") {
                 throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
             }
 
             when (mode) {
+                FtpAccessMode.READ_ACT_DAT -> Unit
                 FtpAccessMode.RESTORE_TARGET_DIR -> {
                     // Destino de restore em staging deve ser uma pasta específica de save ou subpasta em vmc.
                     val isUserSaveFolder = segments.size == 5 &&
@@ -2035,6 +2432,10 @@ class ConsoleFtpClient(
                         return
                     }
                     if (segments.size >= 3 && segments[1] == "home" && USER_ID8_REGEX.matches(segments[2])) {
+                        // Subárvore exdata: bloqueada para todos os modos genéricos (exige READ_ACT_DAT dedicado).
+                        if (segments.size >= 4 && segments[3].equals("exdata", ignoreCase = true)) {
+                            throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
+                        }
                         return
                     }
 
@@ -2059,6 +2460,14 @@ class ConsoleFtpClient(
                     throw ConsoleFtpException(FtpErrorCode.ACCESS_DENIED_PATH, detail = normalizedPath)
                 }
             }
+        }
+
+        internal fun isExdataSubtree(normalizedPath: String): Boolean {
+            val segments = normalizedPath.split('/').filter { it.isNotEmpty() }
+            return segments.size >= 4 &&
+                segments[0] == "dev_hdd0" &&
+                segments[1] == "home" &&
+                segments[3].equals("exdata", ignoreCase = true)
         }
 
         internal fun splitParentAndName(normalizedPath: String): Pair<String, String> {

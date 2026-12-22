@@ -23,7 +23,7 @@ class CellDroidKitApp : Application() {
         }
         PkgRuntimeMemory.configurePoolBudget(poolBudget)
         container = AppContainer(this)
-        runCatching { container.cdkModuleRegistry.cleanupPendingGc() }
+        container.cdkModuleRegistry.startBootstrapAsync(container.appScope)
     }
 
     @Suppress("DEPRECATION")

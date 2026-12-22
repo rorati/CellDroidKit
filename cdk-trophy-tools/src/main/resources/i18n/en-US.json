@@ -1,6 +1,6 @@
 {
   "module.name": "Trophy Tools",
-  "module.description": "Inspect, validate, translate, edit icons, and rebuild custom TRP and SFM trophy projects.",
+  "module.description": "Inspect, validate, translate, edit icons, and rebuild custom PS3 TRP and SFM trophy projects.",
   "tab.project": "Project",
   "tab.trophies": "Trophies",
   "tab.editor": "Editor",

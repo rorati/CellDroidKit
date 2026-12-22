@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import dev.celldroid.core.crypto.UnifiedKeyBundle
 import dev.celldroid.kit.console.ConsoleConnectionManager
 import dev.celldroid.kit.console.ConsoleConnectionState
 import dev.celldroid.kit.data.PkgCryptoProvider
@@ -18,6 +19,14 @@ import kotlinx.coroutines.CoroutineScope
 
 const val ROUTE_SAVE_TOOLS = "save_tools"
 const val SAVE_TOOLS_BUILTIN_ID = "builtin-save-tools"
+
+data class UnifiedSaveBundleOutcome(
+    val mainEntryCount: Int = 0,
+    val saveItemCount: Int = 0,
+    val skippedSaveItemCount: Int = 0,
+    val saveVaultAvailable: Boolean = true,
+    val mainVaultPersisted: Boolean = false,
+)
 
 interface SaveToolsFeatureEntry {
     val isIncluded: Boolean
@@ -57,8 +66,21 @@ interface SaveToolsFeatureEntry {
         modifier: Modifier = Modifier,
     )
 
+    fun importUnifiedKeyBundleAtomically(bundle: UnifiedKeyBundle): UnifiedSaveBundleOutcome =
+        importUnifiedSaveBundle(bundle)
+
+    fun importUnifiedSaveBundle(bundle: UnifiedKeyBundle): UnifiedSaveBundleOutcome =
+        UnifiedSaveBundleOutcome(
+            skippedSaveItemCount = bundle.savePayloadCount(),
+            saveVaultAvailable = false,
+            mainVaultPersisted = false,
+        )
+
     @Composable
     fun KeysSettingsSection(
+        activeConsole: ConsoleProfile? = null,
+        consoleState: ConsoleConnectionState = ConsoleConnectionState.Disconnected,
+        onOpenConsoleConnect: () -> Unit = {},
         onShowMessage: (String) -> Unit,
         modifier: Modifier = Modifier,
     )

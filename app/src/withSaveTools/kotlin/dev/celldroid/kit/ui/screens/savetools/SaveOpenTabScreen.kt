@@ -1,5 +1,6 @@
 package dev.celldroid.kit.ui.screens.savetools
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,10 +19,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Archive
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
@@ -34,6 +38,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Warning
@@ -68,6 +73,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -80,6 +87,7 @@ import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.formatByteSize
 import dev.celldroid.kit.net.RemoteSaveCategory
 import dev.celldroid.kit.net.RemoteSaveEntry
+import dev.celldroid.kit.save.SaveSecretMasker
 import dev.celldroid.kit.save.SaveVaultStatus
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
@@ -88,6 +96,9 @@ import dev.celldroid.save.SaveFormatKind
 import dev.celldroid.save.SavePathSafety
 import dev.celldroid.save.SavePlatform
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -135,12 +146,46 @@ fun SaveOpenTabScreen(
     onSelectRemoteUser: (String) -> Unit,
     onCaptureRemoteProfile: () -> Unit,
     onDownloadAndOpenRemoteSave: (RemoteSaveEntry) -> Unit,
+    onPickLibraryLocalFolder: () -> Unit = {},
+    onPickLibrarySafFolder: () -> Unit = {},
+    onRefreshLibrary: () -> Unit = {},
+    onCancelLibraryScan: () -> Unit = {},
+    onClearLibrary: () -> Unit = {},
+    onLibrarySearchQueryChange: (String) -> Unit = {},
+    onSelectLibraryFilter: (SaveLibraryFilter) -> Unit = {},
+    onSelectLibrarySort: (SaveLibrarySort) -> Unit = {},
+    onToggleLibrarySelection: (itemId: String, expectedRootKey: String, expectedScanGeneration: Long) -> Unit = { _, _, _ -> },
+    onSelectVisibleLibraryItems: () -> Unit = {},
+    onClearLibrarySelection: () -> Unit = {},
+    onOpenLibrarySave: (SaveLibraryItemUi) -> Unit = {},
+    loadLibraryThumbnail: suspend (SaveLibraryItemUi) -> Bitmap? = { null },
+    onBatchResignSelected: () -> Unit = {},
+    onBatchUnlockSelected: () -> Unit = {},
+    onBatchVerifySelected: () -> Unit = {},
+    onBatchBackupSelected: () -> Unit = {},
     contentBottomPadding: Dp = 160.dp,
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val configuration = LocalConfiguration.current
     val openSave = session.openSave
+    val library = session.library
     val noneText = stringResource(R.string.save_keys_none_value)
+
+    val libraryListState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
+    val inspectorListState = remember(openSave?.sourcePathLabel) { LazyListState() }
+
+    val visibleLibraryItems = remember(
+        library.items,
+        library.searchQuery,
+        library.filter,
+        library.sort,
+    ) {
+        library.visibleItems()
+    }
+    val dateFormatter = remember(configuration) {
+        DateFormat.getDateInstance(DateFormat.SHORT)
+    }
 
     var showRebuildDialog by rememberSaveable { mutableStateOf(false) }
     var rebuildVersion by rememberSaveable { mutableIntStateOf(4) }
@@ -151,6 +196,7 @@ fun SaveOpenTabScreen(
     var reRegionNewTitle by rememberSaveable { mutableStateOf("") }
 
     LazyColumn(
+        state = if (openSave == null) libraryListState else inspectorListState,
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(
             start = MdSpacing.md,
@@ -184,6 +230,437 @@ fun SaveOpenTabScreen(
         }
 
         if (openSave == null) {
+            // Biblioteca de pastas SAVEDATA (Seção 5.12)
+            item(key = "save_lib_header_card") {
+                Surface(
+                    shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                    color = CellDroidCardTokens.cardFill(),
+                    border = CellDroidCardTokens.cardBorder(accent = library.isLoaded),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(MdSpacing.md),
+                        verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.save_lib_card_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (library.isLoaded) {
+                                IconButton(
+                                    onClick = onRefreshLibrary,
+                                    enabled = !library.isScanning && !session.isBusy,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = stringResource(R.string.save_lib_refresh_cd),
+                                    )
+                                }
+                                IconButton(
+                                    onClick = onClearLibrary,
+                                    enabled = !session.isBusy,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = stringResource(R.string.action_close),
+                                    )
+                                }
+                            }
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                        ) {
+                            Button(
+                                onClick = onPickLibraryLocalFolder,
+                                enabled = !library.isScanning && !session.isBusy,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                            ) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.save_lib_pick_local_cta))
+                            }
+                            FilledTonalButton(
+                                onClick = onPickLibrarySafFolder,
+                                enabled = !library.isScanning && !session.isBusy,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                            ) {
+                                Icon(Icons.Rounded.Usb, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(R.string.save_lib_pick_saf_cta))
+                            }
+                        }
+
+                        if (library.isScanning) {
+                            Surface(
+                                shape = RoundedCornerShape(MdSpacing.md),
+                                color = scheme.secondaryContainer,
+                                contentColor = scheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(MdSpacing.md),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                ) {
+                                    ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
+                                    Text(
+                                        text = stringResource(R.string.save_lib_scanning),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        onClick = onCancelLibraryScan,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Text(stringResource(R.string.save_lib_cancel_scan_cta))
+                                    }
+                                }
+                            }
+                        }
+
+                        if (library.isLoaded) {
+                            val formattedLibRoot = remember(library.sourceDisplayLabel) {
+                                formatSavePathForDisplay(library.sourceDisplayLabel, showLeafFirst = true)
+                            }
+                            if (formattedLibRoot.isNotBlank()) {
+                                Text(
+                                    text = formattedLibRoot,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = scheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+
+                            val savesSegment = if (library.summary.totalSaves == 0) {
+                                stringResource(R.string.save_lib_summary_saves_zero)
+                            } else {
+                                pluralStringResource(
+                                    R.plurals.save_lib_summary_saves,
+                                    library.summary.totalSaves,
+                                    library.summary.totalSaves,
+                                )
+                            }
+                            val withKeySegment = stringResource(
+                                R.string.save_lib_summary_with_key,
+                                library.summary.keyAvailableCount,
+                            )
+                            val withoutKeySegment = stringResource(
+                                R.string.save_lib_summary_without_key,
+                                library.summary.missingKeyCount,
+                            )
+                            val unlockedSegment = if (library.summary.unprotectedCount == 0) {
+                                stringResource(R.string.save_lib_summary_unlocked_zero)
+                            } else {
+                                pluralStringResource(
+                                    R.plurals.save_lib_summary_unlocked,
+                                    library.summary.unprotectedCount,
+                                    library.summary.unprotectedCount,
+                                )
+                            }
+                            val lockedSegment = if (library.summary.copyProtectedCount == 0) {
+                                stringResource(R.string.save_lib_summary_locked_zero)
+                            } else {
+                                pluralStringResource(
+                                    R.plurals.save_lib_summary_locked,
+                                    library.summary.copyProtectedCount,
+                                    library.summary.copyProtectedCount,
+                                )
+                            }
+                            val summaryLineText = composeLibrarySummarySegments(
+                                savesSegment = savesSegment,
+                                withKeySegment = withKeySegment,
+                                withoutKeySegment = withoutKeySegment,
+                                unlockedSegment = unlockedSegment,
+                                lockedSegment = lockedSegment,
+                            )
+                            Text(
+                                text = summaryLineText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.onSurfaceVariant,
+                            )
+
+                            if (library.truncatedAtLimit) {
+                                Surface(
+                                    shape = RoundedCornerShape(MdSpacing.sm),
+                                    color = scheme.secondaryContainer,
+                                    contentColor = scheme.onSecondaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(MdSpacing.sm),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Warning,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Text(
+                                            text = stringResource(
+                                                R.string.save_lib_truncated_note,
+                                                SaveToolsController.MAX_LIBRARY_SAVES,
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = library.searchQuery,
+                                onValueChange = onLibrarySearchQueryChange,
+                                singleLine = true,
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Search, contentDescription = null)
+                                },
+                                trailingIcon = if (library.searchQuery.isNotEmpty()) {
+                                    {
+                                        IconButton(onClick = { onLibrarySearchQueryChange("") }) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = stringResource(R.string.action_clear),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    null
+                                },
+                                label = { Text(stringResource(R.string.save_lib_search_hint)) },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+
+                            val filterOptions = listOf(
+                                SaveLibraryFilter.ALL to R.string.save_lib_filter_all,
+                                SaveLibraryFilter.KEY_AVAILABLE to R.string.save_lib_filter_decryptable,
+                                SaveLibraryFilter.MISSING_KEY to R.string.save_lib_filter_missing_key,
+                                SaveLibraryFilter.UNPROTECTED to R.string.save_lib_filter_unprotected,
+                                SaveLibraryFilter.COPY_PROTECTED to R.string.save_lib_filter_copy_protected,
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                items(
+                                    items = filterOptions,
+                                    key = { (filter, _) -> "filter_${filter.name}" },
+                                ) { (filterOption, labelRes) ->
+                                    FilterChip(
+                                        selected = library.filter == filterOption,
+                                        onClick = { onSelectLibraryFilter(filterOption) },
+                                        label = { Text(stringResource(labelRes)) },
+                                    )
+                                }
+                            }
+
+                            val sortOptions = listOf(
+                                SaveLibrarySort.TITLE to R.string.save_lib_sort_title,
+                                SaveLibrarySort.TITLE_ID to R.string.save_lib_sort_title_id,
+                                SaveLibrarySort.LAST_MODIFIED to R.string.save_lib_sort_date,
+                            )
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                items(
+                                    items = sortOptions,
+                                    key = { (sort, _) -> "sort_${sort.name}" },
+                                ) { (sortOption, labelRes) ->
+                                    FilterChip(
+                                        selected = library.sort == sortOption,
+                                        onClick = { onSelectLibrarySort(sortOption) },
+                                        label = { Text(stringResource(labelRes)) },
+                                    )
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                itemVerticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AssistChip(
+                                    onClick = onSelectVisibleLibraryItems,
+                                    enabled = visibleLibraryItems.isNotEmpty() && !session.isBusy && !library.isScanning,
+                                    label = { Text(stringResource(R.string.save_lib_select_visible)) },
+                                )
+                                if (library.selectedIds.isNotEmpty()) {
+                                    AssistChip(
+                                        onClick = onClearLibrarySelection,
+                                        enabled = !session.isBusy && !library.isScanning,
+                                        label = { Text(stringResource(R.string.save_lib_clear_selection)) },
+                                    )
+                                    val selectedCount = library.selectedIds.size
+                                    SaveNeutralBadge(
+                                        text = if (selectedCount == 0) {
+                                            stringResource(R.string.save_lib_selected_count_zero)
+                                        } else {
+                                            pluralStringResource(
+                                                R.plurals.save_lib_selected_count,
+                                                selectedCount,
+                                                selectedCount,
+                                            )
+                                        },
+                                        accent = true,
+                                    )
+                                }
+                            }
+
+                            if (library.selectedIds.isNotEmpty()) {
+                                val selectedItems = remember(library.items, library.selectedIds) {
+                                    library.items.filter { it.id in library.selectedIds }
+                                }
+                                val anySelectedHasPfd = remember(selectedItems) {
+                                    selectedItems.any { it.hasPfd }
+                                }
+                                val hasActiveProfile = vaultStatus.activeProfile != null
+                                val pfdReadyIfNeeded = !anySelectedHasPfd || vaultStatus.hasCorePfdKeys
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                ) {
+                                    Button(
+                                        onClick = onBatchResignSelected,
+                                        enabled = !session.isBusy && !library.isScanning && hasActiveProfile && pfdReadyIfNeeded,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.Person, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.save_lib_batch_resign))
+                                    }
+                                    FilledTonalButton(
+                                        onClick = onBatchUnlockSelected,
+                                        enabled = !session.isBusy && !library.isScanning && pfdReadyIfNeeded,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.save_lib_batch_unlock))
+                                    }
+                                    FilledTonalButton(
+                                        onClick = onBatchVerifySelected,
+                                        enabled = !session.isBusy && !library.isScanning && pfdReadyIfNeeded,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.save_lib_batch_verify))
+                                    }
+                                    FilledTonalButton(
+                                        onClick = onBatchBackupSelected,
+                                        enabled = !session.isBusy && !library.isScanning,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.Archive, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(stringResource(R.string.save_lib_batch_backup))
+                                    }
+                                    if (!hasActiveProfile || !pfdReadyIfNeeded) {
+                                        OutlinedButton(
+                                            onClick = onOpenKeysSettings,
+                                            shapes = ButtonDefaults.shapes(),
+                                        ) {
+                                            Text(stringResource(R.string.save_cta_open_keys))
+                                        }
+                                    }
+                                }
+                            }
+
+                            library.lastBatchVerifyResult?.let { ver ->
+                                val hasFailures = ver.failedCount > 0
+                                val fullyVerifiedOk = !hasFailures &&
+                                    ver.incompleteMissingKeyCount == 0 &&
+                                    ver.verifiedOkCount > 0
+                                Surface(
+                                    shape = RoundedCornerShape(MdSpacing.sm),
+                                    color = if (hasFailures) scheme.errorContainer else scheme.secondaryContainer,
+                                    contentColor = if (hasFailures) scheme.onErrorContainer else scheme.onSecondaryContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(MdSpacing.sm),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    ) {
+                                        Icon(
+                                            imageVector = if (fullyVerifiedOk) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Text(
+                                            text = stringResource(
+                                                R.string.save_lib_verify_summary,
+                                                ver.verifiedOkCount,
+                                                ver.failedCount,
+                                                ver.incompleteOrSkippedCount,
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (library.isLoaded && !library.isScanning) {
+                if (visibleLibraryItems.isEmpty()) {
+                    item(key = "save_lib_empty_filtered") {
+                        Surface(
+                            shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+                            color = CellDroidCardTokens.cardFill(),
+                            border = CellDroidCardTokens.cardBorder(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.save_lib_empty_filtered),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = scheme.onSurfaceVariant,
+                                modifier = Modifier.padding(MdSpacing.md),
+                            )
+                        }
+                    }
+                } else {
+                    items(
+                        items = visibleLibraryItems,
+                        key = { "${it.sourceRootKey}:${it.id}:${it.documentUriString.orEmpty()}" },
+                    ) { item ->
+                        SaveLibraryRowCard(
+                            item = item,
+                            isSelected = item.id in library.selectedIds,
+                            enabled = !session.isInspecting && !library.isScanning && !session.isBusy,
+                            dateFormatter = dateFormatter,
+                            loadLibraryThumbnail = loadLibraryThumbnail,
+                            onToggleSelection = {
+                                if (!library.isScanning) {
+                                    onToggleLibrarySelection(
+                                        item.id,
+                                        library.sourceRootKey,
+                                        library.committedScanGeneration,
+                                    )
+                                }
+                            },
+                            onOpenSave = { onOpenLibrarySave(item) },
+                        )
+                    }
+                }
+            }
+
             // Card de abertura inicial (Função #1 + #4 Template SFO)
             item(key = "open_empty_card") {
                 Surface(
@@ -964,12 +1441,19 @@ fun SaveOpenTabScreen(
             }
         }
 
-        // Card Console Conectado via FTP / HTTP (Funções #14b e #14c)
+        // Card Conexão com o PS3 via FTP / HTTP (Funções #14b e #14c)
         item(key = "open_remote_console_card") {
+            val hasConfiguredHost = activeConsole != null && activeConsole.host.isNotBlank()
+            val statusBadgeText = when {
+                consoleOnline && hasConfiguredHost -> activeConsole!!.host
+                hasConfiguredHost ->
+                    "${activeConsole!!.host} · ${stringResource(R.string.console_chip_status_disconnected)}"
+                else -> stringResource(R.string.console_status_disconnected)
+            }
             Surface(
                 shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
                 color = CellDroidCardTokens.cardFill(),
-                border = CellDroidCardTokens.cardBorder(accent = consoleOnline),
+                border = CellDroidCardTokens.cardBorder(accent = consoleOnline && hasConfiguredHost),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(
@@ -988,13 +1472,12 @@ fun SaveOpenTabScreen(
                             modifier = Modifier.weight(1f),
                         )
                         SaveNeutralBadge(
-                            text = activeConsole?.host?.takeIf { it.isNotBlank() }
-                                ?: stringResource(R.string.save_req_console_online),
-                            accent = consoleOnline,
+                            text = statusBadgeText,
+                            accent = consoleOnline && hasConfiguredHost,
                         )
                     }
 
-                    if (activeConsole == null || activeConsole.host.isBlank()) {
+                    if (!consoleOnline || !hasConfiguredHost) {
                         MissingRequirementCallout(
                             hint = stringResource(R.string.save_missing_console_hint),
                             ctaLabel = stringResource(R.string.save_cta_connect_console),
@@ -1218,6 +1701,188 @@ fun SaveOpenTabScreen(
             }
         },
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SaveLibraryRowCard(
+    item: SaveLibraryItemUi,
+    isSelected: Boolean,
+    enabled: Boolean,
+    dateFormatter: DateFormat,
+    loadLibraryThumbnail: suspend (SaveLibraryItemUi) -> Bitmap?,
+    onToggleSelection: () -> Unit,
+    onOpenSave: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    var thumbnail by remember(item.sourceRootKey, item.id) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(item.sourceRootKey, item.id, item.modifiedEpochMs) {
+        thumbnail = loadLibraryThumbnail(item)
+    }
+
+    val formattedDate = remember(item.modifiedEpochMs, dateFormatter) {
+        if (item.modifiedEpochMs > 0L) {
+            runCatching { dateFormatter.format(Date(item.modifiedEpochMs)) }.getOrNull()
+        } else {
+            null
+        }
+    }
+    val metaLine = remember(item.titleId, item.regionCode, formattedDate) {
+        listOfNotNull(
+            item.titleId.takeIf { it.isNotBlank() },
+            item.regionCode.takeIf { it.isNotBlank() },
+            formattedDate?.takeIf { it.isNotBlank() },
+        ).joinToString(" · ")
+    }
+
+    Surface(
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        color = if (isSelected) scheme.secondaryContainer.copy(alpha = 0.55f) else CellDroidCardTokens.cardFill(),
+        border = CellDroidCardTokens.cardBorder(accent = isSelected),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(CellDroidCardTokens.OuterCorner))
+            .clickable(enabled = enabled, onClick = onOpenSave),
+    ) {
+        Column(
+            modifier = Modifier.padding(MdSpacing.sm),
+            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = scheme.surfaceContainerHighest,
+                    modifier = Modifier.size(width = 84.dp, height = 48.dp),
+                ) {
+                    val bmp = thumbnail
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = scheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = item.title.ifBlank { item.folderName },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (item.subTitle.isNotBlank()) {
+                        Text(
+                            text = item.subTitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (metaLine.isNotBlank()) {
+                        Text(
+                            text = metaLine,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { if (enabled) onToggleSelection() },
+                    enabled = enabled,
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                SaveNeutralBadge(
+                    text = stringResource(
+                        if (item.isCopyProtected) R.string.save_badge_copy_protected
+                        else R.string.save_badge_copy_allowed,
+                    ),
+                )
+                val (keyBadgeRes, keyAccent) = when (item.keyStatus) {
+                    SaveLibraryKeyStatus.KEY_AVAILABLE -> R.string.save_lib_badge_key_ok to true
+                    SaveLibraryKeyStatus.MISSING_KEY -> R.string.save_lib_badge_key_missing to false
+                    SaveLibraryKeyStatus.UNPROTECTED -> R.string.save_lib_badge_unprotected to false
+                }
+                SaveNeutralBadge(
+                    text = stringResource(keyBadgeRes),
+                    accent = keyAccent,
+                )
+                val ownerLabel = formatLibraryOwnerMaskOrNull(
+                    maskedAccountId = item.maskedAccountId,
+                    maskedUserId = item.maskedUserId,
+                ) ?: stringResource(R.string.save_lib_no_account)
+                SaveNeutralBadge(text = ownerLabel)
+            }
+        }
+    }
+}
+
+internal fun composeLibrarySummarySegments(
+    savesSegment: String,
+    withKeySegment: String,
+    withoutKeySegment: String,
+    unlockedSegment: String,
+    lockedSegment: String,
+): String = listOf(
+    savesSegment,
+    withKeySegment,
+    withoutKeySegment,
+    unlockedSegment,
+    lockedSegment,
+).joinToString(" · ")
+
+internal fun formatLibraryCounterText(
+    count: Int,
+    zeroText: String,
+    onePattern: String,
+    otherPattern: String,
+    locale: Locale = Locale.ROOT,
+): String = when (count) {
+    0 -> zeroText
+    1 -> String.format(locale, onePattern, count)
+    else -> String.format(locale, otherPattern, count)
+}
+
+internal fun formatLibraryOwnerMaskOrNull(
+    maskedAccountId: String?,
+    maskedUserId: String?,
+): String? {
+    val candidate = maskedAccountId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: maskedUserId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: return null
+    if (candidate.startsWith(SaveSecretMasker.MASK_PREFIX)) {
+        return candidate
+    }
+    return SaveSecretMasker.maskHexOrNull(candidate)
 }
 
 @Composable

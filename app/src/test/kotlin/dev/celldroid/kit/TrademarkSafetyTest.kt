@@ -9,8 +9,9 @@ import javax.xml.parsers.DocumentBuilderFactory
 
 class TrademarkSafetyTest {
     // O sublinhado também delimita termos em nomes de chaves e caminhos.
+    // Siglas autorizadas na Seção 5.9: PS1, PS2, PS3, PSP.
     private val forbiddenTrademarkRegex = Regex(
-        """(?<![A-Za-z0-9])(sony|playstation|ps[1-5x]|psn|psp|psvita|vita|dualshock|sixaxis)(?![A-Za-z0-9])""",
+        """(?<![A-Za-z0-9])(sony|playstation|ps[45x]|psn|psvita|vita|dualshock|sixaxis)(?![A-Za-z0-9])""",
         RegexOption.IGNORE_CASE,
     )
     @Test
@@ -53,12 +54,14 @@ class TrademarkSafetyTest {
         "pkg_platform_chip_c2",
         "pkg_platform_chip_c1",
         "pkg_platform_chip_p",
+        "pkg_platform_chip_unknown",
     )
     private val isoToolsPlatformStringKeys = setOf(
         "iso_platform_chip_c3",
         "iso_platform_chip_c2",
         "iso_platform_chip_c1",
         "iso_platform_chip_p",
+        "iso_platform_chip_unknown",
         "iso_ftp_folder_c3",
         "iso_ftp_folder_c2",
         "iso_ftp_folder_c1",
@@ -115,7 +118,12 @@ class TrademarkSafetyTest {
         assertFalse(isProtocolLiteral("SfoTemplateFactory.kt", "PS3_SYSTEM_VER", "error(", ")"))
         assertFalse(isProtocolLiteral("IsoFormatModels.kt", "PS3_GAME", "val title = ", ""))
         assertFalse(isProtocolLiteral("TitleUpdateChecker.kt", "playstation", "throw Exception(", ")"))
-        assertTrue(forbiddenTrademarkRegex.containsMatchIn("Código PS3_GAME inválido"))
+        assertTrue(forbiddenTrademarkRegex.containsMatchIn("Código PS4_GAME inválido"))
+        assertTrue(forbiddenTrademarkRegex.containsMatchIn("PlayStation"))
+        assertFalse(forbiddenTrademarkRegex.containsMatchIn("PS3"))
+        assertFalse(forbiddenTrademarkRegex.containsMatchIn("PS2"))
+        assertFalse(forbiddenTrademarkRegex.containsMatchIn("PS1"))
+        assertFalse(forbiddenTrademarkRegex.containsMatchIn("PSP"))
     }
 
     @Test
@@ -134,10 +142,7 @@ class TrademarkSafetyTest {
                     (file.extension == "json" && "/resources/i18n/" in file.invariantSeparatorsPath))
             }.forEach { file ->
                 file.readLines().forEachIndexed { i, line ->
-                    val stringKey = if (file.name == "strings.xml") stringKeyAttrRegex.find(line)?.groupValues?.get(1) else null
-                    if (stringKey !in allPlatformStringKeys) {
-                        checkText(file, line, i + 1)
-                    }
+                    checkText(file, line, i + 1)
                 }
             }
 
@@ -193,9 +198,7 @@ class TrademarkSafetyTest {
                 val key = node.attributes.getNamedItem("name").nodeValue
                 assertFalse("Chave duplicada: $key", key in formats)
                 if (key == "app_name") assertEquals("CellDroidKit", node.textContent)
-                if (key !in allPlatformStringKeys) {
-                    assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
-                }
+                assertFalse(key, forbiddenTrademarkRegex.containsMatchIn(node.textContent))
                 formats[key] = placeholder.findAll(node.textContent).map { it.value }.sorted().toList()
             }
             assertTrue("app_name" in formats)

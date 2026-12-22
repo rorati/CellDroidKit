@@ -26,7 +26,7 @@
   "defaultProfile.SAVES": "Save backup",
   "defaultProfile.THEMES": "Theme backup",
   "defaultProfile.SETTINGS": "Exportable settings",
-  "security.mandatoryNotice": "Active protection: tokens, passwords, licenses, Console identifiers, and vault files are always excluded or scrubbed.",
+  "security.mandatoryNotice": "Active protection: tokens, passwords, licenses, PS3 identifiers, and vault files are always excluded or scrubbed.",
   "prof.empty.title": "No saved profiles",
   "prof.empty.body": "Choose a category below, select source and destination locations, and save your first backup profile.",
   "prof.selectorLabel": "Active profile",

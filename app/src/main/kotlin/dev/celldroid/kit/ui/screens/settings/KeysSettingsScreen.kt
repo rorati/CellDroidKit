@@ -22,10 +22,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -33,17 +36,22 @@ import androidx.compose.material.icons.rounded.FileOpen
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Timeline
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -52,37 +60,46 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
 import dev.celldroid.core.crypto.BinaryKeyBundleParser
 import dev.celldroid.core.crypto.KeyCapability
 import dev.celldroid.core.crypto.KeyParseErrorKind
 import dev.celldroid.core.crypto.KeyParseException
 import dev.celldroid.core.crypto.KeyVaultCorruptedException
+import dev.celldroid.core.crypto.ScetoolKeyParser
+import dev.celldroid.core.crypto.UnifiedKeyBundle
 import dev.celldroid.core.crypto.UserKeySet
+import dev.celldroid.core.crypto.UserKeyVault
 import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.core.crypto.ZeroingByteAccumulator
 import dev.celldroid.kit.R
+import dev.celldroid.kit.crypto.AndroidUserKeyVault
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
+import dev.celldroid.kit.ui.screens.savetools.UnifiedSaveBundleOutcome
 import dev.celldroid.kit.ui.theme.MdSpacing
-import java.io.ByteArrayInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -103,6 +120,12 @@ fun KeysSettingsScreen(
     onBack: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
+    onImportUnifiedSaveBundle: (suspend (UnifiedKeyBundle) -> UnifiedSaveBundleOutcome)? = null,
+    onImportExternalKeysText: (suspend (
+        rawText: String,
+        curvesText: String?,
+        allowUnprefixedHexCtype: Boolean,
+    ) -> Result<UserKeyVaultStatus>)? = null,
     extraSection: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -111,10 +134,15 @@ fun KeysSettingsScreen(
     var pendingCurvesMode by rememberSaveable { mutableStateOf(false) }
     var showPasteDialog by rememberSaveable { mutableStateOf(false) }
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
+    var showHelpSheet by rememberSaveable { mutableStateOf(false) }
     var pasteText by remember { mutableStateOf("") }
     var revealPasteText by remember { mutableStateOf(false) }
     var pasteAsCurves by rememberSaveable { mutableStateOf(false) }
-    var busy by rememberSaveable { mutableStateOf(false) }
+    var pendingArchiveUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var archivePassword by remember { mutableStateOf("") }
+    var revealArchivePassword by remember { mutableStateOf(false) }
+    var archivePasswordError by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
 
     DisposableEffect(context) {
         val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
@@ -147,15 +175,16 @@ fun KeysSettingsScreen(
                         val bytes = readBoundedBytes(context, uri, maxRead) { coroutineCtx.ensureActive() }
                             .also { rawBytes = it }
                         coroutineCtx.ensureActive()
-                        val imported = when {
-                            !asCurves && BinaryKeyBundleParser.isZipMagic(bytes) -> {
-                                val parsed = BinaryKeyBundleParser.parseZip(ByteArrayInputStream(bytes))
-                                try {
-                                    coroutineCtx.ensureActive()
-                                    onImportKeySet(parsed).getOrThrow()
-                                } finally {
-                                    parsed.clear()
+                        val msg = when {
+                            !asCurves && (BinaryKeyBundleParser.isZipMagic(bytes) || BinaryKeyBundleParser.isSevenZipMagic(bytes)) -> {
+                                val unified = BinaryKeyBundleParser.parseArchiveUnified(bytes, password = null).use { bundle ->
+                                    applyUnifiedKeyBundle(
+                                        bundle = bundle,
+                                        onImportKeySet = onImportKeySet,
+                                        onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
+                                    )
                                 }
+                                formatUnifiedSuccessMessage(context, unified)
                             }
                             asCurves && BinaryKeyBundleParser.isBinaryCurveTableCandidate(bytes) -> {
                                 val curves = BinaryKeyBundleParser.parseCurvesBinary(bytes)
@@ -166,21 +195,27 @@ fun KeysSettingsScreen(
                                 } finally {
                                     parsed.clear()
                                 }
+                                context.getString(R.string.keys_import_success)
                             }
                             else -> {
                                 if (bytes.size > MAX_IMPORT_BYTES) {
                                     throw KeyImportUiException(R.string.keys_error_file_too_large)
                                 }
-                                val text = String(bytes, Charsets.UTF_8)
+                                val text = decodeExternalKeyText(bytes)
                                 coroutineCtx.ensureActive()
-                                if (asCurves) {
-                                    onImportKeysText("", text).getOrThrow()
-                                } else {
-                                    onImportKeysText(text, null).getOrThrow()
-                                }
+                                importExternalKeysFileText(
+                                    rawText = text,
+                                    asCurves = asCurves,
+                                    vaultCorrupted = status.corrupted,
+                                    corruptedMessage = context.getString(R.string.keys_error_vault_corrupted),
+                                    onImportKeysText = onImportKeysText,
+                                    onImportKeySet = onImportKeySet,
+                                    onImportExternalKeysText = onImportExternalKeysText,
+                                )
+                                context.getString(R.string.keys_import_success)
                             }
                         }
-                        Result.success(imported)
+                        Result.success(msg)
                     } catch (c: CancellationException) {
                         throw c
                     } catch (t: Throwable) {
@@ -192,10 +227,17 @@ fun KeysSettingsScreen(
             } finally {
                 busy = false
             }
-            outcome.onSuccess {
-                onShowMessage(context.getString(R.string.keys_import_success))
+            outcome.onSuccess { successMsg ->
+                onShowMessage(successMsg)
             }.onFailure { err ->
-                onShowMessage(localizeKeyImportError(context, err))
+                if (!asCurves && err is KeyParseException && err.kind == KeyParseErrorKind.PASSWORD_REQUIRED) {
+                    archivePassword = ""
+                    revealArchivePassword = false
+                    archivePasswordError = null
+                    pendingArchiveUriString = uri.toString()
+                } else {
+                    onShowMessage(localizeKeyImportError(context, err))
+                }
             }
         }
     }
@@ -210,19 +252,22 @@ fun KeysSettingsScreen(
                 withContext(Dispatchers.IO) {
                     val coroutineCtx = currentCoroutineContext()
                     val entries = LinkedHashMap<String, ByteArray>()
-                    var parsed: UserKeySet? = null
                     try {
-                        readBinaryKeyTree(context, treeUri, entries) { coroutineCtx.ensureActive() }
+                        readUnifiedKeyTree(context, treeUri, entries) { coroutineCtx.ensureActive() }
                         coroutineCtx.ensureActive()
-                        val keySet = BinaryKeyBundleParser.parseBinaryEntries(entries).also { parsed = it }
-                        coroutineCtx.ensureActive()
-                        Result.success(onImportKeySet(keySet).getOrThrow())
+                        val unified = BinaryKeyBundleParser.parseEntriesUnified(entries).use { bundle ->
+                            applyUnifiedKeyBundle(
+                                bundle = bundle,
+                                onImportKeySet = onImportKeySet,
+                                onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
+                            )
+                        }
+                        Result.success(formatUnifiedSuccessMessage(context, unified))
                     } catch (c: CancellationException) {
                         throw c
                     } catch (t: Throwable) {
                         Result.failure(t)
                     } finally {
-                        parsed?.clear()
                         entries.values.forEach { it.fill(0) }
                         entries.clear()
                     }
@@ -230,8 +275,8 @@ fun KeysSettingsScreen(
             } finally {
                 busy = false
             }
-            outcome.onSuccess {
-                onShowMessage(context.getString(R.string.keys_import_success))
+            outcome.onSuccess { successMsg ->
+                onShowMessage(successMsg)
             }.onFailure { err ->
                 onShowMessage(localizeKeyImportError(context, err))
             }
@@ -260,6 +305,20 @@ fun KeysSettingsScreen(
                     Text(
                         text = stringResource(R.string.keys_screen_title),
                         fontWeight = FontWeight.Bold,
+                    )
+                },
+                actions = {
+                    AssistChip(
+                        onClick = { showHelpSheet = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.keys_help_button)) },
+                        modifier = Modifier.padding(end = 12.dp),
                     )
                 },
             )
@@ -612,7 +671,440 @@ fun KeysSettingsScreen(
             }
         },
     )
+
+    CellDroidAnimatedDialog(
+        visible = pendingArchiveUriString != null,
+        onDismissRequest = {
+            if (!busy) {
+                pendingArchiveUriString = null
+                archivePassword = ""
+                revealArchivePassword = false
+                archivePasswordError = null
+            }
+        },
+        title = { Text(stringResource(R.string.keys_password_dialog_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                Text(
+                    text = stringResource(R.string.keys_password_dialog_hint),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = archivePassword,
+                    onValueChange = {
+                        archivePassword = it.take(256)
+                        archivePasswordError = null
+                    },
+                    singleLine = true,
+                    isError = archivePasswordError != null,
+                    supportingText = archivePasswordError?.let { errText ->
+                        { Text(errText) }
+                    },
+                    visualTransformation = if (revealArchivePassword) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { revealArchivePassword = !revealArchivePassword }) {
+                            Icon(
+                                imageVector = if (revealArchivePassword) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = stringResource(R.string.keys_toggle_visibility_cd),
+                            )
+                        }
+                    },
+                    label = { Text(stringResource(R.string.keys_password_field_label)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val uriStr = pendingArchiveUriString ?: return@Button
+                    val passwordChars = archivePassword.toCharArray()
+                    archivePassword = ""
+                    archivePasswordError = null
+                    busy = true
+                    try {
+                        val job = scope.launch {
+                            val res = try {
+                                withContext(Dispatchers.IO) {
+                                    val coroutineCtx = currentCoroutineContext()
+                                    var rawBytes: ByteArray? = null
+                                    try {
+                                        val bytes = readBoundedBytes(
+                                            context = context,
+                                            uri = Uri.parse(uriStr),
+                                            maxBytes = BinaryKeyBundleParser.MAX_TOTAL_BYTES,
+                                        ) { coroutineCtx.ensureActive() }.also { rawBytes = it }
+                                        coroutineCtx.ensureActive()
+                                        val unified = BinaryKeyBundleParser.parseArchiveUnified(bytes, passwordChars).use { bundle ->
+                                            applyUnifiedKeyBundle(
+                                                bundle = bundle,
+                                                onImportKeySet = onImportKeySet,
+                                                onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
+                                            )
+                                        }
+                                        Result.success(formatUnifiedSuccessMessage(context, unified))
+                                    } catch (c: CancellationException) {
+                                        throw c
+                                    } catch (t: Throwable) {
+                                        Result.failure(t)
+                                    } finally {
+                                        passwordChars.fill('\u0000')
+                                        rawBytes?.fill(0)
+                                    }
+                                }
+                            } finally {
+                                passwordChars.fill('\u0000')
+                                busy = false
+                            }
+                            res.onSuccess { successMsg ->
+                                pendingArchiveUriString = null
+                                revealArchivePassword = false
+                                archivePasswordError = null
+                                onShowMessage(successMsg)
+                            }.onFailure { err ->
+                                if (
+                                    err is KeyParseException &&
+                                    (err.kind == KeyParseErrorKind.WRONG_PASSWORD ||
+                                        err.kind == KeyParseErrorKind.PASSWORD_REQUIRED)
+                                ) {
+                                    val wrongMsg = context.getString(R.string.keys_error_wrong_password)
+                                    archivePasswordError = wrongMsg
+                                    onShowMessage(wrongMsg)
+                                } else {
+                                    pendingArchiveUriString = null
+                                    revealArchivePassword = false
+                                    archivePasswordError = null
+                                    onShowMessage(localizeKeyImportError(context, err))
+                                }
+                            }
+                        }
+                        job.invokeOnCompletion {
+                            passwordChars.fill('\u0000')
+                        }
+                    } catch (t: Throwable) {
+                        passwordChars.fill('\u0000')
+                        busy = false
+                        throw t
+                    }
+                },
+                enabled = archivePassword.isNotEmpty() && !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.keys_password_unlock_action))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    pendingArchiveUriString = null
+                    archivePassword = ""
+                    revealArchivePassword = false
+                    archivePasswordError = null
+                },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+
+    if (showHelpSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showHelpSheet = false },
+            sheetState = sheetState,
+            containerColor = scheme.surfaceContainerLow,
+            contentColor = scheme.onSurface,
+        ) {
+            val sheetDialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
+            SideEffect {
+                sheetDialogWindow?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = MdSpacing.md, end = MdSpacing.md, bottom = 36.dp),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                    modifier = Modifier.padding(bottom = MdSpacing.xs),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                        contentDescription = null,
+                        tint = scheme.primary,
+                    )
+                    Text(
+                        text = stringResource(R.string.keys_help_sheet_title),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.CheckCircle,
+                    title = stringResource(R.string.keys_help_no_keys_title),
+                    body = stringResource(R.string.keys_help_no_keys_body),
+                    accent = true,
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.Key,
+                    title = stringResource(R.string.keys_help_general_title),
+                    body = stringResource(R.string.keys_help_general_body),
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.Person,
+                    title = stringResource(R.string.keys_help_profiles_title),
+                    body = stringResource(R.string.keys_help_profiles_body),
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.Timeline,
+                    title = stringResource(R.string.keys_help_slots_title),
+                    body = stringResource(R.string.keys_help_slots_body),
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.FileOpen,
+                    title = stringResource(R.string.keys_help_games_conf_title),
+                    body = stringResource(R.string.keys_help_games_conf_body),
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.VerifiedUser,
+                    title = stringResource(R.string.keys_help_act_dat_title),
+                    body = stringResource(R.string.keys_help_act_dat_body),
+                )
+                KeysHelpTopicCard(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = stringResource(R.string.keys_help_formats_title),
+                    body = stringResource(R.string.keys_help_formats_body),
+                )
+            }
+        }
+    }
 }
+
+@Composable
+private fun KeysHelpTopicCard(
+    icon: ImageVector,
+    title: String,
+    body: String,
+    accent: Boolean = false,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(CellDroidCardTokens.OuterCorner),
+        color = CellDroidCardTokens.cardFill(),
+        border = CellDroidCardTokens.cardBorder(accent = accent),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(MdSpacing.md),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (accent) scheme.primary else scheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                text = body,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+internal fun decodeExternalKeyText(bytes: ByteArray): String {
+    if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+        return String(bytes, 2, bytes.size - 2, Charsets.UTF_16LE).removePrefix("\uFEFF")
+    }
+    if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+        return String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE).removePrefix("\uFEFF")
+    }
+    val offset = if (bytes.size >= 3 &&
+        bytes[0] == 0xEF.toByte() &&
+        bytes[1] == 0xBB.toByte() &&
+        bytes[2] == 0xBF.toByte()
+    ) {
+        3
+    } else {
+        0
+    }
+    return String(bytes, offset, bytes.size - offset, Charsets.UTF_8).removePrefix("\uFEFF")
+}
+
+internal suspend fun importExternalKeysFileText(
+    rawText: String,
+    asCurves: Boolean,
+    vaultCorrupted: Boolean = false,
+    corruptedMessage: String = "Cofre de chaves corrompido ou ilegível.",
+    onImportKeysText: suspend (rawText: String, curvesText: String?) -> Result<UserKeyVaultStatus> = { _, _ ->
+        Result.failure(UnsupportedOperationException())
+    },
+    onImportKeySet: suspend (UserKeySet) -> Result<UserKeyVaultStatus> = {
+        Result.failure(UnsupportedOperationException())
+    },
+    onImportExternalKeysText: (suspend (
+        rawText: String,
+        curvesText: String?,
+        allowUnprefixedHexCtype: Boolean,
+    ) -> Result<UserKeyVaultStatus>)? = null,
+    userKeyVault: UserKeyVault? = null,
+): UserKeyVaultStatus {
+    val cleanText = rawText.removePrefix("\uFEFF")
+    if (asCurves) {
+        if (userKeyVault is AndroidUserKeyVault) {
+            return userKeyVault.saveRawPayload(
+                rawText = "",
+                curvesText = cleanText,
+                allowUnprefixedHexCtype = false,
+            )
+        }
+        if (onImportExternalKeysText != null) {
+            return onImportExternalKeysText("", cleanText, false).getOrThrow()
+        }
+        return onImportKeysText("", cleanText).getOrThrow()
+    }
+    if (userKeyVault is AndroidUserKeyVault) {
+        return userKeyVault.saveRawPayload(
+            rawText = cleanText,
+            curvesText = null,
+            allowUnprefixedHexCtype = true,
+        )
+    }
+    if (onImportExternalKeysText != null) {
+        return onImportExternalKeysText(cleanText, null, true).getOrThrow()
+    }
+    if (vaultCorrupted) {
+        throw KeyVaultCorruptedException(corruptedMessage)
+    }
+    val parsed = ScetoolKeyParser.parse(
+        keysText = cleanText,
+        curvesText = null,
+        allowUnprefixedHexCtype = true,
+    )
+    return try {
+        onImportKeySet(parsed).getOrThrow()
+    } finally {
+        parsed.clear()
+    }
+}
+
+internal fun enforceSafDirectoryDepthLimit(depth: Int, errorMessage: String) {
+    if (depth >= BinaryKeyBundleParser.MAX_DIRECTORY_DEPTH) {
+        throw KeyParseException(
+            kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+            message = errorMessage,
+        )
+    }
+}
+
+private fun countMainEntries(mainKeys: UserKeySet?): Int {
+    if (mainKeys == null) return 0
+    return mainKeys.scetoolKeys.size +
+        mainKeys.curves.size +
+        mainKeys.npdrmKeys.size +
+        mainKeys.klics.size +
+        mainKeys.rapFiles.size +
+        (if (mainKeys.idps != null && mainKeys.idps!!.isNotEmpty()) 1 else 0)
+}
+
+internal suspend fun applyUnifiedKeyBundle(
+    bundle: UnifiedKeyBundle,
+    onImportKeySet: suspend (UserKeySet) -> Result<UserKeyVaultStatus>,
+    onImportUnifiedSaveBundle: (suspend (UnifiedKeyBundle) -> UnifiedSaveBundleOutcome)?,
+): UnifiedSaveBundleOutcome = bundle.use { parsed ->
+    currentCoroutineContext().ensureActive()
+    if (onImportUnifiedSaveBundle != null) {
+        val outcome = onImportUnifiedSaveBundle(parsed)
+        var mainCount = outcome.mainEntryCount
+        if (!outcome.mainVaultPersisted) {
+            val mainKeys = parsed.mainKeys?.takeIf { it.status().hasKeys || it.curves.isNotEmpty() }
+            if (mainKeys != null) {
+                onImportKeySet(mainKeys).getOrThrow()
+                mainCount = countMainEntries(mainKeys)
+            }
+        }
+        val effective = outcome.copy(mainEntryCount = mainCount)
+        if (effective.mainEntryCount == 0 &&
+            effective.saveItemCount == 0 &&
+            (effective.saveVaultAvailable || effective.skippedSaveItemCount == 0)
+        ) {
+            throw KeyParseException(
+                kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+                message = "No valid keys imported.",
+            )
+        }
+        effective
+    } else {
+        val mainKeys = parsed.mainKeys?.takeIf { it.status().hasKeys || it.curves.isNotEmpty() }
+        val skippedSave = parsed.savePayloadCount()
+        var mainCount = 0
+        if (mainKeys != null) {
+            onImportKeySet(mainKeys).getOrThrow()
+            mainCount = countMainEntries(mainKeys)
+        }
+        if (mainCount == 0 && skippedSave == 0) {
+            throw KeyParseException(
+                kind = KeyParseErrorKind.INVALID_BINARY_BUNDLE,
+                message = "No valid keys imported.",
+            )
+        }
+        UnifiedSaveBundleOutcome(
+            mainEntryCount = mainCount,
+            saveItemCount = 0,
+            skippedSaveItemCount = skippedSave,
+            saveVaultAvailable = false,
+            mainVaultPersisted = true,
+        )
+    }
+}
+
+internal fun formatUnifiedSuccessMessage(context: Context, outcome: UnifiedSaveBundleOutcome): String =
+    when {
+        !outcome.saveVaultAvailable && outcome.skippedSaveItemCount > 0 -> {
+            val unavailableMsg = context.getString(
+                R.string.keys_import_save_vault_unavailable,
+                outcome.skippedSaveItemCount,
+            )
+            if (outcome.mainEntryCount > 0) {
+                "${context.getString(R.string.keys_import_unified_success)} · $unavailableMsg"
+            } else {
+                unavailableMsg
+            }
+        }
+        outcome.mainEntryCount > 0 && outcome.saveItemCount > 0 ->
+            context.getString(
+                R.string.keys_import_unified_summary,
+                outcome.mainEntryCount,
+                outcome.saveItemCount,
+            )
+        else -> context.getString(R.string.keys_import_unified_success)
+    }
 
 private fun capLabelRes(cap: KeyCapability): Int = when (cap) {
     KeyCapability.SIGN_SELF -> R.string.keys_cap_sign_self
@@ -624,13 +1116,8 @@ private fun capLabelRes(cap: KeyCapability): Int = when (cap) {
 
 private class KeyImportUiException(val messageResId: Int) : IllegalArgumentException()
 
-private fun sanitizeErrorDetail(raw: String?): String =
-    raw.orEmpty()
-        .substringAfterLast('/')
-        .substringAfterLast('\\')
-        .filter { it.isLetterOrDigit() || it in "_.:-" }
-        .take(48)
-        .ifBlank { "—" }
+internal fun sanitizeErrorDetail(raw: String?, fallbackCategory: String = "—"): String =
+    ScetoolKeyParser.sanitizeDiagnosticCategory(raw, fallback = fallbackCategory)
 
 private fun localizeKeyImportError(context: Context, err: Throwable): String = when (err) {
     is KeyImportUiException -> context.getString(err.messageResId)
@@ -638,13 +1125,15 @@ private fun localizeKeyImportError(context: Context, err: Throwable): String = w
     is KeyParseException -> when (err.kind) {
         KeyParseErrorKind.KEYS_TOO_LARGE -> context.getString(R.string.keys_error_parse_keys_too_large)
         KeyParseErrorKind.CURVES_TOO_LARGE -> context.getString(R.string.keys_error_parse_curves_too_large)
-        KeyParseErrorKind.INVALID_RAP_LENGTH -> context.getString(R.string.keys_error_parse_rap_len, sanitizeErrorDetail(err.detail))
-        KeyParseErrorKind.INVALID_KLIC_LENGTH -> context.getString(R.string.keys_error_parse_klic_len, sanitizeErrorDetail(err.detail))
-        KeyParseErrorKind.INVALID_KEY_LENGTH -> context.getString(R.string.keys_error_parse_key_len, sanitizeErrorDetail(err.detail))
+        KeyParseErrorKind.INVALID_RAP_LENGTH -> context.getString(R.string.keys_error_parse_rap_len, sanitizeErrorDetail(err.detail, "RAP"))
+        KeyParseErrorKind.INVALID_KLIC_LENGTH -> context.getString(R.string.keys_error_parse_klic_len, sanitizeErrorDetail(err.detail, "KLicensee"))
+        KeyParseErrorKind.INVALID_KEY_LENGTH -> context.getString(R.string.keys_error_parse_key_len, sanitizeErrorDetail(err.detail, "SELF"))
         KeyParseErrorKind.INVALID_HEX -> context.getString(R.string.keys_error_parse_invalid_hex)
-        KeyParseErrorKind.INVALID_CTYPE -> context.getString(R.string.keys_error_parse_invalid_ctype, sanitizeErrorDetail(err.detail))
+        KeyParseErrorKind.INVALID_CTYPE -> context.getString(R.string.keys_error_parse_invalid_ctype, sanitizeErrorDetail(err.detail, "SELF"))
         KeyParseErrorKind.INVALID_BINARY_BUNDLE -> context.getString(R.string.keys_error_parse_invalid_bundle)
         KeyParseErrorKind.BUNDLE_TOO_LARGE -> context.getString(R.string.keys_error_parse_bundle_too_large)
+        KeyParseErrorKind.PASSWORD_REQUIRED -> context.getString(R.string.keys_error_password_required)
+        KeyParseErrorKind.WRONG_PASSWORD -> context.getString(R.string.keys_error_wrong_password)
     }
     else -> context.getString(R.string.keys_import_failed)
 }
@@ -684,7 +1173,7 @@ private fun readBoundedBytes(
     } ?: throw KeyImportUiException(R.string.keys_error_open_selected_file)
 }
 
-private fun readBinaryKeyTree(
+private fun readUnifiedKeyTree(
     context: Context,
     treeUri: Uri,
     outEntries: MutableMap<String, ByteArray>,
@@ -728,15 +1217,18 @@ private fun readBinaryKeyTree(
                 val displayName = if (nameIdx >= 0) c.getString(nameIdx) else null
                 val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
                 if (docId.isNullOrBlank() || displayName.isNullOrBlank()) continue
+                if (displayName == "__MACOSX" || displayName.startsWith("._")) continue
                 val relPath = if (relPrefix.isEmpty()) displayName else "$relPrefix/$displayName"
 
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                    if (depth < 1) {
-                        visit(docId, relPath, depth + 1)
-                    }
+                    enforceSafDirectoryDepthLimit(
+                        depth = depth,
+                        errorMessage = context.getString(R.string.keys_error_parse_bundle_too_large),
+                    )
+                    visit(docId, relPath, depth + 1)
                     continue
                 }
-                if (!BinaryKeyBundleParser.isRecognizedEntryFileName(displayName)) continue
+                if (!BinaryKeyBundleParser.isRecognizedUnifiedEntryFileName(displayName)) continue
                 val reportedSize = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else -1L
                 if (reportedSize > BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES) {
                     throw KeyParseException(

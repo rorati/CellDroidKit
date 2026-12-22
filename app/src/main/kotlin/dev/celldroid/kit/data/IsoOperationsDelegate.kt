@@ -24,12 +24,58 @@ import dev.celldroid.core.service.PkgWorkloadStats
 import dev.celldroid.core.service.TaskProgress
 import dev.celldroid.core.service.TaskProgressListener
 import dev.celldroid.core.service.TaskStage
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+
+internal suspend fun <T> WorkspaceRuntime.runGovernedTask(
+    title: String,
+    detail: String,
+    stage: TaskStage,
+    totalBytes: Long = 0L,
+    outputPath: String = "",
+    source: String = "",
+    requiresConsoleSession: Boolean,
+    block: dev.celldroid.kit.service.PkgTaskBlock<T>,
+): T = if (!requiresConsoleSession) {
+    runGovernedTask(
+        title = title,
+        detail = detail,
+        stage = stage,
+        totalBytes = totalBytes,
+        outputPath = outputPath,
+        source = source,
+        block = block,
+    )
+} else {
+    taskCoordinator.run(
+        title = title,
+        detail = detail,
+        stage = stage,
+        totalBytes = totalBytes,
+        outputPath = outputPath,
+        source = source,
+        requiresConsoleSession = true,
+    ) { listener, token ->
+        loadTelemetry()
+        try {
+            block(listener, token)
+        } finally {
+            withContext(NonCancellable) {
+                if (performanceGovernor.telemetrySamples != telemetrySamples.value) {
+                    try {
+                        preferencesStore.saveTelemetryJson(performanceGovernor.exportTelemetryJson())
+                    } catch (_: IOException) {
+                    }
+                }
+            }
+        }
+    }
+}
 
 internal class IsoOperationsDelegate(
     private val runtime: WorkspaceRuntime,
@@ -39,12 +85,13 @@ internal class IsoOperationsDelegate(
     private val bridge = IsoToPkgBridgeDelegate(runtime, userKeyVault)
     val recentIsoPaths = runtime.preferencesStore.recentIsoPaths
 
-    private suspend fun <T> runIsoTask(
+    internal suspend fun <T> runIsoTask(
         title: String,
         detail: String,
         stage: TaskStage,
         totalBytes: Long = 0L,
         outputPath: String = "",
+        requiresConsoleSession: Boolean = false,
         block: dev.celldroid.kit.service.PkgTaskBlock<T>,
     ): T = runtime.runGovernedTask(
         title = title,
@@ -53,6 +100,7 @@ internal class IsoOperationsDelegate(
         totalBytes = totalBytes,
         outputPath = outputPath,
         source = "ISO Tools",
+        requiresConsoleSession = requiresConsoleSession,
         block = block,
     )
 
@@ -757,7 +805,12 @@ internal class IsoOperationsDelegate(
         file: File,
         config: FtpTargetConfig,
         wmtmpSidecars: List<File> = emptyList(),
-    ) = runIsoTask("FTP", file.name, TaskStage.PREPARING) { listener, token ->
+    ) = runIsoTask(
+        title = "FTP",
+        detail = file.name,
+        stage = TaskStage.PREPARING,
+        requiresConsoleSession = true,
+    ) { listener, token ->
         val parts = if (IsoSplitFiles.isPartName(file.name)) IsoSplitFiles.discoverParts(file) else listOf(file)
         val items = buildList {
             parts.forEach { part ->

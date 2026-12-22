@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -90,12 +91,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -115,6 +118,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.createGraph
 import androidx.navigation.navArgument
+import dev.celldroid.api.CELLDROID_MODULE_API_VERSION
 import dev.celldroid.api.ModuleScreenController
 import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.kit.BuildConfig
@@ -126,14 +130,16 @@ import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.ModuleOrderRules
 import dev.celldroid.kit.model.PkgTaskState
-import dev.celldroid.kit.module.CdkCatalogFetchResult
 import dev.celldroid.kit.module.InstalledModuleRecord
+import dev.celldroid.kit.service.CompactNotificationManager
+import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.service.SystemNotificationCategory
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.kit.ui.components.CellDroidFloatingPillBar
 import dev.celldroid.kit.ui.components.CellDroidModalOverlayHost
 import dev.celldroid.kit.ui.components.CellDroidModalOverlayLayer
-import dev.celldroid.kit.ui.components.CompactPushBanner
+import dev.celldroid.kit.ui.components.CompactPushBannerQueue
+import dev.celldroid.kit.ui.components.CompactPushBannerStack
 import dev.celldroid.kit.ui.components.CompactPushState
 import dev.celldroid.kit.ui.components.ConsoleStatusBottomSheet
 import dev.celldroid.kit.ui.components.ConsoleSwitcherSheet
@@ -145,15 +151,16 @@ import dev.celldroid.kit.ui.components.StoragePickerMode
 import dev.celldroid.kit.ui.components.SwipeDismissNotificationContainer
 import dev.celldroid.kit.ui.components.TasksHistoryBottomSheet
 import dev.celldroid.kit.ui.components.rememberConsoleSelectorVisualState
+import dev.celldroid.kit.ui.components.sanitizeSelectedFileLabel
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
 import dev.celldroid.kit.ui.modules.ModuleCardStatus
 import dev.celldroid.kit.ui.modules.ModuleHostScreen
 import dev.celldroid.kit.ui.modules.ModuleHubItemUi
 import dev.celldroid.kit.ui.modules.ModulesHubUiState
 import dev.celldroid.kit.ui.modules.ModulesScreen
+import dev.celldroid.kit.ui.modules.ModulesScreenError
 import dev.celldroid.kit.ui.modules.PrivateCatalogTokenDialog
 import dev.celldroid.kit.ui.modules.resolveModuleIcon
-import dev.celldroid.kit.ui.modules.toModuleHubItemUi
 import dev.celldroid.kit.ui.screens.connect.ConnectConsoleScreen
 import dev.celldroid.kit.ui.screens.hub.HubEmbeddedApp
 import dev.celldroid.kit.ui.screens.hub.HubHomeScreen
@@ -182,10 +189,7 @@ import dev.celldroid.kit.ui.theme.PkgStudioMotion
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import dev.celldroid.kit.update.AppReleaseInfo
 import dev.celldroid.kit.update.AppUpdateClient
-import dev.celldroid.runtime.CdkCatalogDocument
 import java.io.File
-import java.text.DateFormat
-import java.util.Date
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -274,7 +278,12 @@ private class NavGraphLiveState(
     var onStartSystemCdkPicker: () -> Unit = {}
     var onInstallOrUpdateCatalogModule: (String) -> Unit = {}
     var onUninstallModule: (String) -> Unit = {}
+    var onRemoveCorruptModule: (String) -> Unit = {}
+    var onRepairCorruptModule: (String) -> Unit = {}
+    var onDisableModule: (String) -> Unit = {}
+    var onEnableModule: (String) -> Unit = {}
     var onDismissCatalogError: () -> Unit = {}
+    var onDismissOperationError: () -> Unit = {}
     var onDismissCatalogStatus: () -> Unit = {}
     var onShowSnackbar: (String) -> Unit = {}
     var onRequestDirectStorageAccess: () -> Unit = {}
@@ -318,12 +327,18 @@ fun PkgStudioNavGraph(
 
     val preferences by container.preferencesStore.preferences.collectAsStateWithLifecycle()
     val installedModules by container.cdkModuleRegistry.installedModules.collectAsStateWithLifecycle()
+    val corruptModules by container.cdkModuleRegistry.corruptModules.collectAsStateWithLifecycle()
+    val registryDisabledIds by container.cdkModuleRegistry.disabledModuleIds.collectAsStateWithLifecycle()
+    val isDisabledStateReady by container.cdkModuleRegistry.isDisabledStateReady.collectAsStateWithLifecycle()
+    val catalogState by container.modulesCatalogStateHolder.state.collectAsStateWithLifecycle()
     val localeTag by container.localeTag.collectAsStateWithLifecycle()
     val consoleState by container.consoleConnectionManager.state.collectAsStateWithLifecycle()
     val keyVaultStatus by container.userKeyVault.statusFlow.collectAsStateWithLifecycle()
 
     var onboardingCompleted by rememberSaveable { mutableStateOf(container.initialOnboardingCompleted) }
     var replayOnboarding by rememberSaveable { mutableStateOf(false) }
+    val showOnboarding = !onboardingCompleted || replayOnboarding
+    var isNavHostMounted by remember { mutableStateOf(false) }
     var hasAllFilesAccess by remember { mutableStateOf(container.storageAccessManager.hasAllFilesAccess()) }
     var connectTargetKey by rememberSaveable { mutableStateOf<String?>(null) }
     var lastConnectTargetKey by rememberSaveable { mutableStateOf<String?>(null) }
@@ -343,8 +358,13 @@ fun PkgStudioNavGraph(
     var showConsoleSwitcher by rememberSaveable { mutableStateOf(false) }
     var showConsoleStatusSheet by rememberSaveable { mutableStateOf(false) }
     var showTasksSheet by rememberSaveable { mutableStateOf(false) }
+    container.isTasksPanelOpen = showTasksSheet
     LaunchedEffect(container) {
+        if (container.consumePendingOpenTasksPanel()) {
+            showTasksSheet = true
+        }
         container.openTasksPanelRequests.collect {
+            container.consumePendingOpenTasksPanel()
             showTasksSheet = true
         }
     }
@@ -380,20 +400,36 @@ fun PkgStudioNavGraph(
     val currentRouteState = remember(navController) {
         mutableStateOf(navController.currentDestination?.route)
     }
+    container.activeRoute = currentRouteState.value
     val hasSubScreenState = remember(navController) {
         val route = navController.currentDestination?.route
         mutableStateOf(route != null && route != ROUTE_MAIN_TABS)
     }
-    DisposableEffect(navController) {
-        val listener = NavController.OnDestinationChangedListener { _, destination, _ ->
+    val isNavReady = !showOnboarding && isNavHostMounted && currentRouteState.value != null
+    fun canNavigate(): Boolean =
+        !showOnboarding && isNavHostMounted && currentRouteState.value != null &&
+            runCatching { navController.graph }.isSuccess
+    DisposableEffect(navController, container) {
+        val listener = NavController.OnDestinationChangedListener { _, destination, arguments ->
             currentRouteState.value = destination.route
+            container.activeRoute = destination.route
+            container.activeModuleId = if (destination.route == ROUTE_MODULE_HOST) {
+                arguments?.getString("moduleId")
+            } else {
+                null
+            }
             val isSub = destination.route != null && destination.route != ROUTE_MAIN_TABS
             if (hasSubScreenState.value != isSub) {
                 hasSubScreenState.value = isSub
             }
         }
         navController.addOnDestinationChangedListener(listener)
-        onDispose { navController.removeOnDestinationChangedListener(listener) }
+        onDispose {
+            navController.removeOnDestinationChangedListener(listener)
+            container.activeRoute = null
+            container.activeModuleId = null
+            container.isTasksPanelOpen = false
+        }
     }
     val modalOverlayHost = remember { CellDroidModalOverlayHost() }
 
@@ -414,14 +450,18 @@ fun PkgStudioNavGraph(
 
     var isWmanInstalled by remember { mutableStateOf(container.webmanBridge.isWmanInstalled()) }
 
-    var activePushBanner by remember { mutableStateOf<CompactPushState?>(null) }
+    var pushBanners by remember { mutableStateOf<List<CompactPushState>>(emptyList()) }
+    val pushQueue = remember {
+        CompactPushBannerQueue { updated -> pushBanners = updated }
+    }
     var pushBannerPaused by remember { mutableStateOf(false) }
 
-    var catalogDocument by remember { mutableStateOf<CdkCatalogDocument?>(null) }
-    var isRefreshingCatalog by remember { mutableStateOf(false) }
-    var catalogLastUpdatedLabel by remember { mutableStateOf<String?>(null) }
-    var catalogErrorMessage by remember { mutableStateOf<String?>(null) }
-    var catalogStatusMessage by remember { mutableStateOf<String?>(null) }
+    val catalogDocument = catalogState.catalogDocument
+    val isRefreshingCatalog = catalogState.isRefreshingCatalog
+    val isCatalogOfflineCopy = catalogState.isCatalogOfflineCopy
+    val hasLoadedInitialModules = catalogState.hasLoadedInitialModules
+    val highlightUpdateIds = catalogState.highlightUpdateIds
+    val effectiveDisabledIds = if (isDisabledStateReady) registryDisabledIds else preferences.disabledModuleIds
     var privateTokenConfigured by remember { mutableStateOf(!container.readCatalogToken().isNullOrBlank()) }
     var showDebugTokenDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -436,6 +476,7 @@ fun PkgStudioNavGraph(
     var activePickerTarget by remember { mutableStateOf<HubPickerTarget?>(null) }
     var storageBrowserMode by remember { mutableStateOf<StoragePickerMode?>(null) }
     var storageBrowserInitialDir by remember { mutableStateOf<File?>(null) }
+    var resumeEpoch by remember { mutableIntStateOf(0) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -468,14 +509,18 @@ fun PkgStudioNavGraph(
         body: String,
         actionLabel: String? = null,
         onAction: (() -> Unit)? = null,
-        notifySystem: Boolean = true,
+        notifySystem: Boolean = false,
         category: SystemNotificationCategory = SystemNotificationCategory.GENERAL,
+        dedupKey: String? = null,
     ) {
-        activePushBanner = CompactPushState(
-            title = title,
-            body = body,
-            actionLabel = actionLabel,
-            onAction = onAction,
+        pushQueue.enqueue(
+            CompactPushState(
+                title = title,
+                body = body,
+                actionLabel = actionLabel,
+                onAction = onAction,
+                dedupKey = dedupKey,
+            ),
         )
         if (notifySystem) {
             container.compactNotificationManager.notifySystem(
@@ -488,24 +533,32 @@ fun PkgStudioNavGraph(
         }
     }
 
-    LaunchedEffect(activePushBanner?.id) {
+    val frontPushId = pushBanners.firstOrNull()?.id
+    LaunchedEffect(frontPushId) {
         pushBannerPaused = false
-        val currentId = activePushBanner?.id ?: return@LaunchedEffect
-        var remainingMs = 2_600L
-        val tickMs = 100L
-        while (remainingMs > 0L) {
+    }
+
+    val hasActivePushBanners = pushBanners.isNotEmpty()
+    LaunchedEffect(hasActivePushBanners) {
+        if (!hasActivePushBanners) return@LaunchedEffect
+        val tickMs = 80L
+        var lastMark = SystemClock.elapsedRealtime()
+        while (pushQueue.items.isNotEmpty()) {
             delay(tickMs)
-            if (!pushBannerPaused && activePushBanner?.id == currentId) {
-                remainingMs -= tickMs
-            }
-        }
-        if (activePushBanner?.id == currentId) {
-            activePushBanner = null
+            val now = SystemClock.elapsedRealtime()
+            val dt = (now - lastMark).coerceIn(1L, 250L)
+            lastMark = now
+            pushQueue.tick(elapsedMs = dt, frontPaused = pushBannerPaused)
         }
     }
 
+    var lastObservedRoute by remember { mutableStateOf(currentRouteState.value) }
     LaunchedEffect(currentRouteState.value) {
-        activePushBanner = null
+        val route = currentRouteState.value
+        if (route != lastObservedRoute) {
+            lastObservedRoute = route
+            pushQueue.clearAll()
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -517,7 +570,9 @@ fun PkgStudioNavGraph(
                     event.host,
                     event.webmanVersion ?: "webMAN MOD",
                 ),
+                notifySystem = false,
                 category = SystemNotificationCategory.CONSOLE,
+                dedupKey = "console_connected",
             )
         }
     }
@@ -539,18 +594,26 @@ fun PkgStudioNavGraph(
                 PkgTaskState.COMPLETED,
                 PkgTaskState.FAILED,
                 PkgTaskState.CANCELLED,
-                -> showCompactPush(
-                    title = finished.title,
-                    body = finished.detail.ifBlank { finished.state.label },
-                    notifySystem = false,
-                    category = SystemNotificationCategory.GENERAL,
-                )
+                -> {
+                    val cleanBody = when (finished.state) {
+                        PkgTaskState.FAILED -> PkgTaskService.sanitizeTaskNotificationText(finished.detail)
+                        else -> PkgTaskService.sanitizeLeafItemName(finished.detail)
+                    }.ifBlank { finished.state.label }
+                    showCompactPush(
+                        title = finished.title,
+                        body = cleanBody,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "task_finished_${finished.id}",
+                    )
+                }
                 else -> Unit
             }
         }
     }
 
     fun navigateSingleTop(route: String) {
+        if (!canNavigate()) return
         navController.navigate(route) {
             launchSingleTop = true
         }
@@ -579,7 +642,8 @@ fun PkgStudioNavGraph(
                 )
                 is PkgStudioEvent.StartIntent -> {
                     runCatching { context.startActivity(event.intent) }.onFailure { err ->
-                        showSnackbar(err.message ?: context.getString(R.string.error_share))
+                        val fallback = context.getString(R.string.error_share)
+                        showSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
                     }
                 }
             }
@@ -609,7 +673,8 @@ fun PkgStudioNavGraph(
                 )
                 is IsoToolsEvent.StartIntent -> {
                     runCatching { context.startActivity(event.intent) }.onFailure { err ->
-                        showSnackbar(err.message ?: context.getString(R.string.error_share))
+                        val fallback = context.getString(R.string.error_share)
+                        showSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
                     }
                 }
             }
@@ -617,7 +682,7 @@ fun PkgStudioNavGraph(
     }
 
     fun selectTab(tab: TopTab) {
-        if (navController.currentBackStackEntry?.destination?.route != ROUTE_MAIN_TABS) {
+        if (canNavigate() && navController.currentBackStackEntry?.destination?.route != ROUTE_MAIN_TABS) {
             navController.popBackStack(ROUTE_MAIN_TABS, inclusive = false)
         }
         coroutineScope.launch {
@@ -632,14 +697,138 @@ fun PkgStudioNavGraph(
         }
     }
 
+    val hasVisibleModalDialog = modalOverlayHost.entries.any { it.visible }
+    val backgroundHiddenForA11y = isConnectOpen || hasVisibleModalDialog
+    val overlaysClear = storageBrowserMode == null &&
+        !showDebugTokenDialog &&
+        !isConnectOpen &&
+        !showConsoleSwitcher &&
+        !showConsoleStatusSheet &&
+        !showTasksSheet &&
+        modalOverlayHost.entries.isEmpty()
+
+    fun isModulesTabCurrentlyForeground(): Boolean {
+        return AppContainer.isViewingModulesTabInForeground(
+            isAppInForeground = container.isAppInForeground,
+            activeRoute = currentRouteState.value,
+            hasSubScreen = hasSubScreenState.value,
+            currentTabOrdinal = pagerState.settledPage,
+            modulesTabOrdinal = TopTab.MODULES.ordinal,
+            isOnboardingVisible = showOnboarding,
+            isConnectOverlayOpen = isConnectOpen,
+            hasBlockingOverlay = !overlaysClear,
+        )
+    }
+
+    fun emitPreferencesSaveFailureBanner(
+        @StringRes resId: Int = R.string.preferences_save_failed,
+        errorTitle: String? = null,
+    ) {
+        if (isModulesTabCurrentlyForeground()) {
+            container.modulesCatalogStateHolder.setOperationErrorResource(resId)
+        } else {
+            val localizedCtx = CellDroidLocale.wrapContext(context)
+            showCompactPush(
+                title = errorTitle ?: localizedCtx.getString(R.string.app_name),
+                body = localizedCtx.getString(resId),
+                notifySystem = false,
+                category = SystemNotificationCategory.GENERAL,
+                dedupKey = "preferences_save_failed",
+            )
+        }
+    }
+
+    suspend fun persistPreferences(
+        errorTitle: String? = null,
+        block: suspend () -> Unit,
+    ): Boolean {
+        return runCatching {
+            block()
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            emitPreferencesSaveFailureBanner(errorTitle = errorTitle)
+        }.isSuccess
+    }
+
+    LaunchedEffect(container) {
+        container.preferenceSaveErrorEvents.collect { resId ->
+            emitPreferencesSaveFailureBanner(resId = resId)
+        }
+    }
+
     fun updateOutputRootDir(rawDir: String) {
         val clean = rawDir.trim().ifEmpty { CellDroidWorkspaceDirs.defaultRootDir().absolutePath }
         coroutineScope.launch {
-            container.preferencesStore.updatePreferences { it.copy(defaultOutputDir = clean) }
-            if (container.storageAccessManager.hasAllFilesAccess()) {
+            val saved = persistPreferences {
+                container.preferencesStore.updatePreferences { it.copy(defaultOutputDir = clean) }
+            }
+            if (saved && container.storageAccessManager.hasAllFilesAccess()) {
                 withContext(Dispatchers.IO) {
                     CellDroidWorkspaceDirs.ensureWorkspaceStructure(File(clean))
                 }
+            }
+        }
+    }
+
+    fun resolveModuleDisplayStrings(record: InstalledModuleRecord): Pair<String, String> {
+        val activeLocaleTag = container.localeTag.value
+        val localized = container.cdkModuleRegistry.readModuleStrings(record.manifest.id, activeLocaleTag)
+        val title = localized[record.manifest.displayNameKey]?.takeIf { it.isNotBlank() }
+            ?: record.manifest.displayNameKey.takeIf { it.isNotBlank() && !it.contains('.') }
+            ?: record.manifest.id
+        val description = localized[record.manifest.descriptionKey]?.takeIf { it.isNotBlank() }
+            ?: record.manifest.descriptionKey
+        return title to description
+    }
+
+    fun isModuleDisabledLive(moduleId: String): Boolean {
+        val liveDisabledIds = if (container.cdkModuleRegistry.isDisabledStateReady.value) {
+            container.cdkModuleRegistry.disabledModuleIds.value
+        } else {
+            container.preferencesStore.preferences.value.disabledModuleIds
+        }
+        return moduleId in liveDisabledIds || container.cdkModuleRegistry.isDisabled(moduleId)
+    }
+
+    fun navigateToModuleHost(moduleId: String, launchUri: String?) {
+        val isCorruptLive = container.cdkModuleRegistry.corruptModules.value.any { it.moduleId == moduleId }
+        if (isCorruptLive) {
+            val label = catalogDocument?.modules?.firstOrNull { it.id == moduleId }
+                ?.labelsFor(container.localeTag.value)?.get("title")
+                ?: moduleId
+            if (isModulesTabCurrentlyForeground()) {
+                container.modulesCatalogStateHolder.setOperationErrorResource(R.string.modules_corrupt_desc_removable)
+            } else {
+                showCompactPush(
+                    title = label,
+                    body = context.getString(R.string.modules_corrupt_desc_removable),
+                    notifySystem = false,
+                    dedupKey = "module_state_$moduleId",
+                )
+            }
+            return
+        }
+        if (moduleId in container.cdkModuleRegistry.disabledModuleIds.value || isModuleDisabledLive(moduleId)) {
+            val label = container.cdkModuleRegistry.installedModules.value
+                .firstOrNull { it.manifest.id == moduleId }
+                ?.let { resolveModuleDisplayStrings(it).first }
+                ?: moduleId
+            showCompactPush(
+                title = label,
+                body = context.getString(R.string.modules_disabled_msg, label),
+                notifySystem = false,
+                dedupKey = "module_state_$moduleId",
+            )
+            return
+        }
+        if (!canNavigate()) return
+        val replacingExisting = navController.currentBackStackEntry?.destination?.route == ROUTE_MODULE_HOST
+        val nonce = moduleLaunchNonce++
+        val targetRoute = "module_host/${Uri.encode(moduleId)}?nonce=$nonce&uri=${Uri.encode(launchUri.orEmpty())}"
+        navController.navigate(targetRoute) {
+            launchSingleTop = true
+            if (replacingExisting) {
+                popUpTo(ROUTE_MODULE_HOST) { inclusive = true }
             }
         }
     }
@@ -660,80 +849,80 @@ fun PkgStudioNavGraph(
             navigateSingleTop(container.saveToolsFeature.route)
             return
         }
-        val replacingExisting = navController.currentBackStackEntry?.destination?.route == ROUTE_MODULE_HOST
-        val nonce = moduleLaunchNonce++
-        val targetRoute = "module_host/${Uri.encode(moduleId)}?nonce=$nonce&uri=${Uri.encode(launchUri.orEmpty())}"
-        navController.navigate(targetRoute) {
-            launchSingleTop = true
-            if (replacingExisting) {
-                popUpTo(ROUTE_MODULE_HOST) { inclusive = true }
+        if (!container.cdkModuleRegistry.isDisabledStateReady.value) {
+            coroutineScope.launch {
+                if (!container.awaitDisabledStateReadyOrLoadError()) {
+                    emitPreferencesSaveFailureBanner()
+                    return@launch
+                }
+                navigateToModuleHost(moduleId, launchUri)
             }
+            return
         }
+        navigateToModuleHost(moduleId, launchUri)
     }
 
-    fun resolveModuleDisplayStrings(record: InstalledModuleRecord): Pair<String, String> {
-        val localized = container.cdkModuleRegistry.readModuleStrings(record.manifest.id, localeTag)
-        val title = localized[record.manifest.displayNameKey]?.takeIf { it.isNotBlank() }
-            ?: record.manifest.displayNameKey.takeIf { it.isNotBlank() && !it.contains('.') }
-            ?: record.manifest.id
-        val description = localized[record.manifest.descriptionKey]?.takeIf { it.isNotBlank() }
-            ?: record.manifest.descriptionKey
-        return title to description
+    fun handleBannerOpenModule(moduleId: String) {
+        AppContainer.dispatchModuleBannerOpenAction(
+            moduleId = moduleId,
+            isDisabledStateReadyLive = { container.cdkModuleRegistry.isDisabledStateReady.value },
+            liveRegistryDisabledIds = { container.cdkModuleRegistry.disabledModuleIds.value },
+            liveFallbackPrefsDisabledIds = { container.preferencesStore.preferences.value.disabledModuleIds },
+            liveCorruptModuleIds = { container.cdkModuleRegistry.corruptModules.value.map { it.moduleId }.toSet() },
+            onOpenModuleHost = { id -> openModuleHost(id) },
+            onBlockedModule = { id -> navigateToModuleHost(id, null) },
+        )
     }
 
     fun refreshModulesCatalog(force: Boolean) {
-        if (isRefreshingCatalog) return
-        coroutineScope.launch {
-            isRefreshingCatalog = true
-            catalogErrorMessage = null
-            if (force) catalogStatusMessage = null
-            val outcome: Result<CdkCatalogFetchResult> = withContext(Dispatchers.IO) {
-                runCatching {
-                    container.cdkCatalogClient.fetchCatalog(
-                        bearerToken = container.readCatalogToken(),
-                        forceRefresh = force,
-                        allowStaleCacheOnError = true,
-                    )
-                }
-            }
-            outcome.onSuccess { fetched ->
-                catalogDocument = fetched.document
-                val formattedDate = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
-                    .format(Date(fetched.document.generatedAtEpochSec * 1000L))
-                catalogLastUpdatedLabel = formattedDate
-                if (force) {
-                    catalogStatusMessage = if (fetched.stale) {
-                        context.getString(R.string.cdk_catalog_cached)
-                    } else {
-                        context.getString(R.string.cdk_catalog_updated, fetched.document.modules.size)
-                    }
-                }
-            }.onFailure { err ->
-                if (err is CancellationException) throw err
-                if (force) {
-                    catalogErrorMessage = err.message ?: context.getString(R.string.cdk_catalog_failed)
-                }
-            }
-            isRefreshingCatalog = false
-        }
+        container.modulesCatalogStateHolder.refreshCatalog(force)
     }
 
     fun onModuleInstalled(record: InstalledModuleRecord) {
         val (title, _) = resolveModuleDisplayStrings(record)
         val msg = context.getString(R.string.cdk_imported, title)
-        catalogStatusMessage = msg
+        container.modulesCatalogStateHolder.setOperationError(null)
+        pushQueue.items
+            .filter {
+                it.dedupKey == "module_err_${record.manifest.id}" ||
+                    it.dedupKey == "module_import_err"
+            }
+            .forEach { pushQueue.dismiss(it.id) }
+        val remainDisabled = isModuleDisabledLive(record.manifest.id)
+        if (remainDisabled) {
+            container.cdkModuleRegistry.disableModule(record.manifest.id)
+        }
+        container.modulesCatalogStateHolder.pruneInMemoryNotifiedForModule(
+            moduleId = record.manifest.id,
+            maxVersionCode = record.manifest.versionCode,
+        )
         coroutineScope.launch {
-            container.preferencesStore.updatePreferences { prefs ->
-                prefs.copy(
-                    moduleOrder = ModuleOrderRules.appendIfCustomized(prefs.moduleOrder, record.manifest.id),
-                )
+            persistPreferences(errorTitle = title) {
+                container.preferencesStore.updatePreferences { prefs ->
+                    val prunedNotified = prefs.notifiedModuleUpdates.filterNot { marker ->
+                        val markerId = marker.substringBeforeLast(':')
+                        val markerVer = marker.substringAfterLast(':').toIntOrNull()
+                        markerId == record.manifest.id &&
+                            (markerVer == null || markerVer <= record.manifest.versionCode)
+                    }.toSet()
+                    prefs.copy(
+                        moduleOrder = ModuleOrderRules.appendIfCustomized(prefs.moduleOrder, record.manifest.id),
+                        notifiedModuleUpdates = prunedNotified,
+                    )
+                }
             }
         }
         showCompactPush(
             title = title,
             body = msg,
-            actionLabel = context.getString(R.string.push_open_action),
-            onAction = { openModuleHost(record.manifest.id) },
+            actionLabel = if (remainDisabled) null else context.getString(R.string.push_open_action),
+            onAction = if (remainDisabled) {
+                null
+            } else {
+                { handleBannerOpenModule(record.manifest.id) }
+            },
+            notifySystem = false,
+            dedupKey = "module_state_${record.manifest.id}",
         )
     }
 
@@ -744,13 +933,39 @@ fun PkgStudioNavGraph(
             navigateSingleTop(ROUTE_APP_UPDATE)
             return
         }
+        val initialTitle = container.cdkModuleRegistry.installedModules.value
+            .firstOrNull { it.manifest.id == entry.id }
+            ?.let { resolveModuleDisplayStrings(it).first }
+            ?: entry.labelsFor(container.localeTag.value)["title"]
+            ?: entry.id
+        val liveCorruptInitial = container.cdkModuleRegistry.corruptModules.value
+            .firstOrNull { it.moduleId == entry.id }
+        if (liveCorruptInitial != null) {
+            val ceiling = liveCorruptInitial.highestVerifiedVersionCode
+            if (ceiling == null || entry.versionCode < ceiling) {
+                container.modulesCatalogStateHolder.setOperationErrorResource(
+                    R.string.modules_corrupt_repair_blocked,
+                    initialTitle,
+                )
+                if (!isModulesTabCurrentlyForeground()) {
+                    showCompactPush(
+                        title = initialTitle,
+                        body = context.getString(R.string.modules_corrupt_repair_blocked, initialTitle),
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_err_${entry.id}",
+                    )
+                }
+                return
+            }
+        }
         if (moduleId in busyModuleIds) return
         coroutineScope.launch {
             busyModuleIds = busyModuleIds + moduleId
             val cancelled = java.util.concurrent.atomic.AtomicBoolean()
             cancelModules[moduleId] = cancelled
             moduleDownloadProgress = moduleDownloadProgress + (moduleId to 0f)
-            catalogErrorMessage = null
+            container.modulesCatalogStateHolder.setOperationError(null)
             val outcome = withContext(Dispatchers.IO) {
                 val stagingDir = File(context.cacheDir, "cdk_downloads").apply { mkdirs() }
                 val tempArchive = File(stagingDir, "${entry.id}-${entry.versionCode}.cdk")
@@ -779,7 +994,24 @@ fun PkgStudioNavGraph(
                             cancelModules.remove(moduleId)
                             moduleDownloadProgress = moduleDownloadProgress - moduleId
                         }
-                        container.cdkModuleRegistry.installFromFile(tempArchive)
+                        if (!container.awaitDisabledStateReadyOrLoadError()) {
+                            throw container.preferencesStore.loadError.value
+                                ?: java.io.IOException("Preferences load error")
+                        }
+                        val liveCorruptNow = container.cdkModuleRegistry.corruptModules.value
+                            .firstOrNull { it.moduleId == entry.id && it.rawDirName == entry.id }
+                        val allowRepair = liveCorruptNow != null &&
+                            liveCorruptNow.highestVerifiedVersionCode != null &&
+                            entry.versionCode >= liveCorruptNow.highestVerifiedVersionCode
+                        if (liveCorruptNow != null && !allowRepair) {
+                            error("Corrupt repair blocked for ${entry.id}")
+                        }
+                        container.cdkModuleRegistry.install(
+                            cdkFile = tempArchive,
+                            expectedModuleId = entry.id,
+                            expectedVersionCode = entry.versionCode,
+                            allowRepairCorruptInstall = allowRepair,
+                        )
                     }
                 } finally {
                     if (tempArchive.exists()) tempArchive.delete()
@@ -790,33 +1022,73 @@ fun PkgStudioNavGraph(
             cancelModules.remove(moduleId)
             outcome.onSuccess(::onModuleInstalled).onFailure { err ->
                 if (err is CancellationException) throw err
-                val msg = err.message ?: context.getString(R.string.cdk_download_failed, entry.id)
-                catalogErrorMessage = msg
-                showCompactPush(title = entry.id, body = msg, category = SystemNotificationCategory.GENERAL)
+                val resolvedTitle = container.cdkModuleRegistry.installedModules.value
+                    .firstOrNull { it.manifest.id == entry.id }
+                    ?.let { resolveModuleDisplayStrings(it).first }
+                    ?: entry.labelsFor(container.localeTag.value)["title"]
+                    ?: entry.id
+                val shouldShowBanner = container.modulesCatalogStateHolder.reportModuleInstallOrUpdateFailure(
+                    moduleTitle = resolvedTitle,
+                    isViewingModulesTabInForeground = isModulesTabCurrentlyForeground(),
+                )
+                if (shouldShowBanner) {
+                    val msg = context.getString(R.string.cdk_download_failed, resolvedTitle)
+                    showCompactPush(
+                        title = resolvedTitle,
+                        body = msg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_err_${entry.id}",
+                    )
+                } else {
+                    AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                }
             }
         }
     }
 
     fun importLocalCdkFile(file: File) {
         coroutineScope.launch {
-            catalogErrorMessage = null
+            container.modulesCatalogStateHolder.setOperationError(null)
             val outcome = withContext(Dispatchers.IO) {
-                runCatching { container.cdkModuleRegistry.installFromFile(file) }
+                runCatching {
+                    if (!container.awaitDisabledStateReadyOrLoadError()) {
+                        throw container.preferencesStore.loadError.value
+                            ?: java.io.IOException("Preferences load error")
+                    }
+                    container.cdkModuleRegistry.installFromFile(file)
+                }
             }
             outcome.onSuccess(::onModuleInstalled).onFailure { err ->
                 if (err is CancellationException) throw err
-                val msg = err.message ?: context.getString(R.string.cdk_import_failed)
-                catalogErrorMessage = msg
-                showCompactPush(title = file.name, body = msg, category = SystemNotificationCategory.GENERAL)
+                val shouldShowBanner = container.modulesCatalogStateHolder.reportModuleImportFailure(
+                    isViewingModulesTabInForeground = isModulesTabCurrentlyForeground(),
+                )
+                if (shouldShowBanner) {
+                    val msg = context.getString(R.string.cdk_import_failed)
+                    showCompactPush(
+                        title = sanitizeSelectedFileLabel(file.name, "module.cdk"),
+                        body = msg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_import_err",
+                    )
+                } else {
+                    AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                }
             }
         }
     }
 
     fun importCdkFromUri(uri: Uri, displayName: String) {
         coroutineScope.launch {
-            catalogErrorMessage = null
+            container.modulesCatalogStateHolder.setOperationError(null)
             val outcome = withContext(Dispatchers.IO) {
                 runCatching {
+                    if (!container.awaitDisabledStateReadyOrLoadError()) {
+                        throw container.preferencesStore.loadError.value
+                            ?: java.io.IOException("Preferences load error")
+                    }
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         container.cdkModuleRegistry.installFromStream(stream, displayName)
                     } ?: error(context.getString(R.string.cdk_import_failed))
@@ -824,42 +1096,321 @@ fun PkgStudioNavGraph(
             }
             outcome.onSuccess(::onModuleInstalled).onFailure { err ->
                 if (err is CancellationException) throw err
-                val msg = err.message ?: context.getString(R.string.cdk_import_failed)
-                catalogErrorMessage = msg
-                showCompactPush(title = displayName, body = msg, category = SystemNotificationCategory.GENERAL)
+                val shouldShowBanner = container.modulesCatalogStateHolder.reportModuleImportFailure(
+                    isViewingModulesTabInForeground = isModulesTabCurrentlyForeground(),
+                )
+                if (shouldShowBanner) {
+                    val msg = context.getString(R.string.cdk_import_failed)
+                    showCompactPush(
+                        title = sanitizeSelectedFileLabel(displayName, "module.cdk"),
+                        body = msg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_import_err",
+                    )
+                } else {
+                    AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                }
+            }
+        }
+    }
+
+    fun removeModuleFromDisk(moduleId: String) {
+        if (moduleId in busyModuleIds) return
+        val label = installedModules.firstOrNull { it.manifest.id == moduleId }
+            ?.let { resolveModuleDisplayStrings(it).first }
+            ?: catalogDocument?.modules?.firstOrNull { it.id == moduleId }
+                ?.labelsFor(container.localeTag.value)?.get("title")
+            ?: moduleId
+        coroutineScope.launch {
+            busyModuleIds = busyModuleIds + moduleId
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (!container.cdkModuleRegistry.uninstall(moduleId)) {
+                            error("Failed to uninstall module $moduleId")
+                        }
+                    }
+                }
+            } finally {
+                busyModuleIds = busyModuleIds - moduleId
+            }
+            outcome.onSuccess {
+                val removedMsg = context.getString(R.string.cdk_removed, label)
+                container.modulesCatalogStateHolder.setOperationError(null)
+                container.modulesCatalogStateHolder.pruneInMemoryNotifiedForModule(moduleId)
+                pushQueue.items
+                    .filter { it.dedupKey == "module_err_$moduleId" }
+                    .forEach { pushQueue.dismiss(it.id) }
+                val saved = persistPreferences(errorTitle = label) {
+                    container.preferencesStore.updatePreferences { prefs ->
+                        prefs.copy(
+                            moduleOrder = ModuleOrderRules.removeModuleId(prefs.moduleOrder, moduleId),
+                            disabledModuleIds = prefs.disabledModuleIds - moduleId,
+                            notifiedModuleUpdates = prefs.notifiedModuleUpdates.filterNot {
+                                it.substringBeforeLast(':') == moduleId
+                            }.toSet(),
+                        )
+                    }
+                }
+                if (saved) {
+                    showCompactPush(
+                        title = label,
+                        body = removedMsg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_state_$moduleId",
+                    )
+                }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                container.modulesCatalogStateHolder.setOperationErrorResource(R.string.modules_uninstall_failed)
+                if (!isModulesTabCurrentlyForeground()) {
+                    showCompactPush(
+                        title = label,
+                        body = context.getString(R.string.modules_uninstall_failed),
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_err_$moduleId",
+                    )
+                } else {
+                    AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                }
             }
         }
     }
 
     fun uninstallModule(moduleId: String) {
-        val label = installedModules.firstOrNull { it.manifest.id == moduleId }
-            ?.let { resolveModuleDisplayStrings(it).first }
-            ?: moduleId
+        removeModuleFromDisk(moduleId)
+    }
+
+    fun removeCorruptModule(rawDirName: String) {
+        if (rawDirName.isEmpty() || rawDirName in busyModuleIds) return
+        val isExactValidId = rawDirName == rawDirName.trim() && dev.celldroid.runtime.ID_REGEX.matches(rawDirName)
+        val label = if (isExactValidId) {
+            installedModules.firstOrNull { it.manifest.id == rawDirName }
+                ?.let { resolveModuleDisplayStrings(it).first }
+                ?: catalogDocument?.modules?.firstOrNull { it.id == rawDirName }
+                    ?.labelsFor(container.localeTag.value)?.get("title")
+                ?: rawDirName
+        } else {
+            rawDirName.trim().ifEmpty { rawDirName }
+        }
         coroutineScope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching { container.cdkModuleRegistry.uninstallModule(moduleId) }
+            busyModuleIds = busyModuleIds + rawDirName
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        if (!container.cdkModuleRegistry.removeCorruptEntryExact(rawDirName)) {
+                            error("Failed to remove corrupt entry $rawDirName")
+                        }
+                    }
+                }
+            } finally {
+                busyModuleIds = busyModuleIds - rawDirName
             }
             outcome.onSuccess {
                 val removedMsg = context.getString(R.string.cdk_removed, label)
-                catalogErrorMessage = null
-                catalogStatusMessage = removedMsg
-                container.preferencesStore.updatePreferences { prefs ->
-                    prefs.copy(
-                        moduleOrder = ModuleOrderRules.removeModuleId(prefs.moduleOrder, moduleId),
+                container.modulesCatalogStateHolder.setOperationError(null)
+                if (isExactValidId) {
+                    container.modulesCatalogStateHolder.pruneInMemoryNotifiedForModule(rawDirName)
+                }
+                pushQueue.items
+                    .filter { it.dedupKey == "module_err_$rawDirName" }
+                    .forEach { pushQueue.dismiss(it.id) }
+                val saved = if (isExactValidId) {
+                    persistPreferences(errorTitle = label) {
+                        container.preferencesStore.updatePreferences { prefs ->
+                            prefs.copy(
+                                moduleOrder = ModuleOrderRules.removeModuleId(prefs.moduleOrder, rawDirName),
+                                disabledModuleIds = prefs.disabledModuleIds - rawDirName,
+                                notifiedModuleUpdates = prefs.notifiedModuleUpdates.filterNot {
+                                    it.substringBeforeLast(':') == rawDirName
+                                }.toSet(),
+                            )
+                        }
+                    }
+                } else {
+                    true
+                }
+                if (saved) {
+                    showCompactPush(
+                        title = label,
+                        body = removedMsg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_state_$rawDirName",
                     )
                 }
-                showCompactPush(
-                    title = label,
-                    body = removedMsg,
-                    category = SystemNotificationCategory.GENERAL,
-                )
             }.onFailure { err ->
                 if (err is CancellationException) throw err
+                container.modulesCatalogStateHolder.setOperationErrorResource(R.string.modules_uninstall_failed)
+                if (!isModulesTabCurrentlyForeground()) {
+                    showCompactPush(
+                        title = label,
+                        body = context.getString(R.string.modules_uninstall_failed),
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_err_$rawDirName",
+                    )
+                } else {
+                    AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                }
+            }
+        }
+    }
+
+    fun isModuleRunningActiveTask(moduleId: String): Boolean {
+        val activeTask = container.taskCoordinator.activeTask.value ?: return false
+        val record = installedModules.firstOrNull { it.manifest.id == moduleId }
+        val candidates = buildSet {
+            add(moduleId)
+            if (record != null) {
+                add(resolveModuleDisplayStrings(record).first)
+                for (tag in listOf("pt-BR", "en-US", "es")) {
+                    container.cdkModuleRegistry.readModuleStrings(moduleId, tag)[record.manifest.displayNameKey]
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let(::add)
+                }
+            }
+        }
+        return candidates.any { candidate ->
+            candidate.isNotBlank() && activeTask.source.contains(candidate, ignoreCase = true)
+        }
+    }
+
+    fun disableModule(moduleId: String) {
+        if (moduleId in busyModuleIds) return
+        val label = installedModules.firstOrNull { it.manifest.id == moduleId }
+            ?.let { resolveModuleDisplayStrings(it).first }
+            ?: moduleId
+        if (isModuleRunningActiveTask(moduleId)) {
+            val blockedMsg = context.getString(R.string.modules_disable_blocked_active_task)
+            showCompactPush(
+                title = label,
+                body = blockedMsg,
+                notifySystem = false,
+                category = SystemNotificationCategory.GENERAL,
+                dedupKey = "module_disable_blocked_$moduleId",
+            )
+            return
+        }
+        if (container.activeModuleId == moduleId) {
+            navController.safePopBackStack()
+        }
+        // Fail-closed: trava imediatamente em memória e só confirma após persistência bem-sucedida.
+        container.cdkModuleRegistry.markPendingLocalDisable(moduleId)
+        coroutineScope.launch {
+            busyModuleIds = busyModuleIds + moduleId
+            try {
+                val saved = persistPreferences(errorTitle = label) {
+                    container.preferencesStore.updatePreferences { prefs ->
+                        prefs.copy(disabledModuleIds = prefs.disabledModuleIds + moduleId)
+                    }
+                }
+                if (saved) {
+                    val confirmedSeq = container.preferencesStore.disabledModulesSnapshot.value.sequence
+                    container.cdkModuleRegistry.confirmPendingLocalDisablePersisted(moduleId, confirmedSeq)
+                    val msg = context.getString(R.string.modules_disabled_msg, label)
+                    showCompactPush(
+                        title = label,
+                        body = msg,
+                        notifySystem = false,
+                        category = SystemNotificationCategory.GENERAL,
+                        dedupKey = "module_state_$moduleId",
+                    )
+                }
+            } finally {
+                busyModuleIds = busyModuleIds - moduleId
+            }
+        }
+    }
+
+    fun enableModule(moduleId: String) {
+        val fallbackLabel = installedModules.firstOrNull { it.manifest.id == moduleId }
+            ?.let { resolveModuleDisplayStrings(it).first }
+            ?: moduleId
+        if (moduleId in busyModuleIds) return
+        coroutineScope.launch {
+            busyModuleIds = busyModuleIds + moduleId
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    runCatching { container.cdkModuleRegistry.prepareEnableModuleStatic(moduleId) }
+                }
+                val record = outcome.getOrElse { err ->
+                    if (err is CancellationException) throw err
+                    val failMsg = context.getString(R.string.modules_enable_failed, fallbackLabel)
+                    container.modulesCatalogStateHolder.setOperationError(failMsg)
+                    if (!isModulesTabCurrentlyForeground()) {
+                        showCompactPush(
+                            title = fallbackLabel,
+                            body = failMsg,
+                            notifySystem = false,
+                            category = SystemNotificationCategory.GENERAL,
+                            dedupKey = "module_err_$moduleId",
+                        )
+                    } else {
+                        AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                    }
+                    return@launch
+                }
+                val resolvedLabel = resolveModuleDisplayStrings(record).first
+                val saved = try {
+                    persistPreferences(errorTitle = resolvedLabel) {
+                        container.preferencesStore.updatePreferences { prefs ->
+                            prefs.copy(disabledModuleIds = prefs.disabledModuleIds - moduleId)
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    container.cdkModuleRegistry.markPendingLocalDisable(moduleId)
+                    throw ce
+                }
+                if (!saved) {
+                    // Fail-closed: mantém o bloqueio de módulo desativado se a gravação no DataStore falhar.
+                    container.cdkModuleRegistry.markPendingLocalDisable(moduleId)
+                    return@launch
+                }
+                val confirmedSeq = container.preferencesStore.disabledModulesSnapshot.value.sequence
+                val committed = runCatching {
+                    container.cdkModuleRegistry.commitEnableModuleAfterPersist(moduleId, record, confirmedSeq)
+                }.onFailure { err ->
+                    if (err is CancellationException) {
+                        container.cdkModuleRegistry.markPendingLocalDisable(moduleId)
+                        throw err
+                    }
+                    container.cdkModuleRegistry.markPendingLocalDisable(moduleId)
+                    val failMsg = context.getString(R.string.modules_enable_failed, resolvedLabel)
+                    container.modulesCatalogStateHolder.setOperationError(failMsg)
+                    if (!isModulesTabCurrentlyForeground()) {
+                        showCompactPush(
+                            title = resolvedLabel,
+                            body = failMsg,
+                            notifySystem = false,
+                            category = SystemNotificationCategory.GENERAL,
+                            dedupKey = "module_err_$moduleId",
+                        )
+                    } else {
+                        AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+                    }
+                }.isSuccess
+                if (!committed) return@launch
+                container.modulesCatalogStateHolder.setOperationError(null)
+                pushQueue.items
+                    .filter { it.dedupKey == "module_err_$moduleId" }
+                    .forEach { pushQueue.dismiss(it.id) }
+                val msg = context.getString(R.string.modules_enabled_msg, resolvedLabel)
                 showCompactPush(
-                    title = label,
-                    body = err.message ?: context.getString(R.string.cdk_import_failed),
+                    title = resolvedLabel,
+                    body = msg,
+                    actionLabel = context.getString(R.string.push_open_action),
+                    onAction = { handleBannerOpenModule(moduleId) },
+                    notifySystem = false,
                     category = SystemNotificationCategory.GENERAL,
+                    dedupKey = "module_state_$moduleId",
                 )
+            } finally {
+                busyModuleIds = busyModuleIds - moduleId
             }
         }
     }
@@ -928,19 +1479,29 @@ fun PkgStudioNavGraph(
                     checkStatus = nextStatus,
                     downloadedApkFile = appUpdateState.downloadedApkFile?.takeIf {
                         checkResult.hasUpdate && appUpdateState.result?.latestRelease?.tagName ==
-                            latest?.tagName
+                            latest.tagName
                     },
                     result = checkResult,
                     errorMessage = null,
                 )
-                if (checkResult.hasUpdate && latest != null) {
-                    showCompactPush(
-                        title = context.getString(R.string.hub_app_update_banner_title),
-                        body = context.getString(R.string.hub_app_update_banner_body, latest.versionName),
-                        actionLabel = context.getString(R.string.push_open_action),
-                        onAction = { navigateSingleTop(ROUTE_APP_UPDATE) },
-                        category = SystemNotificationCategory.UPDATE,
+                if (checkResult.hasUpdate) {
+                    container.awaitInitialLoadOrError()
+                    val viewingAppUpdate = AppContainer.isViewingAppUpdateInForeground(
+                        isAppInForeground = container.isAppInForeground,
+                        activeRoute = currentRouteState.value,
+                        isConnectOverlayOpen = isConnectOpen,
                     )
+                    if (!viewingAppUpdate) {
+                        showCompactPush(
+                            title = context.getString(R.string.hub_app_update_banner_title),
+                            body = context.getString(R.string.hub_app_update_banner_body, latest.versionName),
+                            actionLabel = context.getString(R.string.push_open_action),
+                            onAction = { navigateSingleTop(ROUTE_APP_UPDATE) },
+                            notifySystem = false,
+                            category = SystemNotificationCategory.UPDATE,
+                            dedupKey = "app_update_available",
+                        )
+                    }
                 }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
@@ -1003,13 +1564,22 @@ fun PkgStudioNavGraph(
                     downloadedApkFile = apkFile,
                     errorMessage = null,
                 )
-                showCompactPush(
-                    title = context.getString(R.string.app_update_ready_title, release.versionName),
-                    body = context.getString(R.string.app_update_ready_body),
-                    actionLabel = context.getString(R.string.push_open_action),
-                    onAction = { navigateSingleTop(ROUTE_APP_UPDATE) },
-                    category = SystemNotificationCategory.UPDATE,
+                val viewingAppUpdate = AppContainer.isViewingAppUpdateInForeground(
+                    isAppInForeground = container.isAppInForeground,
+                    activeRoute = currentRouteState.value,
+                    isConnectOverlayOpen = isConnectOpen,
                 )
+                if (!viewingAppUpdate) {
+                    showCompactPush(
+                        title = context.getString(R.string.app_update_ready_title, release.versionName),
+                        body = context.getString(R.string.app_update_ready_body),
+                        actionLabel = context.getString(R.string.push_open_action),
+                        onAction = { navigateSingleTop(ROUTE_APP_UPDATE) },
+                        notifySystem = false,
+                        category = SystemNotificationCategory.UPDATE,
+                        dedupKey = "app_update_ready",
+                    )
+                }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 appUpdateState = appUpdateState.copy(
@@ -1063,7 +1633,8 @@ fun PkgStudioNavGraph(
             )
             context.startActivity(intent)
         }.onFailure { err ->
-            showSnackbar(err.message ?: context.getString(R.string.error_share))
+            val fallback = context.getString(R.string.error_share)
+            showSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
         }
     }
 
@@ -1097,10 +1668,22 @@ fun PkgStudioNavGraph(
         container.storageAccessManager.persistTreePermission(uri)
         val resolvedDir = container.storageAccessManager.resolveFileFromUriOrNull(uri)
         coroutineScope.launch {
-            container.preferencesStore.setSafTreeUri(uri.toString())
-        }
-        if (resolvedDir != null) {
-            updateOutputRootDir(resolvedDir.absolutePath)
+            val safSaved = persistPreferences {
+                container.preferencesStore.setSafTreeUri(uri.toString())
+            }
+            if (safSaved && resolvedDir != null) {
+                val clean = resolvedDir.absolutePath.trim().ifEmpty {
+                    CellDroidWorkspaceDirs.defaultRootDir().absolutePath
+                }
+                val dirSaved = persistPreferences {
+                    container.preferencesStore.updatePreferences { it.copy(defaultOutputDir = clean) }
+                }
+                if (dirSaved && container.storageAccessManager.hasAllFilesAccess()) {
+                    withContext(Dispatchers.IO) {
+                        CellDroidWorkspaceDirs.ensureWorkspaceStructure(File(clean))
+                    }
+                }
+            }
         }
     }
 
@@ -1148,20 +1731,160 @@ fun PkgStudioNavGraph(
             storageBrowserInitialDir = dir
             storageBrowserMode = StoragePickerMode.PICK_OUTPUT_FOLDER
         } else if (dir != null) {
-            showSnackbar(dir.absolutePath)
+            showSnackbar(sanitizeSelectedFileLabel(dir.absolutePath, dir.name))
         }
     }
 
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
+        container.modulesCatalogStateHolder.ensureInitialLoaded {
             cleanupOldSafImports(context.cacheDir)
-            container.cdkModuleRegistry.refreshInstalled()
         }
-        refreshModulesCatalog(force = false)
+    }
+
+    val isEffectivelyViewingModulesTab = AppContainer.isViewingModulesTabInForeground(
+        isAppInForeground = container.isAppInForeground,
+        activeRoute = currentRouteState.value,
+        hasSubScreen = hasSubScreenState.value,
+        currentTabOrdinal = pagerState.settledPage,
+        modulesTabOrdinal = TopTab.MODULES.ordinal,
+        isOnboardingVisible = showOnboarding,
+        isConnectOverlayOpen = isConnectOpen,
+        hasBlockingOverlay = !overlaysClear,
+    )
+
+    LaunchedEffect(
+        isEffectivelyViewingModulesTab,
+        resumeEpoch,
+        catalogState.operationError,
+        catalogState.operationErrorSeq,
+    ) {
+        if (isModulesTabCurrentlyForeground() &&
+            container.modulesCatalogStateHolder.state.value.operationError != null
+        ) {
+            AppContainer.dismissDuplicateModuleOperationBanners(pushQueue)
+        }
+    }
+
+    var lastSettledTabOrdinal by rememberSaveable { mutableIntStateOf(TopTab.TOOLS.ordinal) }
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            val previous = lastSettledTabOrdinal
+            lastSettledTabOrdinal = page
+            if (page == TopTab.MODULES.ordinal) {
+                if (previous != TopTab.MODULES.ordinal &&
+                    container.modulesCatalogStateHolder.shouldAutoRefresh(SystemClock.elapsedRealtime())
+                ) {
+                    refreshModulesCatalog(force = false)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(
+        hasLoadedInitialModules,
+        catalogDocument,
+        installedModules,
+        corruptModules,
+        effectiveDisabledIds,
+        preferences.notifiedModuleUpdates,
+        preferences.completionNotificationsEnabled,
+        preferences.silentCompletionNotifications,
+        isEffectivelyViewingModulesTab,
+        localeTag,
+        resumeEpoch,
+    ) {
+        val catalog = catalogDocument ?: return@LaunchedEffect
+        if (!hasLoadedInitialModules) return@LaunchedEffect
+        if (!container.awaitInitialLoadOrError() || !container.awaitDisabledStateReadyOrLoadError()) {
+            return@LaunchedEffect
+        }
+        val currentPrefs = container.preferencesStore.preferences.value
+        val disabledIds = container.cdkModuleRegistry.disabledModuleIds.value
+        val installedById = installedModules.associateBy { it.manifest.id }
+        val installedVersions = installedModules.associate { it.manifest.id to it.manifest.versionCode }
+        val updatableActiveItems = catalog.modules.mapNotNull { entry ->
+            val inst = installedById[entry.id] ?: return@mapNotNull null
+            if (entry.id in disabledIds ||
+                entry.versionCode <= inst.manifest.versionCode ||
+                entry.minApiVersion > CELLDROID_MODULE_API_VERSION
+            ) {
+                return@mapNotNull null
+            }
+            CompactNotificationManager.PendingModuleUpdateItem(
+                id = entry.id,
+                versionCode = entry.versionCode,
+                title = resolveModuleDisplayStrings(inst).first,
+            )
+        }
+        val latestCatalogState = container.modulesCatalogStateHolder.state.value
+        val reconcile = CompactNotificationManager.reconcileModuleUpdatesOnResume(
+            updatableActive = updatableActiveItems,
+            installedVersions = installedVersions,
+            persistedNotified = currentPrefs.notifiedModuleUpdates + latestCatalogState.inMemoryNotifiedModuleMarkers,
+            publishedShadeMarkers = latestCatalogState.publishedModuleShadeMarkers,
+            pendingSilentRebuildMarkers = latestCatalogState.pendingModuleSilentRebuildMarkers,
+            isViewingModulesTabInForeground = isModulesTabCurrentlyForeground(),
+            hasActiveShadeNotification = container.compactNotificationManager.isModuleUpdatesNotificationActive(),
+            silent = currentPrefs.silentCompletionNotifications,
+            enabled = currentPrefs.completionNotificationsEnabled,
+            postFn = container.compactNotificationManager::notifyModuleUpdatesAvailable,
+            cancelFn = container.compactNotificationManager::cancelModuleUpdatesNotification,
+        )
+        container.modulesCatalogStateHolder.updateModuleNotificationTracking(
+            publishedShadeMarkers = reconcile.publishedShadeMarkers,
+            pendingSilentRebuildMarkers = reconcile.pendingSilentRebuildMarkers,
+            inMemoryNotifiedModuleMarkers = reconcile.persistedNotified,
+        )
+        if (reconcile.persistedNotified != currentPrefs.notifiedModuleUpdates) {
+            persistPreferences {
+                container.preferencesStore.updatePreferences {
+                    it.copy(notifiedModuleUpdates = reconcile.persistedNotified)
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(
+        appUpdateState.result,
+        preferences.lastNotifiedAppVersion,
+        preferences.completionNotificationsEnabled,
+        preferences.silentCompletionNotifications,
+        resumeEpoch,
+    ) {
+        val checkResult = appUpdateState.result?.takeIf { it.hasUpdate } ?: return@LaunchedEffect
+        val latest = checkResult.latestRelease ?: return@LaunchedEffect
+        if (!container.awaitInitialLoadOrError()) return@LaunchedEffect
+        val viewingAppUpdate = AppContainer.isViewingAppUpdateInForeground(
+            isAppInForeground = container.isAppInForeground,
+            activeRoute = currentRouteState.value,
+            isConnectOverlayOpen = isConnectOpen,
+        )
+        val currentPrefs = container.preferencesStore.preferences.value
+        val effectiveLastNotified = container.modulesCatalogStateHolder.resolveEffectiveLastNotifiedAppVersion(
+            latestVersion = latest.versionName,
+            persistedLastNotified = currentPrefs.lastNotifiedAppVersion,
+        )
+        val nextNotifiedVersion = CompactNotificationManager.reconcileAppUpdateNotification(
+            latestVersion = latest.versionName,
+            lastNotifiedVersion = effectiveLastNotified,
+            isViewingAppUpdateInForeground = viewingAppUpdate,
+            silent = currentPrefs.silentCompletionNotifications,
+            enabled = currentPrefs.completionNotificationsEnabled,
+            postFn = container.compactNotificationManager::notifyAppUpdateAvailable,
+        )
+        container.modulesCatalogStateHolder.updateInMemoryLastNotifiedAppVersion(nextNotifiedVersion)
+        if (nextNotifiedVersion != null && nextNotifiedVersion != currentPrefs.lastNotifiedAppVersion) {
+            persistPreferences {
+                container.preferencesStore.updatePreferences {
+                    it.copy(lastNotifiedAppVersion = nextNotifiedVersion)
+                }
+            }
+        }
     }
 
     LaunchedEffect(preferences.autoCheckAppUpdates) {
-        if (preferences.autoCheckAppUpdates && !hasAutoCheckedAppUpdate) {
+        if (!container.awaitInitialLoadOrError()) return@LaunchedEffect
+        if (container.preferencesStore.preferences.value.autoCheckAppUpdates && !hasAutoCheckedAppUpdate) {
             hasAutoCheckedAppUpdate = true
             checkForAppUpdates(silentErrors = true)
         }
@@ -1173,6 +1896,7 @@ fun PkgStudioNavGraph(
                 isWmanInstalled = container.webmanBridge.isWmanInstalled()
                 hasAllFilesAccess = container.storageAccessManager.hasAllFilesAccess()
                 container.syncLocaleTag()
+                resumeEpoch++
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1180,48 +1904,69 @@ fun PkgStudioNavGraph(
     }
 
     val incomingUri by pendingExternalUri.collectAsStateWithLifecycle()
-    LaunchedEffect(incomingUri, installedModules) {
+    val preferencesLoadError by container.preferencesStore.loadError.collectAsStateWithLifecycle()
+    LaunchedEffect(incomingUri, installedModules, isNavReady, preferencesLoadError, isDisabledStateReady) {
+        if (!isNavReady) return@LaunchedEffect
         val uri = incomingUri ?: return@LaunchedEffect
+        container.cdkModuleRegistry.startBootstrapAsync(container.appScope)
+        container.cdkModuleRegistry.awaitBootstrapReady()
+        if (!canNavigate()) return@LaunchedEffect
         val displayName = queryDisplayName(context.contentResolver, uri) ?: uri.lastPathSegment.orEmpty()
         val ext = displayName.substringAfterLast('.', "").lowercase()
-        onConsumeExternalUri()
-        if (ext == "cdk") {
-            container.storageAccessManager.tryPersistDocumentReadPermission(uri)
-            val file = container.storageAccessManager.resolveFileFromUriOrNull(uri)
-            if (file != null && file.isFile) {
-                importLocalCdkFile(file)
-            } else {
-                importCdkFromUri(uri, displayName.ifBlank { "module.cdk" })
-            }
-        } else if (container.isoToolsController.canHandleExternalExtension(ext, displayName)) {
+        if (container.isoToolsController.canHandleExternalExtension(ext, displayName)) {
+            onConsumeExternalUri()
             container.storageAccessManager.tryPersistDocumentReadPermission(uri)
             val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
             container.isoToolsController.openExternalUri(uri, displayName, resolvedFile)
             navigateSingleTop(ROUTE_ISO_TOOLS)
         } else if (container.pkgStudioController.canHandleExternalExtension(ext, displayName)) {
+            onConsumeExternalUri()
             container.storageAccessManager.tryPersistDocumentReadPermission(uri)
             val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
             container.pkgStudioController.openExternalUri(uri, displayName, resolvedFile)
             navigateSingleTop(ROUTE_PKG_STUDIO)
         } else if (container.saveToolsFeature.isIncluded && container.saveToolsFeature.canHandleExternalExtension(ext, displayName)) {
+            onConsumeExternalUri()
             container.storageAccessManager.tryPersistDocumentReadPermission(uri)
             val resolvedFile = container.storageAccessManager.resolveFileFromUriOrNull(uri)
             container.saveToolsFeature.openExternalUri(uri, displayName, resolvedFile)
             navigateSingleTop(container.saveToolsFeature.route)
         } else {
-            val moduleForExt = if (ext.isNotEmpty()) {
-                container.cdkModuleRegistry.findInstalledForExtension(ext)
-            } else {
-                null
+            if (container.preferencesStore.loadError.value != null || !container.awaitDisabledStateReadyOrLoadError()) {
+                val effectiveErr = container.preferencesStore.loadError.value
+                if (shouldConsumeExternalUriOnLoadError(effectiveErr)) {
+                    onConsumeExternalUri()
+                    emitPreferencesSaveFailureBanner()
+                } else if (effectiveErr != null) {
+                    emitPreferencesSaveFailureBanner()
+                }
+                return@LaunchedEffect
             }
-            if (moduleForExt != null) {
+            if (!canNavigate()) return@LaunchedEffect
+            onConsumeExternalUri()
+            if (ext == "cdk") {
+                container.storageAccessManager.tryPersistDocumentReadPermission(uri)
                 val file = container.storageAccessManager.resolveFileFromUriOrNull(uri)
-                openModuleHost(
-                    moduleId = moduleForExt.manifest.id,
-                    launchUri = file?.absolutePath ?: uri.toString(),
-                )
+                if (file != null && file.isFile) {
+                    importLocalCdkFile(file)
+                } else {
+                    importCdkFromUri(uri, displayName.ifBlank { "module.cdk" })
+                }
             } else {
-                showSnackbar(context.getString(R.string.hub_external_pkg_unavailable))
+                val moduleForExt = if (ext.isNotEmpty()) {
+                    container.cdkModuleRegistry.findInstalledForExtension(ext)
+                } else {
+                    null
+                }
+                if (moduleForExt != null) {
+                    val file = container.storageAccessManager.resolveFileFromUriOrNull(uri)
+                    openModuleHost(
+                        moduleId = moduleForExt.manifest.id,
+                        launchUri = file?.absolutePath ?: uri.toString(),
+                    )
+                } else {
+                    showSnackbar(context.getString(R.string.hub_external_pkg_unavailable))
+                }
             }
         }
     }
@@ -1232,14 +1977,20 @@ fun PkgStudioNavGraph(
     val modulesItems = remember(
         catalogDocument,
         installedModules,
+        corruptModules,
         localeTag,
         busyModuleIds,
         moduleDownloadProgress,
         saveToolsTitle,
         saveToolsModuleDesc,
         preferences.moduleOrder,
+        effectiveDisabledIds,
     ) {
         val installedById = installedModules.associateBy { it.manifest.id }
+        val corruptById = corruptModules
+            .filter { it.rawDirName == it.moduleId }
+            .associateBy { it.moduleId }
+        val disabledIds = effectiveDisabledIds
         val catalogEntries = catalogDocument?.modules.orEmpty()
         val catalogIds = HashSet<String>(catalogEntries.size)
 
@@ -1250,7 +2001,7 @@ fun PkgStudioNavGraph(
                     title = context.getString(R.string.pkg_studio_title),
                     description = context.getString(R.string.pkg_studio_module_desc),
                     iconName = "inventory_2",
-                    installedVersion = BuildConfig.VERSION_NAME,
+                    installedVersion = null,
                     catalogVersion = null,
                     sizeBytes = null,
                     supportedExtensions = listOf("pkg"),
@@ -1265,7 +2016,7 @@ fun PkgStudioNavGraph(
                     title = context.getString(R.string.hub_iso_tools_title),
                     description = context.getString(R.string.hub_iso_tools_module_desc),
                     iconName = "album",
-                    installedVersion = BuildConfig.VERSION_NAME,
+                    installedVersion = null,
                     catalogVersion = null,
                     sizeBytes = null,
                     supportedExtensions = listOf("iso", "ird", "cue"),
@@ -1281,7 +2032,7 @@ fun PkgStudioNavGraph(
                         title = saveToolsTitle,
                         description = saveToolsModuleDesc,
                         iconName = "save",
-                        installedVersion = BuildConfig.VERSION_NAME,
+                        installedVersion = null,
                         catalogVersion = null,
                         sizeBytes = null,
                         supportedExtensions = container.saveToolsFeature.supportedExtensions,
@@ -1294,30 +2045,68 @@ fun PkgStudioNavGraph(
             for (entry in catalogEntries) {
                 catalogIds += entry.id
                 val installed = installedById[entry.id]
+                val corrupt = corruptById[entry.id]
+                val isCorrupt = corrupt != null
+                val isModDisabled = !isCorrupt && installed != null && entry.id in disabledIds
+                val requiresHostUpdate = entry.minApiVersion > CELLDROID_MODULE_API_VERSION
+                val canRepairCorrupt = isCorrupt &&
+                    corrupt?.highestVerifiedVersionCode != null &&
+                    entry.versionCode >= corrupt.highestVerifiedVersionCode &&
+                    !requiresHostUpdate
+                val hasNewerCatalogVersion = !isCorrupt && installed != null && entry.versionCode > installed.manifest.versionCode
+                val hasCompatibleUpdate = hasNewerCatalogVersion && !requiresHostUpdate
                 val labels = entry.labelsFor(localeTag)
                 val (resolvedTitle, resolvedDescription) = if (installed != null) {
                     resolveModuleDisplayStrings(installed)
                 } else {
                     (labels["title"] ?: entry.displayNameKey) to (labels["description"] ?: entry.descriptionKey)
                 }
+                val cardStatus = when {
+                    isCorrupt -> ModuleCardStatus.CORRUPT
+                    installed == null -> ModuleCardStatus.AVAILABLE
+                    isModDisabled -> ModuleCardStatus.DISABLED
+                    hasNewerCatalogVersion -> ModuleCardStatus.UPDATE_AVAILABLE
+                    else -> ModuleCardStatus.INSTALLED
+                }
                 add(
-                    entry.toModuleHubItemUi(
-                        resolvedTitle = resolvedTitle,
-                        resolvedDescription = when {
-                            entry.minApiVersion > dev.celldroid.api.CELLDROID_MODULE_API_VERSION ->
+                    ModuleHubItemUi(
+                        id = entry.id,
+                        title = resolvedTitle,
+                        description = when {
+                            isCorrupt -> context.getString(
+                                if (canRepairCorrupt) {
+                                    R.string.modules_corrupt_desc_repairable
+                                } else {
+                                    R.string.modules_corrupt_desc_removable
+                                },
+                            )
+                            requiresHostUpdate ->
                                 context.getString(R.string.cdk_update_host_required)
-                            installed != null && entry.versionCode > installed.manifest.versionCode ->
+                            hasNewerCatalogVersion ->
                                 labels["notes"]?.takeIf { it.isNotBlank() } ?: labels["description"] ?: resolvedDescription
                             else -> resolvedDescription
                         },
-                        installedManifest = installed?.manifest,
+                        iconName = entry.iconName,
+                        installedVersion = installed?.manifest?.version,
+                        catalogVersion = entry.version,
+                        sizeBytes = entry.sizeBytes,
+                        supportedExtensions = entry.supportedExtensions,
+                        status = cardStatus,
                         isBusy = entry.id in busyModuleIds,
                         downloadProgress = moduleDownloadProgress[entry.id],
+                        requiresHostUpdate = requiresHostUpdate,
+                        isDisabled = isModDisabled,
+                        hasUpdateWhileDisabled = isModDisabled && hasCompatibleUpdate,
+                        catalogVersionCode = entry.versionCode,
+                        isCorrupt = isCorrupt,
+                        canRepairCorrupt = canRepairCorrupt,
+                        corruptRawDirName = corrupt?.rawDirName,
                     ),
                 )
             }
             for (record in installedModules) {
-                if (record.manifest.id in catalogIds) continue
+                if (record.manifest.id in catalogIds || record.manifest.id in corruptById) continue
+                val isModDisabled = record.manifest.id in disabledIds
                 val (title, description) = resolveModuleDisplayStrings(record)
                 val dexBytes = runCatching { File(record.dexJarPath).length() }.getOrDefault(0L)
                 add(
@@ -1330,9 +2119,32 @@ fun PkgStudioNavGraph(
                         catalogVersion = null,
                         sizeBytes = dexBytes,
                         supportedExtensions = record.manifest.supportedExtensions,
-                        status = ModuleCardStatus.INSTALLED,
+                        status = if (isModDisabled) ModuleCardStatus.DISABLED else ModuleCardStatus.INSTALLED,
                         isBusy = record.manifest.id in busyModuleIds,
                         downloadProgress = moduleDownloadProgress[record.manifest.id],
+                        isDisabled = isModDisabled,
+                        hasUpdateWhileDisabled = false,
+                    ),
+                )
+            }
+            for (corrupt in corruptModules) {
+                if (corrupt.rawDirName == corrupt.moduleId && corrupt.moduleId in catalogIds) continue
+                add(
+                    ModuleHubItemUi(
+                        id = corrupt.rawDirName,
+                        title = corrupt.rawDirName.trim().ifEmpty { corrupt.rawDirName },
+                        description = context.getString(R.string.modules_corrupt_desc_removable),
+                        iconName = "extension",
+                        installedVersion = null,
+                        catalogVersion = null,
+                        sizeBytes = null,
+                        supportedExtensions = emptyList(),
+                        status = ModuleCardStatus.CORRUPT,
+                        isBusy = corrupt.rawDirName in busyModuleIds,
+                        downloadProgress = moduleDownloadProgress[corrupt.rawDirName],
+                        isCorrupt = true,
+                        canRepairCorrupt = false,
+                        corruptRawDirName = corrupt.rawDirName,
                     ),
                 )
             }
@@ -1344,16 +2156,58 @@ fun PkgStudioNavGraph(
             val installedSection = merged.filter {
                 it.status == ModuleCardStatus.INCLUDED ||
                     it.status == ModuleCardStatus.INSTALLED ||
-                    it.status == ModuleCardStatus.UPDATE_AVAILABLE
+                    it.status == ModuleCardStatus.UPDATE_AVAILABLE ||
+                    it.status == ModuleCardStatus.DISABLED ||
+                    it.status == ModuleCardStatus.CORRUPT
             }
             val availableSection = merged.filter { it.status == ModuleCardStatus.AVAILABLE }
             ModuleOrderRules.sortBySavedOrder(installedSection, savedOrder) { it.id } + availableSection
         }
     }
 
+    LaunchedEffect(modulesItems, catalogDocument) {
+        if (highlightUpdateIds.isNotEmpty() && catalogDocument != null) {
+            val stillUpdatable = modulesItems
+                .filter { it.status == ModuleCardStatus.UPDATE_AVAILABLE || it.hasUpdateWhileDisabled }
+                .map { it.id }
+                .toSet()
+            container.modulesCatalogStateHolder.retainHighlightUpdateIds(stillUpdatable)
+        }
+    }
+
+    LaunchedEffect(container, isNavReady) {
+        if (!isNavReady) return@LaunchedEffect
+        container.pendingNotificationDestination.collect { request ->
+            if (!canNavigate()) return@collect
+            if (!container.markNotificationDestinationHandled(request.requestId)) return@collect
+            when (request.destination) {
+                CompactNotificationManager.DEST_APP_UPDATE -> {
+                    navigateSingleTop(ROUTE_APP_UPDATE)
+                    if (appUpdateState.result == null && !appUpdateState.isChecking && !appUpdateState.isDownloading) {
+                        checkForAppUpdates(silentErrors = false)
+                    }
+                }
+                CompactNotificationManager.DEST_MODULES -> {
+                    val fallbackUpdatableIds = modulesItems
+                        .filter { it.status == ModuleCardStatus.UPDATE_AVAILABLE || it.hasUpdateWhileDisabled }
+                        .map { it.id }
+                        .toSet()
+                    container.modulesCatalogStateHolder.setHighlightUpdateIds(
+                        request.highlightModuleIds.ifEmpty { fallbackUpdatableIds },
+                    )
+                    selectTab(TopTab.MODULES)
+                }
+                CompactNotificationManager.DEST_CONSOLE_CONNECT -> {
+                    handleConsoleChipClick()
+                }
+            }
+        }
+    }
+
     val hubInstalledModules = remember(modulesItems) {
         modulesItems.filter {
-            it.status == ModuleCardStatus.INSTALLED || it.status == ModuleCardStatus.UPDATE_AVAILABLE
+            !it.isDisabled &&
+                (it.status == ModuleCardStatus.INSTALLED || it.status == ModuleCardStatus.UPDATE_AVAILABLE)
         }
     }
 
@@ -1362,7 +2216,8 @@ fun PkgStudioNavGraph(
             .filter {
                 it.status == ModuleCardStatus.INCLUDED ||
                     it.status == ModuleCardStatus.INSTALLED ||
-                    it.status == ModuleCardStatus.UPDATE_AVAILABLE
+                    it.status == ModuleCardStatus.UPDATE_AVAILABLE ||
+                    it.status == ModuleCardStatus.DISABLED
             }
             .map { item ->
                 val icon = when (item.id) {
@@ -1399,20 +2254,43 @@ fun PkgStudioNavGraph(
         ?.latestRelease
         ?.versionName
 
+    val currentConfiguration = LocalConfiguration.current
     val modulesHubState = remember(
         modulesItems,
+        corruptModules,
         isRefreshingCatalog,
-        catalogLastUpdatedLabel,
-        catalogErrorMessage,
-        catalogStatusMessage,
+        isCatalogOfflineCopy,
+        highlightUpdateIds,
+        catalogState.catalogError,
+        catalogState.operationError,
+        catalogState.operationErrorSeq,
+        catalogState.statusMessage,
+        localeTag,
+        currentConfiguration,
         privateTokenConfigured,
     ) {
+        val localizedCtx = CellDroidLocale.wrapContext(context)
+        val resolvedCatalogError = catalogState.catalogError
+            ?.resolve(localizedCtx)
+            ?.takeIf { it.isNotBlank() }
+            ?.let(ModulesScreenError::CatalogFetchError)
+        val resolvedOperationError = catalogState.operationError
+            ?.resolve(localizedCtx)
+            ?.takeIf { it.isNotBlank() }
+            ?.let(ModulesScreenError::OperationError)
+        val resolvedStatus = catalogState.statusMessage
+            ?.resolve(localizedCtx)
+            ?.takeIf { it.isNotBlank() }
         ModulesHubUiState(
             items = modulesItems,
+            corruptModules = corruptModules.associate { it.rawDirName to it.highestVerifiedVersionCode },
             isRefreshingCatalog = isRefreshingCatalog,
-            catalogLastUpdatedLabel = catalogLastUpdatedLabel,
-            errorMessage = catalogErrorMessage,
-            statusMessage = catalogStatusMessage,
+            isOfflineCopy = isCatalogOfflineCopy,
+            highlightUpdateIds = highlightUpdateIds,
+            catalogError = resolvedCatalogError,
+            operationError = resolvedOperationError,
+            operationErrorSeq = catalogState.operationErrorSeq,
+            statusMessage = resolvedStatus,
             privateTokenConfigured = privateTokenConfigured,
         )
     }
@@ -1443,26 +2321,19 @@ fun PkgStudioNavGraph(
         )
     }
 
-    val showOnboarding = !onboardingCompleted || replayOnboarding
-    val hasVisibleModalDialog = modalOverlayHost.entries.any { it.visible }
-    val backgroundHiddenForA11y = isConnectOpen || hasVisibleModalDialog
-    val overlaysClear = storageBrowserMode == null &&
-        !showDebugTokenDialog &&
-        !isConnectOpen &&
-        !showConsoleSwitcher &&
-        !showConsoleStatusSheet &&
-        !showTasksSheet &&
-        modalOverlayHost.entries.isEmpty()
-
     fun applyAppLanguage(language: AppLanguage) {
         coroutineScope.launch {
-            container.preferencesStore.updatePreferences {
-                it.copy(appLanguage = language)
+            val saved = persistPreferences {
+                container.preferencesStore.updatePreferences {
+                    it.copy(appLanguage = language)
+                }
             }
-            val tag = CellDroidLocale.applyLanguage(context, language)
-            container.syncLocaleTag(tag)
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                activity?.recreate()
+            if (saved) {
+                val tag = CellDroidLocale.applyLanguage(context, language)
+                container.syncLocaleTag(tag)
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    activity?.recreate()
+                }
             }
         }
     }
@@ -1478,7 +2349,8 @@ fun PkgStudioNavGraph(
         runCatching {
             context.startActivity(container.storageAccessManager.buildManageAllFilesIntent())
         }.onFailure { err ->
-            err.message?.let(::showSnackbar)
+            val fallback = context.getString(R.string.tasks_err_permission)
+            showSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
         }
     }
 
@@ -1525,8 +2397,13 @@ fun PkgStudioNavGraph(
     liveState.onStartSystemCdkPicker = { startSystemPicker(HubPickerTarget.LOCAL_CDK) }
     liveState.onInstallOrUpdateCatalogModule = ::installOrUpdateCatalogModule
     liveState.onUninstallModule = ::uninstallModule
-    liveState.onDismissCatalogError = { catalogErrorMessage = null }
-    liveState.onDismissCatalogStatus = { catalogStatusMessage = null }
+    liveState.onRemoveCorruptModule = ::removeCorruptModule
+    liveState.onRepairCorruptModule = ::installOrUpdateCatalogModule
+    liveState.onDisableModule = ::disableModule
+    liveState.onEnableModule = ::enableModule
+    liveState.onDismissCatalogError = { container.modulesCatalogStateHolder.dismissCatalogError() }
+    liveState.onDismissOperationError = { container.modulesCatalogStateHolder.dismissOperationError() }
+    liveState.onDismissCatalogStatus = { container.modulesCatalogStateHolder.dismissStatusMessage() }
     liveState.onShowSnackbar = ::showSnackbar
     liveState.onRequestDirectStorageAccess = { requestDirectStorageAccess() }
     liveState.onUpdateOutputRootDir = ::updateOutputRootDir
@@ -1563,12 +2440,16 @@ fun PkgStudioNavGraph(
                     engineLabel = liveState.engineLabel,
                     onPerformancePolicyChange = { policy ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(performancePolicy = policy) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(performancePolicy = policy) }
+                            }
                         }
                     },
                     onNativeThreadsChange = { count ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(nativeThreads = count) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(nativeThreads = count) }
+                            }
                         }
                     },
                     onCancelActiveTask = { container.realRepository.cancelActiveTask() },
@@ -1590,22 +2471,30 @@ fun PkgStudioNavGraph(
                     onBack = { liveState.onSafePopBackStack() },
                     onThemeModeChange = { mode ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(themeMode = mode) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(themeMode = mode) }
+                            }
                         }
                     },
                     onDynamicColorChange = { enabled ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(dynamicColor = enabled) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(dynamicColor = enabled) }
+                            }
                         }
                     },
                     onPureBlackChange = { enabled ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(pureBlack = enabled) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(pureBlack = enabled) }
+                            }
                         }
                     },
                     onColorPaletteChange = { preset ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(colorPalette = preset) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(colorPalette = preset) }
+                            }
                         }
                     },
                 )
@@ -1618,15 +2507,19 @@ fun PkgStudioNavGraph(
                     onCompletionNotificationsChange = { enabled ->
                         if (enabled) liveState.onEnsureNotificationPermissionIfNeeded()
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences {
-                                it.copy(completionNotificationsEnabled = enabled)
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences {
+                                    it.copy(completionNotificationsEnabled = enabled)
+                                }
                             }
                         }
                     },
                     onSilentNotificationsChange = { silent ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences {
-                                it.copy(silentCompletionNotifications = silent)
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences {
+                                    it.copy(silentCompletionNotifications = silent)
+                                }
                             }
                         }
                     },
@@ -1669,18 +2562,24 @@ fun PkgStudioNavGraph(
                     isCustomized = liveState.preferences.moduleOrder.isNotEmpty(),
                     onSaveOrder = { orderedIds ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences {
-                                it.copy(moduleOrder = orderedIds)
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences {
+                                    it.copy(moduleOrder = orderedIds)
+                                }
                             }
                         }
                     },
                     onRestoreDefault = {
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences {
-                                it.copy(moduleOrder = emptyList())
+                            val saved = persistPreferences {
+                                container.preferencesStore.updatePreferences {
+                                    it.copy(moduleOrder = emptyList())
+                                }
+                            }
+                            if (saved) {
+                                liveState.onShowSnackbar(context.getString(R.string.module_order_restored))
                             }
                         }
-                        liveState.onShowSnackbar(context.getString(R.string.module_order_restored))
                     },
                     onBack = { liveState.onSafePopBackStack() },
                 )
@@ -1698,9 +2597,17 @@ fun PkgStudioNavGraph(
                     onClearKeys = { container.userKeyVault.clear() },
                     onBack = { liveState.onSafePopBackStack() },
                     onShowMessage = { liveState.onShowSnackbar(it) },
+                    onImportUnifiedSaveBundle = { bundle ->
+                        withContext(Dispatchers.IO) {
+                            container.saveToolsFeature.importUnifiedSaveBundle(bundle)
+                        }
+                    },
                     extraSection = if (container.saveToolsFeature.isIncluded) {
                         {
                             container.saveToolsFeature.KeysSettingsSection(
+                                activeConsole = liveState.preferences.activeConsole,
+                                consoleState = liveState.consoleState,
+                                onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
                                 onShowMessage = { liveState.onShowSnackbar(it) },
                             )
                         }
@@ -1718,7 +2625,15 @@ fun PkgStudioNavGraph(
                     onReplayOnboarding = { liveState.onReplayOnboarding() },
                     onOpenUrl = { url ->
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                            .onFailure { err -> liveState.onShowSnackbar(err.message ?: url) }
+                            .onFailure { err ->
+                                val base = context.getString(R.string.app_update_open_page_failed)
+                                val msg = if (BuildConfig.DEBUG && !err.message.isNullOrBlank()) {
+                                    "$base (${err.javaClass.simpleName})"
+                                } else {
+                                    base
+                                }
+                                liveState.onShowSnackbar(msg)
+                            }
                     },
                     onDiagnosticsCopied = {
                         liveState.onShowCompactPush(
@@ -1742,11 +2657,21 @@ fun PkgStudioNavGraph(
                     onInstallApk = { apk -> liveState.onInstallDownloadedApk(apk) },
                     onOpenReleasePage = { url ->
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }
-                            .onFailure { err -> liveState.onShowSnackbar(err.message ?: url) }
+                            .onFailure { err ->
+                                val base = context.getString(R.string.app_update_open_page_failed)
+                                val msg = if (BuildConfig.DEBUG && !err.message.isNullOrBlank()) {
+                                    "$base (${err.javaClass.simpleName})"
+                                } else {
+                                    base
+                                }
+                                liveState.onShowSnackbar(msg)
+                            }
                     },
                     onAutoCheckChange = { enabled ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(autoCheckAppUpdates = enabled) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(autoCheckAppUpdates = enabled) }
+                            }
                         }
                     },
                 )
@@ -1778,17 +2703,23 @@ fun PkgStudioNavGraph(
                     },
                     onCancelActiveTask = { container.realRepository.cancelActiveTask() },
                     onClearHistory = {
-                        coroutineScope.launch { container.preferencesStore.clearTaskHistory() }
+                        coroutineScope.launch {
+                            persistPreferences { container.preferencesStore.clearTaskHistory() }
+                        }
                     },
                     onShareOutput = { path -> liveState.onShareOutputFile(path) },
                     onPerformancePolicyChange = { policy ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(performancePolicy = policy) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(performancePolicy = policy) }
+                            }
                         }
                     },
                     onNativeThreadsChange = { count ->
                         coroutineScope.launch {
-                            container.preferencesStore.updatePreferences { it.copy(nativeThreads = count) }
+                            persistPreferences {
+                                container.preferencesStore.updatePreferences { it.copy(nativeThreads = count) }
+                            }
                         }
                     },
                     onBack = { liveState.onSafePopBackStack() },
@@ -1814,7 +2745,8 @@ fun PkgStudioNavGraph(
                     onShowSnackbar = { liveState.onShowSnackbar(it) },
                     onLaunchIntent = { intent ->
                         runCatching { context.startActivity(intent) }.onFailure { err ->
-                            liveState.onShowSnackbar(err.message ?: context.getString(R.string.error_share))
+                            val fallback = context.getString(R.string.error_share)
+                            liveState.onShowSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
                         }
                     },
                 )
@@ -1839,7 +2771,8 @@ fun PkgStudioNavGraph(
                     onShowSnackbar = { liveState.onShowSnackbar(it) },
                     onLaunchIntent = { intent ->
                         runCatching { context.startActivity(intent) }.onFailure { err ->
-                            liveState.onShowSnackbar(err.message ?: context.getString(R.string.error_share))
+                            val fallback = context.getString(R.string.error_share)
+                            liveState.onShowSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
                         }
                     },
                 )
@@ -1862,7 +2795,8 @@ fun PkgStudioNavGraph(
                     onShowSnackbar = { liveState.onShowSnackbar(it) },
                     onLaunchIntent = { intent ->
                         runCatching { context.startActivity(intent) }.onFailure { err ->
-                            liveState.onShowSnackbar(err.message ?: context.getString(R.string.error_share))
+                            val fallback = context.getString(R.string.error_share)
+                            liveState.onShowSnackbar(if (BuildConfig.DEBUG) err.message?.takeIf { it.isNotBlank() } ?: fallback else fallback)
                         }
                     },
                 )
@@ -1890,7 +2824,8 @@ fun PkgStudioNavGraph(
                     mods.firstOrNull { it.manifest.id == moduleId }
                 }
                 val moduleTitle = remember(record, currentLocale, moduleId) {
-                    record?.let { liveState.onResolveModuleDisplayStrings(it).first } ?: moduleId
+                    record?.let { liveState.onResolveModuleDisplayStrings(it).first }
+                        ?: if (BuildConfig.DEBUG) moduleId else context.getString(R.string.modules_title)
                 }
 
                 val picker = dev.celldroid.kit.ui.modules.rememberModulePicker()
@@ -1906,6 +2841,12 @@ fun PkgStudioNavGraph(
                     loadError = null
                     val outcome = withContext(Dispatchers.IO) {
                         runCatching {
+                            if (!container.awaitDisabledStateReadyOrLoadError()) {
+                                throw container.preferencesStore.loadError.value
+                                    ?: java.io.IOException("Preferences load error")
+                            }
+                            container.cdkModuleRegistry.startBootstrapAsync(container.appScope)
+                            container.cdkModuleRegistry.awaitBootstrapReady()
                             val module = container.cdkModuleRegistry.loadModule(moduleId)
                             val host = container.createModuleHostServices(
                                 moduleId = moduleId,
@@ -1926,7 +2867,12 @@ fun PkgStudioNavGraph(
                         controller = created
                     }.onFailure { err ->
                         if (err is CancellationException) throw err
-                        loadError = err.message ?: context.getString(R.string.cdk_open_failed, moduleTitle)
+                        val friendly = context.getString(R.string.modules_open_failed_friendly)
+                        loadError = if (BuildConfig.DEBUG && !err.message.isNullOrBlank()) {
+                            "$friendly\n${err.message}"
+                        } else {
+                            friendly
+                        }
                     }
                 }
 
@@ -2035,11 +2981,15 @@ fun PkgStudioNavGraph(
                             onDismissReplay = { replayOnboarding = false },
                             onFinish = {
                                 val firstLaunch = !onboardingCompleted
-                                container.markOnboardingCompleted()
-                                onboardingCompleted = true
-                                replayOnboarding = false
-                                if (firstLaunch && preferences.completionNotificationsEnabled) {
-                                    ensureNotificationPermissionIfNeeded()
+                                coroutineScope.launch {
+                                    val saved = container.persistOnboardingCompleted()
+                                    if (saved) {
+                                        onboardingCompleted = true
+                                        replayOnboarding = false
+                                        if (firstLaunch && preferences.completionNotificationsEnabled) {
+                                            ensureNotificationPermissionIfNeeded()
+                                        }
+                                    }
                                 }
                             },
                             modifier = Modifier.fillMaxSize(),
@@ -2169,21 +3119,33 @@ fun PkgStudioNavGraph(
                                                     onInstallOrUpdate = { moduleId -> liveState.onInstallOrUpdateCatalogModule(moduleId) },
                                                     onOpenModule = { moduleId -> liveState.onOpenModuleHost(moduleId) },
                                                     onUninstallModule = { moduleId -> liveState.onUninstallModule(moduleId) },
+                                                    onRemoveCorruptModule = { moduleId -> liveState.onRemoveCorruptModule(moduleId) },
+                                                    onRepairCorruptModule = { moduleId -> liveState.onRepairCorruptModule(moduleId) },
+                                                    onDisableModule = { moduleId -> liveState.onDisableModule(moduleId) },
+                                                    onEnableModule = { moduleId -> liveState.onEnableModule(moduleId) },
+                                                    activeConsole = prefs.activeConsole,
+                                                    consoleState = liveState.consoleState,
+                                                    onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
                                                     isWmanInstalled = liveState.isWmanInstalled,
                                                     wmanShortcutEnabled = prefs.showWmanShortcut,
                                                     onToggleWmanShortcut = {
                                                         val next = !liveState.preferences.showWmanShortcut
                                                         coroutineScope.launch {
-                                                            container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = next) }
+                                                            val saved = persistPreferences {
+                                                                container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = next) }
+                                                            }
+                                                            if (saved) {
+                                                                liveState.onShowSnackbar(
+                                                                    context.getString(
+                                                                        if (next) R.string.wman_shortcut_added else R.string.wman_shortcut_removed,
+                                                                    ),
+                                                                )
+                                                            }
                                                         }
-                                                        liveState.onShowSnackbar(
-                                                            context.getString(
-                                                                if (next) R.string.wman_shortcut_added else R.string.wman_shortcut_removed,
-                                                            ),
-                                                        )
                                                     },
                                                     onLaunchWman = { liveState.onLaunchWmanApp() },
                                                     onDismissError = { liveState.onDismissCatalogError() },
+                                                    onDismissOperationError = { liveState.onDismissOperationError() },
                                                     onDismissStatus = { liveState.onDismissCatalogStatus() },
                                                     activeTaskFlow = container.realRepository.activeTask,
                                                     activeMetricsFlow = container.realRepository.activeTaskMetrics,
@@ -2193,6 +3155,9 @@ fun PkgStudioNavGraph(
 
                                                 TopTab.SETTINGS -> SettingsScreen(
                                                     preferences = prefs,
+                                                    activeConsole = prefs.activeConsole,
+                                                    consoleState = liveState.consoleState,
+                                                    onOpenConsoleConnect = { liveState.onHandleConsoleChipClick() },
                                                     isWmanInstalled = liveState.isWmanInstalled,
                                                     hasAllFilesAccess = liveState.hasAllFilesAccess,
                                                     availableAppUpdateVersion = liveState.availableAppUpdateVersion,
@@ -2221,17 +3186,23 @@ fun PkgStudioNavGraph(
                                                     onLanguageChange = { language -> liveState.onLanguageChange(language) },
                                                     onWmanShortcutChange = { enabled ->
                                                         coroutineScope.launch {
-                                                            container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = enabled) }
+                                                            persistPreferences {
+                                                                container.preferencesStore.updatePreferences { it.copy(showWmanShortcut = enabled) }
+                                                            }
                                                         }
                                                     },
                                                     onBackupSfoChange = { enabled ->
                                                         coroutineScope.launch {
-                                                            container.preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
+                                                            persistPreferences {
+                                                                container.preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
+                                                            }
                                                         }
                                                     },
                                                     onSaveManifestChange = { enabled ->
                                                         coroutineScope.launch {
-                                                            container.preferencesStore.updatePreferences { it.copy(saveRepackManifest = enabled) }
+                                                            persistPreferences {
+                                                                container.preferencesStore.updatePreferences { it.copy(saveRepackManifest = enabled) }
+                                                            }
                                                         }
                                                     },
                                                     onOpenAbout = { liveState.onNavigateSingleTop(ROUTE_SETTINGS_ABOUT) },
@@ -2278,6 +3249,12 @@ fun PkgStudioNavGraph(
                                     },
                                     modifier = Modifier.fillMaxSize(),
                                 )
+                                DisposableEffect(navController, navGraph) {
+                                    isNavHostMounted = true
+                                    onDispose {
+                                        isNavHostMounted = false
+                                    }
+                                }
 
                                 AdaptiveSnackbarHost(
                                     isWideScreen = isWideScreen,
@@ -2336,10 +3313,10 @@ fun PkgStudioNavGraph(
                     modifier = Modifier.fillMaxSize(),
                 )
 
-                CompactPushBanner(
-                    push = activePushBanner,
+                CompactPushBannerStack(
+                    banners = pushBanners,
                     reducedMotion = reducedMotion,
-                    onDismiss = { activePushBanner = null },
+                    onDismiss = { id -> pushQueue.dismiss(id) },
                     onInteractionChange = { pushBannerPaused = it },
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -2404,7 +3381,9 @@ fun PkgStudioNavGraph(
                 taskHistory = taskHistory,
                 onCancelActiveTask = { container.realRepository.cancelActiveTask() },
                 onClearHistory = {
-                    coroutineScope.launch { container.preferencesStore.clearTaskHistory() }
+                    coroutineScope.launch {
+                        persistPreferences { container.preferencesStore.clearTaskHistory() }
+                    }
                 },
                 onOpenOutputFolder = ::openTaskOutputFolder,
                 onDismiss = { showTasksSheet = false },
@@ -2416,10 +3395,16 @@ fun PkgStudioNavGraph(
                 consoles = preferences.consoles,
                 activeConsoleId = preferences.activeConsoleId,
                 onSelect = { profile ->
-                    retainedConnectedSnapshot = null
-                    coroutineScope.launch { container.preferencesStore.setActiveConsole(profile.id) }
-                    container.consoleConnectionManager.selectProfile(profile)
-                    showConsoleSwitcher = false
+                    coroutineScope.launch {
+                        val saved = persistPreferences {
+                            container.preferencesStore.setActiveConsole(profile.id)
+                        }
+                        if (saved) {
+                            retainedConnectedSnapshot = null
+                            container.consoleConnectionManager.selectProfile(profile)
+                            showConsoleSwitcher = false
+                        }
+                    }
                 },
                 onAddNew = {
                     showConsoleSwitcher = false
@@ -2430,13 +3415,14 @@ fun PkgStudioNavGraph(
                     connectTargetKey = "EDIT:${profile.id}"
                 },
                 onDelete = { profile ->
-                    if (retainedConnectedSnapshot?.profileId == profile.id) {
-                        retainedConnectedSnapshot = null
-                    }
                     coroutineScope.launch {
-                        container.preferencesStore.removeConsole(profile.id)
-                        val remaining = container.preferencesStore.preferences.value.activeConsole
-                        container.consoleConnectionManager.onConsoleRemoved(remaining)
+                        if (persistPreferences { container.preferencesStore.removeConsole(profile.id) }) {
+                            if (retainedConnectedSnapshot?.profileId == profile.id) {
+                                retainedConnectedSnapshot = null
+                            }
+                            val remaining = container.preferencesStore.preferences.value.activeConsole
+                            container.consoleConnectionManager.onConsoleRemoved(remaining)
+                        }
                     }
                 },
                 onDismiss = { showConsoleSwitcher = false },
@@ -2629,3 +3615,6 @@ private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? = run
         }
     }
 }.getOrNull()
+
+internal fun shouldConsumeExternalUriOnLoadError(error: Throwable?): Boolean =
+    error is dev.celldroid.kit.data.PreferencesCorruptionException

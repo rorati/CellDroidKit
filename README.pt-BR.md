@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.3.1" src="https://img.shields.io/badge/Vers%C3%A3o-v1.3.1-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.4.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.4.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
@@ -46,7 +46,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
 
 - **Central de ferramentas**
   - Cards de acesso rápido para o **PKG Studio**, o **ISO Tools**, o **Save Tools**, os módulos instalados, o atalho do **wMANdroid** e **Mais módulos**.
-  - Deslize horizontal entre **Ferramentas**, **Módulos** e **Configurações**, layouts adaptados para retrato e paisagem, transições Shared Axis e telas de boas-vindas na primeira abertura.
+  - Deslize horizontal entre **Ferramentas**, **Módulos** e **Configurações**, layouts adaptados para retrato e paisagem, transições Shared Axis, campos simplificados de arquivo ou URL e telas de boas-vindas na primeira abertura.
 
 - **PKG Studio (incluído no app)**
   - Abra qualquer `.pkg` e veja um resumo claro: ícone, título, tipo de conteúdo, região, versão, firmware mínimo, tamanho e se precisa de licença.
@@ -61,24 +61,28 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
   - Renomeie imagens com as tags do **webMAN MOD** e exporte capas e arquivos auxiliares.
 
 - **Save Tools (incluído no app)**
+  - Navegue por uma biblioteca da pasta `SAVEDATA` (armazenamento local ou USB/SAF) com visualização em lista, filtros e ações em lote com seleção múltipla (verificar, backup em ZIP, exportar e reassinar).
+  - Importe perfis do Console (`IDPS`, `PSID`, `xRegistry.sys`) e `act.dat` diretamente do Console na rede local em modo somente leitura.
   - Consulte detalhes dos saves, crie e verifique backups em ZIP e restaure cópias locais ou pelo Console na rede local.
   - Gerencie cartões de memória virtuais e edite cópias dos saves com o editor hexadecimal e a busca de valores.
 
 - **Conexão com o Console e envio seguro**
   - Encontra o Console com **webMAN MOD** na rede local ao abrir o app ou ao tocar em **Conectar** — nunca em segundo plano.
-  - Toque no chip do Console para ver o status e a **temperatura da CPU e do RSX**.
+  - Toque no chip de status do Console — acessível em todas as abas principais — para ver o status e a **temperatura da CPU e do RSX**.
   - Envio direto e seguro por FTP (arquivo temporário, conferência de tamanho e backup com reversão antes de sobrescrever).
 
 - **Tarefas e histórico em tempo real**
-  - Notificações de progresso com percentual e botão **Cancelar**, além do painel **Tarefas e histórico** dentro do app.
+  - Notificações de progresso com percentual e botão **Cancelar**, notificações compactas para atualizações do app e de módulos, além do painel **Tarefas e histórico** dentro do app.
   - Deslize para dispensar avisos e notificações concluídas.
 
 - **Módulos verificados opcionais**
-  - Explore, instale, atualize ou remova módulos `.cdk` do catálogo público e assinado — sem conta e sem token.
+  - Explore, instale, atualize ou remova módulos `.cdk` do catálogo público e assinado `CDKIndex` em requisição única, com cópia em cache offline — sem conta e sem token.
+  - Desative ou reative módulos instalados sem desinstalar e repare instalações corrompidas com segurança.
   - Todo módulo é verificado por assinatura digital antes de ser aberto.
 
 - **Cofre de chaves local e criptografado**
-  - Funções que exigem chaves criptográficas usam **somente as chaves que você mesmo importa**. Elas ficam criptografadas no seu aparelho e nunca saem dele. **Nenhuma chave vem embutida no app.**
+  - Funções que exigem chaves criptográficas usam **somente as chaves que você mesmo importa**, com explicações claras no app sobre as chaves necessárias. Elas ficam criptografadas no seu aparelho e nunca saem dele. **Nenhuma chave vem embutida no app.**
+  - Importação unificada a partir de arquivos `.txt`, `.zip` ou `.7z` (incluindo `global.conf` e pacotes protegidos por senha solicitada sob demanda).
 
 - **Desempenho, aparência e idioma**
   - Perfis de desempenho **Auto**, **Potência**, **Equilibrado** e **Leveza**, com controle de threads.
@@ -93,7 +97,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
 
 ## Ferramentas opcionais
 
-Estes módulos usam a API 2 do CellDroidKit 1.3.1. PKG Studio, ISO Tools e Save Tools já vêm no app.
+Estes módulos usam a API 2 do CellDroidKit 1.4.0. PKG Studio, ISO Tools e Save Tools já vêm no app.
 
 | Módulo | O que você pode fazer | Acesso |
 |---|---|---|

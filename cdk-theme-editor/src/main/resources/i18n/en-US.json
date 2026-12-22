@@ -1,6 +1,6 @@
 {
   "module.name": "Theme Editor",
-  "module.description": "Create, inspect, edit assets, and export P3T themes and installer packages.",
+  "module.description": "Create, inspect, edit assets, and export PS3 P3T themes and installer packages.",
   "tab.project": "Project",
   "tab.assets": "Assets",
   "tab.studio": "Image",

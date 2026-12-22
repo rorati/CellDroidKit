@@ -1,5 +1,4 @@
 import java.io.File
-import java.util.Base64
 
 plugins {
     alias(libs.plugins.android.application)
@@ -8,7 +7,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
-val appVersionCode = 30
+val appVersionCode = 31
 val includeSaveTools = (findProperty("celldroid.includeSaveTools") as String?)?.toBooleanStrictOrNull() ?: true
 
 android {
@@ -16,29 +15,16 @@ android {
     compileSdk = 35
     buildToolsVersion = "35.0.0"
 
-    fun decodeEd25519PubHex(pemFile: File): String {
-        if (!pemFile.isFile) return ""
-        val b64 = pemFile.readLines()
-            .filterNot { it.startsWith("-----") }
-            .joinToString("")
-            .trim()
-        val der = Base64.getDecoder().decode(b64)
-        val spkiPrefix = byteArrayOf(
-            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65,
-            0x70, 0x03, 0x21, 0x00,
-        )
-        require(der.size == 44 && der.copyOfRange(0, 12).contentEquals(spkiPrefix)) {
-            "Chave pública Ed25519 inválida em ${pemFile.absolutePath}"
-        }
-        return der.copyOfRange(12, 44).joinToString("") { "%02x".format(it.toInt() and 0xFF) }
-    }
-
     val defaultCdkPubKeyFile = file("${System.getProperty("user.home")}/.local/share/celldroidkit/signing/cdk_ed25519.pub")
     val cdkPubKeyFile = (findProperty("celldroid.cdk.publicKey") as String?)
         ?.takeIf { it.isNotBlank() }?.let(::file)
         ?: System.getenv("CELLDROID_CDK_PUBLIC_KEY")?.takeIf { it.isNotBlank() }?.let(::file)
         ?: defaultCdkPubKeyFile
-    val cdkTrustedPubKeyHex = decodeEd25519PubHex(cdkPubKeyFile)
+    val (cdkTrustedPubKeyHex, cdkPubKeyValidationError) =
+        dev.celldroid.build.CdkReleasePubKeyValidator.inspectEd25519PubKey(cdkPubKeyFile)
+    if (cdkPubKeyFile.isFile && cdkPubKeyValidationError != null) {
+        logger.warn("Aviso: chave pública Ed25519 inválida (${cdkPubKeyValidationError})")
+    }
 
     val defaultReleaseKeystore = file("${System.getProperty("user.home")}/.local/share/celldroidkit/signing/release.p12")
     val releaseStoreFile = (findProperty("celldroid.signing.storeFile") as String?)
@@ -63,7 +49,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = appVersionCode
-        versionName = "1.3.1"
+        versionName = "1.4.0"
         resourceConfigurations += listOf("pt-rBR", "en", "es")
         buildConfigField("Boolean", "INCLUDE_SAVE_TOOLS", includeSaveTools.toString())
         buildConfigField("String", "CDK_TRUSTED_PUBKEY_HEX", "\"$cdkTrustedPubKeyHex\"")
@@ -112,11 +98,34 @@ android {
         val runningRelease = allTasks.any { task ->
             task.project == project && task.name.contains("Release")
         }
-        if (runningRelease && (!releaseStoreFile.isFile || releaseStorePassword.isNullOrEmpty())) {
-            throw GradleException(
-                "Assinatura release dedicada ausente: crie ${defaultReleaseKeystore.absolutePath} e release.pass " +
-                    "ou informe -Pcelldroid.signing.storeFile / -Pcelldroid.signing.storePassword.",
-            )
+        if (runningRelease) {
+            try {
+                dev.celldroid.build.CdkReleasePubKeyValidator.verifyReleaseCdkPubKeyOrThrow(
+                    cdkPubKeyFile,
+                    defaultCdkPubKeyFile.absolutePath,
+                )
+            } catch (e: IllegalStateException) {
+                throw GradleException(e.message ?: "Chave pública Ed25519 inválida", e)
+            }
+            if (!releaseStoreFile.isFile || releaseStorePassword.isNullOrEmpty()) {
+                throw GradleException(
+                    "Assinatura release dedicada ausente: crie ${defaultReleaseKeystore.absolutePath} e release.pass " +
+                        "ou informe -Pcelldroid.signing.storeFile / -Pcelldroid.signing.storePassword.",
+                )
+            }
+        }
+    }
+
+    tasks.matching { it.name == "preReleaseBuild" }.configureEach {
+        doFirst {
+            try {
+                dev.celldroid.build.CdkReleasePubKeyValidator.verifyReleaseCdkPubKeyOrThrow(
+                    cdkPubKeyFile,
+                    defaultCdkPubKeyFile.absolutePath,
+                )
+            } catch (e: IllegalStateException) {
+                throw GradleException(e.message ?: "Chave pública Ed25519 inválida", e)
+            }
         }
     }
 
@@ -211,6 +220,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)
 
+    testImplementation(files(rootProject.file("buildSrc/build/libs/buildSrc.jar")))
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 }

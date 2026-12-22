@@ -1814,7 +1814,12 @@ class PkgStudioController(
 
     fun toggleBackupSfoOnSave(enabled: Boolean) {
         scope.launch {
-            preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
+            runCatching {
+                preferencesStore.updatePreferences { it.copy(backupSfoOnSave = enabled) }
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                _events.tryEmit(PkgStudioEvent.ShowSnackbar(str(R.string.preferences_save_failed)))
+            }
         }
     }
 

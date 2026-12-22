@@ -4,6 +4,7 @@ import dev.celldroid.core.net.ConsoleFanMode
 import dev.celldroid.core.net.ConsoleProbeResult
 import dev.celldroid.core.net.ConsoleWebmanException
 import dev.celldroid.kit.model.ConsoleProfile
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,7 +50,10 @@ class ConsoleConnectionManagerTest {
             manager.onForeground(
                 activeProfile = null,
                 wmanInstalled = true,
-                onAutoDiscoveredConsole = { profile -> discoveredProfile = profile },
+                onAutoDiscoveredConsole = { profile ->
+                    discoveredProfile = profile
+                    true
+                },
             )
 
             val connected = withTimeout(2_000L) {
@@ -179,7 +183,7 @@ class ConsoleConnectionManagerTest {
                 pollIntervalMs = 5_000L,
             )
 
-            manager.onForeground(profile1, wmanInstalled = false) {}
+            manager.onForeground(profile1, wmanInstalled = false) { true }
             val offline = withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Offline }
             } as ConsoleConnectionState.Offline
@@ -266,7 +270,10 @@ class ConsoleConnectionManagerTest {
             manager.onForeground(
                 activeProfile = null,
                 wmanInstalled = false,
-                onAutoDiscoveredConsole = { discoveredProfile = it },
+                onAutoDiscoveredConsole = {
+                    discoveredProfile = it
+                    true
+                },
             )
 
             val connected = withTimeout(2_000L) {
@@ -318,7 +325,10 @@ class ConsoleConnectionManagerTest {
             manager.onForeground(
                 activeProfile = saved,
                 wmanInstalled = false,
-                onAutoDiscoveredConsole = { autoSaved = it },
+                onAutoDiscoveredConsole = {
+                    autoSaved = it
+                    true
+                },
             )
 
             val connected = withTimeout(2_000L) {
@@ -341,7 +351,7 @@ class ConsoleConnectionManagerTest {
                 discoverFn = { null },
                 pollIntervalMs = 5_000L,
             )
-            offlineOnly.onForeground(activeProfile = saved, wmanInstalled = false) {}
+            offlineOnly.onForeground(activeProfile = saved, wmanInstalled = false) { true }
             val offline = withTimeout(2_000L) {
                 offlineOnly.state.first { it is ConsoleConnectionState.Offline }
             } as ConsoleConnectionState.Offline
@@ -409,7 +419,7 @@ class ConsoleConnectionManagerTest {
             manager.disconnectManually()
             assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
             val countAfterDisconnect = probeCalls.get()
-            manager.onForeground(profile, wmanInstalled = false) {}
+            manager.onForeground(profile, wmanInstalled = false) { true }
             delay(60L)
             assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
             assertEquals(countAfterDisconnect, probeCalls.get())
@@ -447,7 +457,10 @@ class ConsoleConnectionManagerTest {
             manager.onForeground(
                 activeProfile = saved,
                 wmanInstalled = false,
-                onAutoDiscoveredConsole = { discovered = it },
+                onAutoDiscoveredConsole = {
+                    discovered = it
+                    true
+                },
             )
             withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Connected }
@@ -526,7 +539,7 @@ class ConsoleConnectionManagerTest {
             }
             delay(20L)
 
-            manager.onForeground(profile, wmanInstalled = false) {}
+            manager.onForeground(profile, wmanInstalled = false) { true }
             withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Connected }
             }
@@ -534,7 +547,7 @@ class ConsoleConnectionManagerTest {
             assertEquals(1, events.size)
 
             manager.suspendForBackground()
-            manager.onForeground(profile, wmanInstalled = false) {}
+            manager.onForeground(profile, wmanInstalled = false) { true }
             withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Connected }
             }
@@ -712,7 +725,7 @@ class ConsoleConnectionManagerTest {
             assertEquals(0, slowProbeCalls.get())
 
             // Proves manualDisconnected remained true (onForeground is a no-op while manually disconnected).
-            manager.onForeground(slowProfile, wmanInstalled = false) {}
+            manager.onForeground(slowProfile, wmanInstalled = false) { true }
             assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
             assertEquals(0, slowProbeCalls.get())
 
@@ -772,13 +785,13 @@ class ConsoleConnectionManagerTest {
             )
 
             // allowAutoScan = false with no saved profile stays Disconnected and never calls discoverFn.
-            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = false) {}
+            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = false) { true }
             delay(60L)
             assertEquals(0, discoverCalls.get())
             assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
 
             // allowAutoScan = false with unreachable saved profile goes straight to Offline without discoverFn.
-            manager.onForeground(activeProfile = saved, wmanInstalled = false, allowAutoScan = false) {}
+            manager.onForeground(activeProfile = saved, wmanInstalled = false, allowAutoScan = false) { true }
             val offline = withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Offline }
             } as ConsoleConnectionState.Offline
@@ -786,7 +799,7 @@ class ConsoleConnectionManagerTest {
             assertEquals(0, discoverCalls.get())
 
             // allowAutoScan = true (initial app launch) runs discoverFn.
-            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = true) {}
+            manager.onForeground(activeProfile = null, wmanInstalled = false, allowAutoScan = true) { true }
             withTimeout(2_000L) {
                 manager.state.first { it is ConsoleConnectionState.Connected }
             }
@@ -837,6 +850,108 @@ class ConsoleConnectionManagerTest {
             assertTrue(esMsg.contains("Tiempo de espera agotado"))
         } finally {
             java.util.Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun autoDiscoveryAbortsConnectedStateAndEventsWhenPersistReturnsFalseOrThrows() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pollCalls = AtomicInteger(0)
+            val saved = ConsoleProfile(
+                id = "saved-offline",
+                name = "Sala",
+                host = "192.168.1.10",
+                port = 80,
+                isActive = true,
+            )
+            val observedStates = CopyOnWriteArrayList<ConsoleConnectionState>()
+            val connectedEvents = CopyOnWriteArrayList<ConsoleConnectionState.Connected>()
+
+            val manager = ConsoleConnectionManager(
+                context = null,
+                scope = scope,
+                probeFn = { host, port ->
+                    if (host == saved.host) {
+                        Result.failure(ConsoleWebmanException.Offline())
+                    } else {
+                        pollCalls.incrementAndGet()
+                        Result.success(ConsoleProbeResult(host, port, "1.47.50", 52, 57))
+                    }
+                },
+                deviceNameFn = { _, _, _ -> "Console Descoberto" },
+                discoverFn = { port ->
+                    delay(20L)
+                    ConsoleProbeResult("192.168.1.88", port, "1.47.50", 52, 57)
+                },
+                pollIntervalMs = 20L,
+            )
+            val stateJob = scope.launch { manager.state.collect { observedStates += it } }
+            val eventJob = scope.launch { manager.connectedEvents.collect { connectedEvents += it } }
+            delay(20L)
+
+            // 1. Sem perfil salvo + onAutoDiscoveredConsole retorna false -> volta para Disconnected, zero Connected/eventos.
+            val persistCalledFalse = CompletableDeferred<ConsoleProfile>()
+            manager.onForeground(
+                activeProfile = null,
+                wmanInstalled = false,
+                allowAutoScan = true,
+                onAutoDiscoveredConsole = { discovered ->
+                    persistCalledFalse.complete(discovered)
+                    false
+                },
+            )
+            assertEquals("192.168.1.88", withTimeout(2_000L) { persistCalledFalse.await() }.host)
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Disconnected }
+            }
+            delay(60L)
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            assertTrue(observedStates.none { it is ConsoleConnectionState.Connected })
+            assertTrue(connectedEvents.isEmpty())
+            assertEquals(0, pollCalls.get())
+
+            // 2. Sem perfil salvo + onAutoDiscoveredConsole lança IOException -> volta para Disconnected, zero Connected/eventos.
+            val persistThrew = CompletableDeferred<Unit>()
+            manager.onForeground(
+                activeProfile = null,
+                wmanInstalled = false,
+                allowAutoScan = true,
+                onAutoDiscoveredConsole = {
+                    persistThrew.complete(Unit)
+                    throw IOException("DataStore write failed")
+                },
+            )
+            withTimeout(2_000L) { persistThrew.await() }
+            withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Disconnected }
+            }
+            delay(60L)
+            assertEquals(ConsoleConnectionState.Disconnected, manager.state.value)
+            assertTrue(observedStates.none { it is ConsoleConnectionState.Connected })
+            assertTrue(connectedEvents.isEmpty())
+            assertEquals(0, pollCalls.get())
+
+            // 3. Com perfil salvo inacessível + onAutoDiscoveredConsole lança IOException -> cai para Offline(saved.host).
+            manager.onForeground(
+                activeProfile = saved,
+                wmanInstalled = false,
+                allowAutoScan = true,
+                onAutoDiscoveredConsole = { throw IOException("Disk full") },
+            )
+            val offline = withTimeout(2_000L) {
+                manager.state.first { it is ConsoleConnectionState.Offline }
+            } as ConsoleConnectionState.Offline
+            delay(60L)
+            assertEquals(saved.host, offline.host)
+            assertTrue(observedStates.none { it is ConsoleConnectionState.Connected })
+            assertTrue(connectedEvents.isEmpty())
+            assertEquals(0, pollCalls.get())
+
+            stateJob.cancel()
+            eventJob.cancel()
+        } finally {
+            scope.cancel()
         }
     }
 }

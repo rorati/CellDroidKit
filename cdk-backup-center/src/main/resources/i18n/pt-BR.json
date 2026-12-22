@@ -26,7 +26,7 @@
   "defaultProfile.SAVES": "Backup de saves",
   "defaultProfile.THEMES": "Backup de temas",
   "defaultProfile.SETTINGS": "Configurações exportáveis",
-  "security.mandatoryNotice": "Proteção ativa: tokens, senhas, licenças, identificadores do Console e arquivos do cofre são sempre excluídos ou higienizados.",
+  "security.mandatoryNotice": "Proteção ativa: tokens, senhas, licenças, identificadores do PS3 e arquivos do cofre são sempre excluídos ou higienizados.",
   "prof.empty.title": "Nenhum perfil salvo",
   "prof.empty.body": "Escolha uma categoria abaixo, defina a origem e o destino e salve seu primeiro perfil de backup.",
   "prof.selectorLabel": "Perfil ativo",

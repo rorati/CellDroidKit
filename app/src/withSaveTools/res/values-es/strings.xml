@@ -2,24 +2,24 @@
 <resources>
     <!-- Hub, Module & Host Chrome -->
     <string name="save_tools_title">Save Tools</string>
-    <string name="save_hub_subtitle">Inspección, respaldo, clásicos, refirma y edición</string>
-    <string name="save_module_desc">Gestiona datos guardados de Consola, Clásico 1, Clásico 2 y Portátil con respaldos verificados, refirma, tarjetas virtuales, parches, editor hex y escáner de valores.</string>
+    <string name="save_hub_subtitle">Inspección, respaldo, PS1/PS2, refirma y edición</string>
+    <string name="save_module_desc">Gestiona datos guardados de PS3, PS1, PS2 y PSP con respaldos verificados, refirma, tarjetas virtuales, parches, editor hex y escáner de valores.</string>
     <string name="save_perf_cd">Rendimiento de Save Tools</string>
     <string name="save_tab_open">Abrir</string>
     <string name="save_tab_backup">Respaldo</string>
-    <string name="save_tab_classics">Clásicos</string>
+    <string name="save_tab_classics">PS1 y PS2</string>
     <string name="save_tab_edit">Editar</string>
 
     <!-- Neutral Platform & Requirement Badges -->
-    <string name="save_platform_console">Consola</string>
-    <string name="save_platform_classic1">Clásico 1</string>
-    <string name="save_platform_classic2">Clásico 2</string>
-    <string name="save_platform_portable">Portátil</string>
-    <string name="save_platform_minis">Portátil Minis</string>
+    <string name="save_platform_console">PS3</string>
+    <string name="save_platform_classic1">PS1</string>
+    <string name="save_platform_classic2">PS2</string>
+    <string name="save_platform_portable">PSP</string>
+    <string name="save_platform_minis">PSP Minis</string>
     <string name="save_req_no_key">Sin clave</string>
     <string name="save_req_keys_ready">Claves listas</string>
     <string name="save_req_user_key">Clave de usuario</string>
-    <string name="save_req_console_data">Datos de Consola</string>
+    <string name="save_req_console_data">Datos de PS3</string>
     <string name="save_req_console_online">Red local</string>
     <string name="save_status_ok">OK</string>
     <string name="save_status_invalid">No válido</string>
@@ -27,13 +27,13 @@
     <string name="save_bool_no">No</string>
     <string name="save_cta_open_keys">Abrir Claves</string>
     <string name="save_cta_connect_console">Conectar</string>
-    <string name="save_missing_keys_hint">Configura las claves de formato o el perfil de Consola en Claves para activar esta acción.</string>
-    <string name="save_missing_console_hint">Conéctate a la Consola en la red Wi-Fi local para realizar transferencias remotas.</string>
+    <string name="save_missing_keys_hint">Configura las claves de formato o el perfil de la PS3 en Claves para activar esta acción.</string>
+    <string name="save_missing_console_hint">Conéctate a la PS3 en la red Wi-Fi local para realizar transferencias remotas.</string>
 
     <!-- Mandatory Overwrite Confirmation & Auto-Backup -->
     <string name="save_confirm_overwrite_title">Confirmar respaldo y escritura</string>
     <string name="save_confirm_overwrite_body">Antes de modificar “%1$s”, Save Tools creará automáticamente un respaldo .zip verificado con SHA-256 y fecha en Backups.\n\nOperación: %2$s</string>
-    <string name="save_confirm_ftp_xmb_note">Nota de FTP: sobrescribir una partida existente funciona al instante en el juego. Las carpetas nuevas pueden requerir importación por USB en el menú de la Consola para aparecer en la lista.</string>
+    <string name="save_confirm_ftp_xmb_note">Nota de FTP: sobrescribir una partida existente funciona al instante en el juego. Las carpetas nuevas pueden requerir importación por USB en el menú de la PS3 para aparecer en la lista.</string>
     <string name="save_confirm_proceed">Guardar y aplicar</string>
     <string name="save_tx_pending_title">Transacciones pendientes (%1$d)</string>
     <string name="save_tx_pending_body">Una operación anterior se interrumpió. Tus respaldos automáticos siguen intactos en Backups.</string>
@@ -47,8 +47,8 @@
     <string name="save_keys_section_title">Datos de partidas</string>
     <string name="save_keys_section_subtitle">Perfiles locales, claves de formato y ajustes por título cifrados en este dispositivo</string>
     <string name="save_keys_corrupted_banner">No se pudo descifrar el cofre local de partidas. Borra los datos de partidas antes de volver a importar.</string>
-    <string name="save_keys_profiles_title">Perfiles de Consola (%1$d)</string>
-    <string name="save_keys_profiles_empty">Aún no hay perfiles de Consola guardados. Añade uno manualmente, extráelo de un PARAM.SFO modelo o captúralo de la Consola conectada.</string>
+    <string name="save_keys_profiles_title">Perfiles de la PS3 (%1$d)</string>
+    <string name="save_keys_profiles_empty">Aún no hay perfiles de la PS3 guardados. Añade uno manualmente, extráelo de un PARAM.SFO modelo o impórtalo de la PS3 conectada.</string>
     <string name="save_keys_profile_active">Activo</string>
     <string name="save_keys_profile_set_active">Activar</string>
     <string name="save_keys_profile_add">Nuevo perfil</string>
@@ -57,7 +57,7 @@
     <string name="save_keys_profile_accountid">Account ID (16 hex, opcional)</string>
     <string name="save_keys_profile_psid">PSID (32 hex, opcional)</string>
     <string name="save_keys_profile_idps">IDPS (32 hex, opcional)</string>
-    <string name="save_keys_profile_fuseid">Fuse ID Portátil (16/32 hex, opcional)</string>
+    <string name="save_keys_profile_fuseid">Fuse ID de PSP (16/32 hex, opcional)</string>
     <string name="save_keys_profile_meta">Usuario %1$s · Cuenta %2$s · PSID %3$s · IDPS %4$s</string>
     <string name="save_keys_profile_fuse_meta">Fuse ID %1$s</string>
     <string name="save_keys_none_value">ninguno</string>
@@ -69,11 +69,11 @@
     <string name="save_keys_slot_pick_bin">Importar binario</string>
     <string name="save_keys_batch_dialog_title">Claves de formato por lote</string>
     <string name="save_keys_batch_hint">Escribe NOMBRE_RANURA = HEX por línea (ej.: VME_KEY_16, PFD_SYSCON_MANAGER_16).</string>
-    <string name="save_keys_games_conf_title">Claves de títulos de Consola (%1$d cargadas)</string>
+    <string name="save_keys_games_conf_title">Claves de títulos de PS3 (%1$d cargadas)</string>
     <string name="save_keys_import_games_conf">Importar config</string>
     <string name="save_keys_add_title_key">Añadir clave</string>
-    <string name="save_keys_gamekeys_title">Claves de títulos Portátil (%1$d cargadas)</string>
-    <string name="save_keys_import_gamekeys">Importar claves</string>
+    <string name="save_keys_gamekeys_title">Claves de títulos de PSP (%1$d cargadas)</string>
+    <string name="save_keys_import_gamekeys">Importar PSP</string>
     <string name="save_keys_title_prefix_label">Prefijo del título (ej.: BCES00001)</string>
     <string name="save_keys_title_hex32_label">Clave de 16 bytes (32 hex)</string>
     <string name="save_keys_act_dat_title">Archivo de activación (act.dat)</string>
@@ -82,7 +82,7 @@
     <string name="save_keys_act_dat_import">Importar act.dat</string>
     <string name="save_keys_clear_all">Borrar cofre</string>
     <string name="save_keys_clear_confirm_title">¿Borrar todos los datos y perfiles de partidas?</string>
-    <string name="save_keys_clear_confirm_body">Todos los perfiles de Consola, claves de formato, claves por título y datos de activación se eliminarán de este dispositivo.</string>
+    <string name="save_keys_clear_confirm_body">Todos los perfiles de la PS3, claves de formato, claves por título y datos de activación se eliminarán de este dispositivo.</string>
     <string name="save_keys_msg_saved">Cofre de partidas actualizado.</string>
     <string name="save_keys_msg_cleared">Cofre de partidas borrado.</string>
     <string name="save_keys_msg_invalid">Clave o perfil no válido. Revisa la longitud y los caracteres hexadecimales.</string>
@@ -100,12 +100,12 @@
     <string name="save_slot_psv_iv">IV PSV</string>
     <string name="save_slot_psv_salt">Sal PSV</string>
     <string name="save_slot_vme_key">Clave VME</string>
-    <string name="save_slot_portable_bundle">Paquete Portátil</string>
+    <string name="save_slot_portable_bundle">Claves PSP</string>
 
     <!-- Tab 1: Open & Inspect (Functions 1–14) -->
     <string name="save_open_reading">Inspeccionando estructura…</string>
     <string name="save_open_empty_title">Abrir partida o tarjeta</string>
-    <string name="save_open_empty_subtitle">Inspecciona carpetas, respaldos .zip, unidades USB OTG, tarjetas virtuales o partidas de la Consola.</string>
+    <string name="save_open_empty_subtitle">Inspecciona carpetas, respaldos .zip, unidades USB OTG, tarjetas virtuales o partidas de la PS3.</string>
     <string name="save_open_folder_cta">Abrir carpeta</string>
     <string name="save_open_file_cta">Archivo / ZIP</string>
     <string name="save_open_saf_folder_cta">Carpeta USB / SAF</string>
@@ -148,7 +148,7 @@
     <string name="save_reregion_target_dir">Nueva carpeta / Código (ej.: BLUS30001-SAVE00)</string>
     <string name="save_reregion_new_title">Nuevo título (opcional)</string>
     <string name="save_reregion_dlc_warn">Asegúrate de que ambas regiones compartan la misma actualización y complementos (DLC); el diseño binario puede variar.</string>
-    <string name="save_portable_card_title">Cifrado de partida Portátil</string>
+    <string name="save_portable_card_title">Cifrado de partida PSP</string>
     <string name="save_portable_summary">Modo %1$d · MAC SFO %2$d · Vínculo Fuse: %3$s</string>
     <string name="save_portable_pgd_warn">Contenedor PGD detectado (%1$s): aviso de solo lectura.</string>
     <string name="save_portable_decrypt_cta">Descifrar DATA</string>
@@ -156,22 +156,22 @@
     <string name="save_portable_rebind_fuse_cta">Vincular FuseID</string>
     <string name="save_portable_import_fuse_cta">Abrir FuseID.bin</string>
     <string name="save_portable_mode_label">Modo de cifrado</string>
-    <string name="save_remote_card_title">Consola conectada (FTP / HTTP)</string>
+    <string name="save_remote_card_title">Conexión con PS3</string>
     <string name="save_remote_list_users_cta">Cargar perfiles</string>
     <string name="save_remote_capture_profile_cta">Capturar perfil</string>
     <string name="save_remote_xregistry_optin">Leer Account ID de xRegistry.sys (solo lectura opcional)</string>
-    <string name="save_remote_users_count">%1$d usuario(s) en la Consola</string>
+    <string name="save_remote_users_count">%1$d usuario(s) en la PS3</string>
     <string name="save_remote_saves_count">%1$d partida(s) remota(s) en %2$s</string>
     <string name="save_remote_download_open_cta">Bajar y abrir</string>
 
-    <string name="save_fmt_console_folder">Partida de Consola</string>
-    <string name="save_fmt_portable_folder">Partida Portátil</string>
-    <string name="save_fmt_classic1_card">Tarjeta Clásico 1</string>
-    <string name="save_fmt_classic1_single">Partida Clásico 1</string>
-    <string name="save_fmt_classic2_card">Tarjeta Clásico 2</string>
-    <string name="save_fmt_classic2_single">Partida Clásico 2</string>
-    <string name="save_fmt_psv_type1">Contenedor .PSV (C1)</string>
-    <string name="save_fmt_psv_type2">Contenedor .PSV (C2)</string>
+    <string name="save_fmt_console_folder">Partida de PS3</string>
+    <string name="save_fmt_portable_folder">Partida de PSP</string>
+    <string name="save_fmt_classic1_card">Tarjeta de PS1</string>
+    <string name="save_fmt_classic1_single">Partida de PS1</string>
+    <string name="save_fmt_classic2_card">Tarjeta de PS2</string>
+    <string name="save_fmt_classic2_single">Partida de PS2</string>
+    <string name="save_fmt_psv_type1">Contenedor .PSV (PS1)</string>
+    <string name="save_fmt_psv_type2">Contenedor .PSV (PS2)</string>
     <string name="save_fmt_vmp_card">Tarjeta .VMP</string>
     <string name="save_fmt_vme_card">Tarjeta .VME cifrada</string>
     <string name="save_fmt_zip_backup">Respaldo .zip</string>
@@ -197,19 +197,19 @@
     <string name="save_backup_bulk_zip_cta">Respaldo en lote</string>
     <string name="save_backup_bulk_resign_cta">Refirmar lote</string>
     <string name="save_backup_usb_title">Preparar unidad USB OTG FAT32</string>
-    <string name="save_backup_usb_hint">Exporta la partida activa o contenedor .PSV al árbol estándar USB de Consola / Portátil vía SAF.</string>
+    <string name="save_backup_usb_hint">Exporta la partida activa o contenedor .PSV al árbol estándar USB de PS3 / PSP vía SAF.</string>
     <string name="save_backup_usb_export_cta">Exportar a USB</string>
-    <string name="save_backup_ftp_title">Respaldo en lote y restauración segura por FTP</string>
+    <string name="save_backup_ftp_title">Respaldo en lote y restauración segura en la PS3 por FTP</string>
     <string name="save_backup_ftp_hint">Sesión FTP única con ForegroundService, revisión de juego activo, respaldo .zip previo y reversión en staging.</string>
     <string name="save_backup_ftp_bulk_pull_cta">Respaldo remoto</string>
-    <string name="save_backup_ftp_restore_cta">Enviar a Consola</string>
+    <string name="save_backup_ftp_restore_cta">Enviar a la PS3</string>
     <string name="save_backup_ftp_target_cat">Categoría remota</string>
 
     <!-- Tab 3: Classics & Virtual Cards (Functions 23–33) -->
-    <string name="save_classics_mode_c1">Clásico 1</string>
-    <string name="save_classics_mode_c2">Clásico 2</string>
+    <string name="save_classics_mode_c1">PS1</string>
+    <string name="save_classics_mode_c2">PS2</string>
     <string name="save_classics_mode_containers">Contenedores</string>
-    <string name="save_c1_card_title">Tarjeta virtual Clásico 1 (128 KiB)</string>
+    <string name="save_c1_card_title">Tarjeta virtual de PS1 (128 KiB)</string>
     <string name="save_c1_open_cta">Abrir tarjeta</string>
     <string name="save_c1_create_mcr_cta">Nuevo .mcr</string>
     <string name="save_c1_create_vm1_cta">Nuevo .VM1</string>
@@ -224,18 +224,18 @@
     <string name="save_c1_extract_mcs">Extraer .mcs</string>
     <string name="save_c1_undelete">Recuperar</string>
     <string name="save_c1_edit_header">Encabezado</string>
-    <string name="save_c1_header_dialog_title">Editar encabezado de ranura (Clásico 1)</string>
+    <string name="save_c1_header_dialog_title">Editar encabezado de ranura (PS1)</string>
     <string name="save_c1_region_code">Prefijo de región (2 letras, ej.: BA/BE/BI)</string>
     <string name="save_c1_product_code">Código de producto (hasta 10 caract.)</string>
     <string name="save_c1_identifier">Identificador (hasta 8 caract.)</string>
-    <string name="save_c1_single_title">Conversor individual Clásico 1 (pivote .mcs)</string>
+    <string name="save_c1_single_title">Conversor individual de PS1 (pivote .mcs)</string>
     <string name="save_c1_single_convert_cta">Convertir partida</string>
     <string name="save_c1_fmt_mcs">.mcs (marco 128 B)</string>
     <string name="save_c1_fmt_mcb">.mcb</string>
     <string name="save_c1_fmt_ar">AR (encabezado 54 B)</string>
     <string name="save_c1_fmt_raw">Crudo (bloques 8 KiB)</string>
 
-    <string name="save_c2_card_title">Tarjeta virtual Clásico 2 (MCFS)</string>
+    <string name="save_c2_card_title">Tarjeta virtual de PS2 (MCFS)</string>
     <string name="save_c2_open_cta">Abrir tarjeta</string>
     <string name="save_c2_create_cta">Formatear tarjeta</string>
     <string name="save_c2_fsck_cta">Revisar fsck y ECC</string>
@@ -247,7 +247,7 @@
     <string name="save_c2_fsck_issues">Errores · ciclos=%1$d, huérfanos=%2$d, cruzados=%3$d, punteros=%4$d, ECC=%5$d</string>
     <string name="save_c2_dir_meta">%1$d archivo(s) · %2$s</string>
     <string name="save_c2_extract_psu">Extraer .psu</string>
-    <string name="save_c2_single_title">Conversor individual Clásico 2 (pivote .psu)</string>
+    <string name="save_c2_single_title">Conversor individual de PS2 (pivote .psu)</string>
     <string name="save_c2_single_hint">Convierte .psu, .max (LZARI) y .xps/.sps. Los contenedores .cbs/.npo se detectan como solo lectura.</string>
     <string name="save_c2_single_pick_cta">Abrir partida</string>
     <string name="save_c2_to_psu_cta">A .psu</string>
@@ -257,15 +257,15 @@
 
     <string name="save_cont_psv_vmp_title">Contenedores .PSV y .VMP</string>
     <string name="save_cont_extract_psv_vmp_cta">Extraer .PSV/.VMP</string>
-    <string name="save_cont_sign_psv1_cta">.mcs → .PSV (C1)</string>
-    <string name="save_cont_sign_psv2_cta">.psu → .PSV (C2)</string>
+    <string name="save_cont_sign_psv1_cta">.mcs → .PSV (PS1)</string>
+    <string name="save_cont_sign_psv2_cta">.psu → .PSV (PS2)</string>
     <string name="save_cont_sign_vmp_cta">.mcr → .VMP</string>
-    <string name="save_cont_vme_title">VMC cifrada Clásico 2 (.VME ↔ .VM2)</string>
+    <string name="save_cont_vme_title">VMC cifrada de PS2 (.VME ↔ .VM2)</string>
     <string name="save_cont_vme_hint">8.667.136 B (.VME con pie SHA-1 de 16 KiB) ↔ 8.650.752 B (.VM2) vía AES-128-CBC IV cero.</string>
     <string name="save_cont_vme_decrypt_cta">.VME → .VM2</string>
     <string name="save_cont_vme_encrypt_cta">.VM2 → .VME</string>
     <string name="save_cont_vme_create_cta">Crear .VME vacía</string>
-    <string name="save_cont_vmc_ftp_title">Sincronización FTP de VMCs (/dev_hdd0/savedata/vmc)</string>
+    <string name="save_cont_vmc_ftp_title">Sincronización FTP de VMCs en la PS3 (/dev_hdd0/savedata/vmc)</string>
     <string name="save_cont_vmc_list_cta">Listar VMCs</string>
     <string name="save_cont_vmc_upload_cta">Subir VMC</string>
     <string name="save_cont_vmc_download">Bajar</string>
@@ -385,14 +385,14 @@
     <string name="save_msg_elf_key_found">Clave de título descubierta y almacenada en el cofre local.</string>
     <string name="save_msg_elf_key_not_found">No se encontró una clave compatible en el .ELF seleccionado.</string>
     <string name="save_msg_usb_exported">%1$d archivo(s) exportado(s) a USB / SAF.</string>
-    <string name="save_msg_ftp_active_game_blocked">Restauración bloqueada: hay un juego o aplicación ejecutándose en la Consola. Sal al menú principal primero.</string>
-    <string name="save_msg_ftp_game_state_unknown">Restauración bloqueada: no se pudo confirmar el estado inactivo en la Consola vía HTTP.</string>
+    <string name="save_msg_ftp_active_game_blocked">Restauración bloqueada: hay un juego o aplicación ejecutándose en la PS3. Sal al menú principal primero.</string>
+    <string name="save_msg_ftp_game_state_unknown">Restauración bloqueada: no se pudo confirmar el estado inactivo en la PS3 vía HTTP.</string>
     <string name="save_msg_png_invalid">Imagen PNG no válida o dimensiones incompatibles (se requiere PNG no entrelazado).</string>
     <string name="save_err_pfd_keys_required">Protección PARAM.PFD activa: configura primero las claves de formato y la clave del título en Claves.</string>
-    <string name="save_err_ftp_probe_unknown">Escritura bloqueada: no se pudo verificar si el destino remoto ya existe en la Consola.</string>
-    <string name="save_err_ftp_unlock_savedata_enabled">Sobrescritura bloqueada: desactiva Unlock savedata en webMAN MOD (/setup) antes de respaldar o reemplazar partidas por FTP.</string>
-    <string name="save_err_ftp_unlock_savedata_unknown">Sobrescritura bloqueada: no se pudo verificar la opción Unlock savedata en la Consola vía HTTP.</string>
-    <string name="save_err_ftp_transfer">Error de transferencia en red al comunicar con la Consola por FTP.</string>
+    <string name="save_err_ftp_probe_unknown">Escritura bloqueada: no se pudo verificar si el destino remoto ya existe en la PS3.</string>
+    <string name="save_err_ftp_unlock_savedata_enabled">Sobrescritura bloqueada: desactiva Unlock savedata en webMAN MOD (/setup) antes de respaldar o reemplazar partidas de la PS3 por FTP.</string>
+    <string name="save_err_ftp_unlock_savedata_unknown">Sobrescritura bloqueada: no se pudo verificar la opción Unlock savedata en la PS3 vía HTTP.</string>
+    <string name="save_err_ftp_transfer">Error de transferencia en red al comunicar con la PS3 por FTP.</string>
     <string name="save_err_ftp_rollback_failed">El intercambio remoto por FTP falló y la reversión automática no pudo finalizar. Revisa las transacciones pendientes antes de reintentar.</string>
     <string name="save_err_size_limit">El archivo o directorio supera el límite máximo de seguridad de tamaño o profundidad.</string>
     <string name="save_err_unsafe_path">Operación bloqueada debido a una ruta insegura o enlace simbólico.</string>
@@ -404,4 +404,78 @@
     <string name="save_err_corrupt">Encabezado de partida dañado o no válido.</string>
     <string name="save_err_unsupported">Formato o función no compatible en v1.</string>
     <string name="save_err_generic">No se pudo completar la operación en la partida.</string>
+
+    <!-- Save Tools 1.4.0 — Importación remota de la PS3 y Biblioteca de partidas -->
+    <string name="save_keys_import_global_conf">Importar global.conf</string>
+    <string name="save_keys_import_ps3_act_dat">Importar act.dat de la PS3</string>
+    <string name="save_keys_import_ps3_profiles">Importar de la PS3</string>
+    <string name="save_keys_ps3_act_dat_imported">act.dat importado de la PS3 (%1$d B).</string>
+    <string name="save_keys_ps3_act_dat_missing">No se encontró act.dat para este usuario en la PS3</string>
+    <string name="save_keys_ps3_act_dat_too_large">El act.dat remoto supera el tamaño máximo permitido</string>
+    <string name="save_keys_ps3_connect_cta">Conectar</string>
+    <string name="save_keys_ps3_disconnected_hint">Conéctate a la PS3 en la red Wi-Fi local para importar perfiles o act.dat directamente.</string>
+    <string name="save_keys_ps3_import_cta">Importar</string>
+    <string name="save_keys_ps3_import_failed">No se pudieron leer los usuarios o datos de la PS3 por FTP.</string>
+    <string name="save_keys_ps3_include_act_dat">Importar también act.dat del primer usuario seleccionado</string>
+    <string name="save_keys_ps3_include_xregistry">Leer Account ID y apodo desde xRegistry.sys</string>
+    <string name="save_keys_ps3_loading_users">Cargando usuarios de la PS3…</string>
+    <string name="save_keys_ps3_no_users">No se encontraron usuarios en el PS3.</string>
+    <string name="save_keys_global_conf_empty">No se encontraron claves de formato reconocidas en global.conf.</string>
+    <string name="save_keys_ps3_profiles_and_act_imported">Se importaron %1$d perfil(es) de la PS3 y act.dat.</string>
+    <string name="save_keys_ps3_profiles_imported">Se importaron %1$d perfil(es) de la PS3.</string>
+    <string name="save_keys_ps3_select_all">Seleccionar todos</string>
+    <string name="save_lib_badge_key_missing">Falta clave</string>
+    <string name="save_lib_badge_key_ok">Clave lista</string>
+    <string name="save_lib_badge_unprotected">Sin protección</string>
+    <string name="save_lib_batch_backup">Respaldar (.zip)</string>
+    <string name="save_lib_batch_resign">Refirmar</string>
+    <string name="save_lib_batch_unlock">Quitar bloqueo</string>
+    <string name="save_lib_batch_verify">Validar PFD</string>
+    <string name="save_lib_card_title">Biblioteca de partidas</string>
+    <string name="save_lib_clear_selection">Limpiar selección</string>
+    <string name="save_lib_empty_filtered">Ninguna partida coincide con la búsqueda o el filtro activo.</string>
+    <string name="save_lib_filter_all">Todas</string>
+    <string name="save_lib_filter_copy_protected">Copia protegida</string>
+    <string name="save_lib_filter_decryptable">Clave lista</string>
+    <string name="save_lib_filter_missing_key">Sin clave</string>
+    <string name="save_lib_filter_unprotected">Sin protección</string>
+    <string name="save_lib_owner_none">Sin cuenta</string>
+    <string name="save_lib_pick_local_cta">Abrir carpeta</string>
+    <string name="save_lib_pick_saf_cta">Carpeta USB / SAF</string>
+    <string name="save_lib_refresh_cd">Actualizar biblioteca</string>
+    <string name="save_lib_scanning">Escaneando carpetas de partidas…</string>
+    <string name="save_lib_search_hint">Buscar por título, código o carpeta</string>
+    <string name="save_lib_select_visible">Marcar visibles</string>
+    <string name="save_lib_selected_count">%1$d seleccionados</string>
+    <string name="save_lib_selected_count_zero">0 seleccionados</string>
+    <string name="save_lib_sort_date">Fecha</string>
+    <string name="save_lib_sort_title">Título</string>
+    <string name="save_lib_sort_title_id">Title ID</string>
+    <string name="save_lib_summary_line">%1$d guardados · %2$d con clave · %3$d sin clave · %4$d desbloqueados · %5$d bloqueados</string>
+    <string name="save_lib_summary_saves_zero">0 guardados</string>
+    <string name="save_lib_summary_locked_zero">0 bloqueados</string>
+    <string name="save_lib_summary_unlocked_zero">0 desbloqueados</string>
+    <string name="save_lib_summary_with_key">%1$d con clave</string>
+    <string name="save_lib_summary_without_key">%1$d sin clave</string>
+    <string name="save_lib_truncated_note">Mostrando las primeras %1$d partidas encontradas en esta carpeta.</string>
+    <string name="save_lib_verify_summary">Validación PFD: %1$d válidos · %2$d fallidos · %3$d incompletos/omitidos</string>
+    <string name="save_lib_no_account">Sin cuenta</string>
+    <string name="save_lib_cancel_scan_cta">Cancelar búsqueda</string>
+
+    <plurals name="save_lib_summary_saves">
+        <item quantity="one">%d guardado</item>
+        <item quantity="other">%d guardados</item>
+    </plurals>
+    <plurals name="save_lib_summary_locked">
+        <item quantity="one">%d bloqueado</item>
+        <item quantity="other">%d bloqueados</item>
+    </plurals>
+    <plurals name="save_lib_summary_unlocked">
+        <item quantity="one">%d desbloqueado</item>
+        <item quantity="other">%d desbloqueados</item>
+    </plurals>
+    <plurals name="save_lib_selected_count">
+        <item quantity="one">%d seleccionado</item>
+        <item quantity="other">%d seleccionados</item>
+    </plurals>
 </resources>

@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.3.1" src="https://img.shields.io/badge/Release-v1.3.1-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.4.0" src="https://img.shields.io/badge/Release-v1.4.0-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Languages: EN / PT-BR / ES" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR%20%2F%20ES-0070D1?style=flat-square">
@@ -46,7 +46,7 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
 
 - **Unified Tools Hub**
   - Quick-launch cards for **PKG Studio**, **ISO Tools**, **Save Tools**, installed modules, the **wMANdroid** companion shortcut, and **More modules**.
-  - Interactive horizontal swipe between **Tools**, **Modules**, and **Settings**, adaptive portrait/landscape layouts, Shared Axis transitions, and guided first-open welcome screens.
+  - Interactive horizontal swipe between **Tools**, **Modules**, and **Settings**, adaptive portrait/landscape layouts, Shared Axis transitions, streamlined file-or-URL inputs, and guided first-open welcome screens.
 
 - **PKG Studio (built-in)**
   - Open any `.pkg` and see a clear summary: icon, title, content type, region, version, minimum firmware, size, and license requirements.
@@ -61,24 +61,28 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
   - Rename images with **webMAN MOD** tags and export cover/sidecar files.
 
 - **Save Tools (built-in)**
+  - Browse a `SAVEDATA` folder library (local storage or USB/SAF) with list view, filters, and multi-select batch actions (verify, ZIP backup, export, and resign).
+  - Import Console profiles (`IDPS`, `PSID`, `xRegistry.sys`) and `act.dat` directly from a Console on your local network in read-only mode.
   - Inspect save details, create and verify ZIP backups, and restore copies locally or to a Console on your network.
   - Manage virtual memory cards and edit copies of saves with the hex editor and value scanner.
 
 - **Console Connection & Safe Uploads**
   - Finds your **webMAN MOD** Console on the local network when the app opens or when you tap **Connect** — never in the background.
-  - Tap the Console chip to see its status and **CPU/RSX temperature**.
+  - Tap the Console status chip — accessible across all main tabs — to see its status and **CPU/RSX temperature**.
   - Direct, safe FTP upload to the Console (temporary file, size check, and backup with rollback before overwriting).
 
 - **Live Tasks & History**
-  - Progress notifications with percentage and **Cancel**, plus an in-app **Tasks & History** panel showing every running and recent operation.
+  - Progress notifications with percentage and **Cancel**, compact notifications for app and module updates, and an in-app **Tasks & History** panel showing every running and recent operation.
   - Swipe to dismiss any alert or finished notification.
 
 - **Optional Verified Modules**
-  - Browse, install, update, or remove extra `.cdk` modules from the public, signed module catalog — no account or token required.
+  - Browse, install, update, or remove extra `.cdk` modules from the public, single-request signed `CDKIndex` catalog with an offline cache copy — no account or token required.
+  - Disable or re-enable installed modules anytime without uninstalling them, and safely repair corrupted installs.
   - Every module is verified with a digital signature before it can run.
 
 - **Encrypted Local Key Vault**
-  - Functions that need cryptographic keys use **only keys you import yourself**. Keys are stored encrypted on your device and never leave it. **No keys are bundled with the app.**
+  - Functions that need cryptographic keys use **only keys you import yourself**, with clear in-app explanations of the required keys. Keys are stored encrypted on your device and never leave it. **No keys are bundled with the app.**
+  - Unified key import from `.txt`, `.zip`, or `.7z` archives (including `global.conf` and password-protected archives prompted on demand).
 
 - **Performance, Appearance & Language**
   - **Auto**, **Power**, **Balanced**, and **Light** performance profiles with thread controls.
@@ -93,7 +97,7 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
 
 ## Optional tools
 
-These modules use API 2 in CellDroidKit 1.3.1. PKG Studio, ISO Tools and Save Tools are already built into the app.
+These modules use API 2 in CellDroidKit 1.4.0. PKG Studio, ISO Tools and Save Tools are already built into the app.
 
 | Module | What you can do | Access |
 |---|---|---|

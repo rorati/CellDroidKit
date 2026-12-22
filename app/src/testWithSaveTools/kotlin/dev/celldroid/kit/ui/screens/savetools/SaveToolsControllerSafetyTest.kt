@@ -1,9 +1,14 @@
 package dev.celldroid.kit.ui.screens.savetools
 
 import android.content.ContextWrapper
+import android.database.Cursor
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionManager
 import dev.celldroid.kit.data.InMemoryPkgPreferencesStore
+import dev.celldroid.kit.data.PkgPreferencesStore
+import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.save.InMemorySaveProfileVault
 import dev.celldroid.kit.save.SaveKeySlot
@@ -11,24 +16,49 @@ import dev.celldroid.kit.save.SavedConsoleProfile
 import dev.celldroid.kit.service.PkgTaskCoordinator
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.save.Classic2McfsEngine
+import dev.celldroid.save.PfdKeyMaterial
 import dev.celldroid.save.PsvVmpVmeAndPortableEngine
 import dev.celldroid.save.SaveBackupManifest
 import dev.celldroid.save.SaveErrorCode
 import dev.celldroid.save.SaveFileIdentity
 import dev.celldroid.save.SaveKitException
 import dev.celldroid.save.SaveManifestEntry
+import dev.celldroid.save.SaveOwnerProfile
+import dev.celldroid.save.SavePfdEngine
 import dev.celldroid.save.SavePlatform
+import dev.celldroid.save.SaveSfoDocument
 import dev.celldroid.save.SaveTransaction
 import dev.celldroid.save.SaveTransactionJournal
 import dev.celldroid.save.SaveZipBackupEngine
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.File
+import java.io.IOException
+import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder.LITTLE_ENDIAN
 import java.nio.file.Files
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.xml.parsers.DocumentBuilderFactory
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -785,6 +815,7 @@ class SaveToolsControllerSafetyTest {
                     ioDispatcher = Dispatchers.Unconfined,
                     journalDir = journalDir,
                     httpGetTransport = transport,
+                    stringResolver = { _, _ -> "localized" },
                 )
                 block(controller)
             } finally {
@@ -1019,5 +1050,1831 @@ class SaveToolsControllerSafetyTest {
         } catch (err: SaveKitException) {
             assertEquals(SaveErrorCode.INTEGRITY_FAILED, err.code)
         }
+    }
+
+    @Test
+    fun waveCB02B03AndM03ZeroReflectionNoResIdLeakAndBoundedDirStream() = runBlocking {
+        // B02: SaveToolsController de produção não pode conter reflexão sobre RawDocumentFile / mFile.
+        val controllerSrc = projectRoot()
+            .resolve("app/src/withSaveTools/kotlin/dev/celldroid/kit/ui/screens/savetools/SaveToolsController.kt")
+            .readText()
+        assertFalse("RAW_DOCUMENT_FILE_CLASS_NAME deve ser removido", controllerSrc.contains("RAW_DOCUMENT_FILE_CLASS_NAME"))
+        assertFalse("Reflexão getDeclaredField(\"mFile\") deve ser removida", controllerSrc.contains("getDeclaredField(\"mFile\")"))
+
+        // B03: Fallback padrão de stringResolver nunca pode vazar 'res#' nem argumentos crus quando Resources falha.
+        val filesDir = tmp.newFolder("b03_files")
+        val cacheDir = tmp.newFolder("b03_cache")
+        val outDir = tmp.newFolder("b03_out")
+        val journalDir = tmp.newFolder("b03_journal")
+        val brokenResContext = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+        }
+        val fallbackText = SaveToolsController.resolveAndroidStringSafe(
+            context = brokenResContext,
+            resId = 0x7F120001,
+            args = arrayOf("RAW_ARG_SECRET_999"),
+        )
+        assertTrue(fallbackText.isNotBlank())
+        assertFalse("Fallback jamais pode conter res#", fallbackText.contains("res#", ignoreCase = true))
+        assertFalse("Fallback jamais pode expor argumentos crus", fallbackText.contains("RAW_ARG_SECRET_999"))
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = InMemoryPkgPreferencesStore()
+            store.updatePreferences { it.copy(defaultOutputDir = outDir.absolutePath) }
+            val controller = SaveToolsController(
+                context = brokenResContext,
+                scope = scope,
+                preferencesStore = store,
+                storageAccessManager = StorageAccessManager(brokenResContext),
+                consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                taskCoordinator = PkgTaskCoordinator(scope, store),
+                saveVault = InMemorySaveProfileVault(),
+                ioDispatcher = Dispatchers.IO,
+                journalDir = journalDir,
+            )
+            val (uiErr, _) = controller.formatErrorForUi(
+                SaveKitException(SaveErrorCode.IO_ERROR),
+                isDebugBuild = false,
+            )
+            assertFalse(uiErr.contains("res#", ignoreCase = true))
+
+            // M03: Diretório local com mais de MAX_LIBRARY_DIR_ENTRIES (4096) é barrado imediatamente em streaming.
+            val hugeDir = tmp.newFolder("m03_huge_dir")
+            for (i in 0..4_100) {
+                File(hugeDir, "entry_$i.tmp").createNewFile()
+            }
+            controller.openSaveLibraryFolder(hugeDir)
+            var waited = 0
+            while (controller.session.value.library.isScanning && waited < 200) {
+                kotlinx.coroutines.delay(15L)
+                waited++
+            }
+            assertFalse(controller.session.value.library.isScanning)
+            assertFalse("Diretório acima de 4096 entradas não deve carregar biblioteca", controller.session.value.library.isLoaded)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun cR01PruneAndValidationFailClosedWithoutDeletingNamelessMissingUriOrIndeterminateDocs() {
+        val backingDir = tmp.newFolder("cr01_saf_backing")
+        val validSfo = File(backingDir, "PARAM.SFO").apply { writeText("sfo-ok") }
+        val staleSibling = File(backingDir, "OLD_STALE.BIN").apply { writeText("stale") }
+        val sfoDigest = SaveToolsController.computeFileDigestOnDisk(validSfo)
+        val expectedInventory = mapOf("PARAM.SFO" to sfoDigest)
+
+        class BrokenSafFile(
+            private val docName: String?,
+            private val reportIsFile: Boolean,
+            private val reportIsDir: Boolean,
+            private val missingUri: Boolean = false,
+            val deleteCalled: AtomicBoolean = AtomicBoolean(false),
+        ) : File(backingDir, "broken_placeholder") {
+            override fun getName(): String? = docName
+            override fun isDirectory(): Boolean = reportIsDir
+            override fun isFile(): Boolean = reportIsFile
+            override fun lastModified(): Long = 0L
+            override fun length(): Long = 0L
+            override fun canRead(): Boolean = !missingUri
+            override fun canWrite(): Boolean = true
+            override fun delete(): Boolean {
+                deleteCalled.set(true)
+                return true
+            }
+            override fun exists(): Boolean = true
+            override fun listFiles(): Array<File>? = emptyArray()
+            override fun renameTo(dest: File): Boolean = false
+        }
+
+        // Wrapper cujo hasValidSafDocumentUriDefault passa (delegando para DocumentFile.fromFile) mas muta nome/tipo:
+        val dummyBackingFile = tmp.newFile("cr01_dummy.bin").apply { writeText("x") }
+        val realRawDoc = DocumentFile.fromFile(dummyBackingFile)
+
+        val malformedCases = listOf(
+            "null-name" to BrokenSafFile(docName = null, reportIsFile = true, reportIsDir = false),
+            "blank-name" to BrokenSafFile(docName = "   ", reportIsFile = true, reportIsDir = false),
+            "missing-uri" to BrokenSafFile(docName = "MISSING_URI.BIN", reportIsFile = true, reportIsDir = false, missingUri = true),
+            "indeterminate-type" to BrokenSafFile(docName = "UNKNOWN_TYPE.BIN", reportIsFile = false, reportIsDir = false),
+        )
+        assertTrue(SaveToolsController.hasValidSafDocumentUriDefault(realRawDoc))
+        assertTrue(SaveToolsController.hasValidSafDocumentUriDefault(DocumentFile.fromFile(malformedCases[0].second)))
+        assertFalse(SaveToolsController.hasValidSafDocumentUriDefault(DocumentFile.fromFile(malformedCases[2].second)))
+
+        for ((label, brokenChild) in malformedCases) {
+            val compositeDir = DocumentFile.fromFile(
+                object : File(backingDir.path) {
+                    override fun listFiles(): Array<File>? = arrayOf(validSfo, staleSibling, brokenChild)
+                    override fun delete(): Boolean = false
+                    override fun renameTo(dest: File): Boolean = false
+                },
+            )
+            try {
+                SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+                    safDir = compositeDir,
+                    expectedInventory = expectedInventory,
+                )
+                fail("pruneUnexpectedSafEntriesFromInventory deveria falhar fechado em $label")
+            } catch (err: SaveKitException) {
+                assertEquals("Código esperado em $label", SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse("Documento malformado ($label) jamais pode ser apagado", brokenChild.deleteCalled.get())
+            assertTrue("Irmão legítimo/residual não deve ser apagado antes da pré-validação ($label)", staleSibling.isFile)
+
+            try {
+                SaveToolsController.pruneUnexpectedSafEntries(
+                    safDir = compositeDir,
+                    localDir = backingDir,
+                )
+                fail("pruneUnexpectedSafEntries deveria falhar fechado em $label")
+            } catch (err: SaveKitException) {
+                assertEquals("Código esperado em pruneUnexpectedSafEntries ($label)", SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse("Documento malformado ($label) jamais pode ser apagado em pruneUnexpectedSafEntries", brokenChild.deleteCalled.get())
+        }
+    }
+
+    @Test
+    fun aR04A05M07AndQa3M7rHexLowercasePfdAuxSubdirsExactCasingAndConsoleSessionFlag() = runBlocking {
+        val sfid = ByteArray(16) { (0x29 + it).toByte() }
+        val pfdKeys = PfdKeyMaterial(
+            sysconManagerKey16 = ByteArray(16) { (0x11 + it * 3).toByte() },
+            keygenKey20 = ByteArray(20) { (0x22 + it * 5).toByte() },
+            sfoHashKey20 = ByteArray(20) { (0x33 + it * 7).toByte() },
+            discHashKey20 = ByteArray(20) { (0x44 + it * 9).toByte() },
+            consoleId16 = ByteArray(16) { (0x55 + it * 3).toByte() },
+            authId8 = ByteArray(8) { (0x66 + it * 11).toByte() },
+            entryPaddingConstants4 = ByteArray(4) { (0x0B + it * 2).toByte() },
+            secureFileIdsByPrefix = mapOf("BLES00888" to sfid),
+        )
+
+        // Constrói save com nomes físicos em minúsculas (param.sfo, param.pfd, savedata.dat, extra.bin) + subpastas auxiliares!
+        val plainSrc = tmp.newFolder("ar05_plain_src")
+        File(plainSrc, "param.sfo").writeBytes(buildMinimalConsoleSfo("BLES00888-SAVE", copyProtected = true))
+        val origProtectedPlain = ByteArray(128) { (it * 7 + 3).toByte() }
+        File(plainSrc, "savedata.dat").writeBytes(origProtectedPlain)
+        val origUnprotected = ByteArray(64) { (0x40 + it).toByte() }
+        File(plainSrc, "extra.bin").writeBytes(origUnprotected)
+        val auxSub1 = File(plainSrc, "aux_sub").apply { mkdirs() }
+        val auxReplayBytes = ByteArray(257) { (0xA5 xor it).toByte() }
+        File(auxSub1, "replay.bin").writeBytes(auxReplayBytes)
+        val auxNested = File(auxSub1, "deep_cache").apply { mkdirs() }
+        val auxNestedBytes = "nested-aux-payload-byte-for-byte".encodeToByteArray()
+        File(auxNested, "state.dat").writeBytes(auxNestedBytes)
+        File(plainSrc, "empty_aux_dir").mkdirs()
+
+        // 1) A-R05 + M-R07: encryptAndUpdatePfd, unlockCopyProtection e resignSave preservam subpastas e casing exato!
+        val encryptedDir = File(tmp.newFolder("ar05_enc_parent"), "BLES00888-SAVE")
+        SavePfdEngine.encryptAndUpdatePfd(
+            sourceDir = plainSrc,
+            destDir = encryptedDir,
+            keys = pfdKeys,
+            protectedFileNames = setOf("savedata.dat", "extra.bin"),
+            version = 4,
+        )
+        // Renomeia PARAM.PFD -> param.pfd e restaura arquivos planos para testar preservação de param.pfd minúsculo
+        // e manutenção de extra.bin listado no PFD (com discHash) para re-assinatura hexSaveInPlace!
+        val signedLowerDir = File(tmp.newFolder("ar05_signed_parent"), "BLES00888-SAVE")
+        val tmpLowerPfd = File(encryptedDir, "param.pfd.tmp")
+        assertTrue(File(encryptedDir, "PARAM.PFD").renameTo(tmpLowerPfd))
+        assertTrue(tmpLowerPfd.renameTo(File(encryptedDir, "param.pfd")))
+        File(plainSrc, "savedata.dat").copyTo(File(encryptedDir, "savedata.dat"), overwrite = true)
+        File(plainSrc, "extra.bin").copyTo(File(encryptedDir, "extra.bin"), overwrite = true)
+        SavePfdEngine.encryptAndUpdatePfd(
+            sourceDir = encryptedDir,
+            destDir = signedLowerDir,
+            keys = pfdKeys,
+            protectedFileNames = setOf("savedata.dat"),
+            version = 4,
+        )
+        assertEquals(
+            listOf("aux_sub", "empty_aux_dir", "extra.bin", "param.pfd", "param.sfo", "savedata.dat"),
+            signedLowerDir.listFiles()!!.map { it.name }.sorted(),
+        )
+        assertArrayEquals(auxReplayBytes, File(signedLowerDir, "aux_sub/replay.bin").readBytes())
+        assertArrayEquals(auxNestedBytes, File(signedLowerDir, "aux_sub/deep_cache/state.dat").readBytes())
+        assertTrue(File(signedLowerDir, "empty_aux_dir").isDirectory)
+
+        val unlockedLowerDir = File(tmp.newFolder("ar05_unlocked_parent"), "BLES00888-SAVE")
+        SavePfdEngine.unlockCopyProtection(signedLowerDir, unlockedLowerDir, pfdKeys)
+        assertEquals(
+            listOf("aux_sub", "empty_aux_dir", "extra.bin", "param.pfd", "param.sfo", "savedata.dat"),
+            unlockedLowerDir.listFiles()!!.map { it.name }.sorted(),
+        )
+        assertFalse(SaveSfoDocument.parse(File(unlockedLowerDir, "param.sfo").readBytes()).isCopyProtected)
+        assertArrayEquals(auxReplayBytes, File(unlockedLowerDir, "aux_sub/replay.bin").readBytes())
+        assertArrayEquals(auxNestedBytes, File(unlockedLowerDir, "aux_sub/deep_cache/state.dat").readBytes())
+        assertTrue(File(unlockedLowerDir, "empty_aux_dir").isDirectory)
+        assertTrue(SavePfdEngine.verifyDirectory(unlockedLowerDir, pfdKeys).isFullyVerified)
+
+        val newOwnerIdps = ByteArray(16) { 0x77 }
+        val owner = SaveOwnerProfile(
+            id = "owner-ar05",
+            label = "Owner AR05",
+            userId = 3u,
+            accountIdAsciiHex = "1122334455667788",
+            psid = ByteArray(16) { 0x33 },
+            idps = newOwnerIdps,
+        )
+        val resignedLowerDir = File(tmp.newFolder("ar05_resigned_parent"), "BLES00888-SAVE")
+        SavePfdEngine.resignSave(unlockedLowerDir, resignedLowerDir, owner, pfdKeys, unlockCopyProtection = true)
+        assertEquals(
+            listOf("aux_sub", "empty_aux_dir", "extra.bin", "param.pfd", "param.sfo", "savedata.dat"),
+            resignedLowerDir.listFiles()!!.map { it.name }.sorted(),
+        )
+        assertArrayEquals(auxReplayBytes, File(resignedLowerDir, "aux_sub/replay.bin").readBytes())
+        assertArrayEquals(auxNestedBytes, File(resignedLowerDir, "aux_sub/deep_cache/state.dat").readBytes())
+        assertTrue(File(resignedLowerDir, "empty_aux_dir").isDirectory)
+
+        val verifyOwnerKeys = PfdKeyMaterial(
+            sysconManagerKey16 = pfdKeys.sysconManagerKey16,
+            keygenKey20 = pfdKeys.keygenKey20,
+            sfoHashKey20 = pfdKeys.sfoHashKey20,
+            discHashKey20 = pfdKeys.discHashKey20,
+            consoleId16 = newOwnerIdps,
+            authId8 = pfdKeys.authId8,
+            entryPaddingConstants4 = pfdKeys.entryPaddingConstants4,
+            secureFileIdsByPrefix = mapOf("BLES00888" to sfid),
+        )
+        assertTrue(SavePfdEngine.verifyDirectory(resignedLowerDir, verifyOwnerKeys).isFullyVerified)
+
+        // Symlink dentro de subpasta auxiliar é rejeitado imediatamente com SYMLINK_REJECTED!
+        val symlinkSaveDir = File(tmp.newFolder("ar05_symlink_test"), "BLES00888-SAVE")
+        SaveToolsController.copyDirectoryTreeVerifiedOnDisk(resignedLowerDir, symlinkSaveDir)
+        val outsideSecret = tmp.newFile("outside_secret.bin").apply { writeText("secret") }
+        val auxLink = File(symlinkSaveDir, "aux_sub/evil_link.bin")
+        if (runCatching { Files.createSymbolicLink(auxLink.toPath(), outsideSecret.toPath()); true }.getOrDefault(false)) {
+            val rejectedOut = File(tmp.newFolder("ar05_symlink_out"), "BLES00888-SAVE")
+            try {
+                SavePfdEngine.resignSave(symlinkSaveDir, rejectedOut, owner, verifyOwnerKeys)
+                fail("Symlink em subpasta auxiliar deveria lançar SYMLINK_REJECTED")
+            } catch (expected: SaveKitException) {
+                assertEquals(SaveErrorCode.SYMLINK_REJECTED, expected.code)
+            }
+        }
+
+        // 2) A-R04 + QA3R2-M7-R via SaveToolsController:
+        val filesDir = tmp.newFolder("ar04_files")
+        val cacheDir = tmp.newFolder("ar04_cache")
+        val outDir = tmp.newFolder("ar04_out")
+        val journalDir = tmp.newFolder("ar04_journal")
+        val testContext = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val store = InMemoryPkgPreferencesStore()
+            store.updatePreferences { it.copy(defaultOutputDir = outDir.absolutePath) }
+            val vault = InMemorySaveProfileVault()
+            vault.putFormatKey(SaveKeySlot.PFD_SYSCON_MANAGER_16, verifyOwnerKeys.sysconManagerKey16)
+            vault.putFormatKey(SaveKeySlot.PFD_KEYGEN_20, verifyOwnerKeys.keygenKey20)
+            vault.putFormatKey(SaveKeySlot.PFD_SFO_HASH_20, verifyOwnerKeys.sfoHashKey20)
+            vault.putFormatKey(SaveKeySlot.PFD_DISC_HASH_20, verifyOwnerKeys.discHashKey20!!)
+            vault.putFormatKey(SaveKeySlot.PFD_ENTRY_PAD_4, verifyOwnerKeys.entryPaddingConstants4!!)
+            vault.putFormatKey(SaveKeySlot.PFD_AUTH_ID_8, verifyOwnerKeys.authId8!!)
+            vault.putSecureFileId("BLES00888", sfid)
+            vault.upsertProfile(
+                SavedConsoleProfile(
+                    id = "owner-ar04",
+                    label = "Owner AR04",
+                    userId8 = "00000003",
+                    accountIdHex16 = "1122334455667788",
+                    psidHex32 = "33".repeat(16),
+                    idpsHex32 = "77".repeat(16),
+                ),
+                makeActive = true,
+            )
+
+            val coordinator = PkgTaskCoordinator(scope, store)
+            val controller = SaveToolsController(
+                context = testContext,
+                scope = scope,
+                preferencesStore = store,
+                storageAccessManager = StorageAccessManager(testContext),
+                consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                taskCoordinator = coordinator,
+                saveVault = vault,
+                ioDispatcher = Dispatchers.IO,
+                journalDir = journalDir,
+                httpGetTransport = { _, _ ->
+                    200 to """<form><input name="idps1" value="0000000100850009"/><input name="idps2" value="1000000000000001"/><input name="psid1" value="2000000000000002"/><input name="psid2" value="3000000000000003"/></form>"""
+                },
+                stringResolver = { _, _ -> "localized" },
+            )
+
+            suspend fun waitIdle() {
+                var spins = 0
+                while ((controller.session.value.isBusy || controller.session.value.isInspecting) && spins < 300) {
+                    kotlinx.coroutines.delay(15L)
+                    spins++
+                }
+            }
+
+            // A-R04: Editar param.sfo no Hex Editor em pasta com param.pfd em minúsculas DEVE re-assinar param.pfd!
+            val hexSaveDir = File(tmp.newFolder("ar04_hex_dir"), "BLES00888-SAVE")
+            SaveToolsController.copyDirectoryTreeVerifiedOnDisk(resignedLowerDir, hexSaveDir)
+            val pfdBeforeHex = File(hexSaveDir, "param.pfd").readBytes()
+            val sfoTarget = File(hexSaveDir, "param.sfo")
+            val titleOffset = sfoTarget.readBytes().let { raw ->
+                val needle = "Test Title".encodeToByteArray()
+                (0..raw.size - needle.size).first { idx ->
+                    needle.indices.all { k -> raw[idx + k] == needle[k] }
+                }.toLong()
+            }
+
+            controller.openLocalSaveFolder(hexSaveDir)
+            waitIdle()
+            controller.openHexEditorSubScreen(sfoTarget, initialOffset = titleOffset)
+            waitIdle()
+            controller.hexWriteBytesAt(titleOffset, "48657854") // "HexT"
+            waitIdle()
+            controller.hexSaveInPlace()
+            assertTrue("hexSaveInPlace deve pedir confirmação", controller.session.value.pendingConfirmation != null)
+            controller.confirmPendingOverwrite()
+            waitIdle()
+
+            assertTrue("param.pfd minúsculo deve ser preservado", File(hexSaveDir, "param.pfd").isFile)
+            assertFalse("param.pfd deve ter sido re-assinado após edição hex", File(hexSaveDir, "param.pfd").readBytes().contentEquals(pfdBeforeHex))
+            assertTrue(
+                "Diretório com param.pfd minúsculo deve permanecer criptograficamente válido após hexSaveInPlace",
+                SavePfdEngine.verifyDirectory(hexSaveDir, verifyOwnerKeys).isFullyVerified,
+            )
+            assertArrayEquals("Subpasta auxiliar preservada após hexSaveInPlace", auxReplayBytes, File(hexSaveDir, "aux_sub/replay.bin").readBytes())
+
+            // Conflito de caixa (param.pfd + PARAM.PFD) deve ser recusado sem sobrescrever!
+            val conflictDir = File(tmp.newFolder("ar04_conflict"), "BLES00888-SAVE")
+            SaveToolsController.copyDirectoryTreeVerifiedOnDisk(hexSaveDir, conflictDir)
+            File(conflictDir, "PARAM.PFD").writeBytes(File(conflictDir, "param.pfd").readBytes())
+            if (conflictDir.listFiles()!!.count { it.name.equals("PARAM.PFD", ignoreCase = true) } == 2) {
+                controller.openHexEditorSubScreen(File(conflictDir, "param.sfo"), initialOffset = titleOffset)
+                waitIdle()
+                controller.hexSaveInPlace()
+                assertNull("Conflito de caixa param.pfd + PARAM.PFD deve bloquear confirmação", controller.session.value.pendingConfirmation)
+            }
+
+            // QA3R2-M7-R: Operação local -> requiresConsoleSession = false; Operação remota PS3 -> requiresConsoleSession = true!
+            controller.backupFolderToZip(hexSaveDir)
+            waitIdle()
+            assertEquals(false, coordinator.lastFinishedTask.value?.requiresConsoleSession)
+
+            val remoteConsole = ConsoleProfile(id = "con-m7r", name = "PS3", host = "127.0.0.1", port = 8080)
+            controller.captureConsoleProfileOverNetwork(remoteConsole)
+            waitIdle()
+            assertEquals(true, coordinator.lastFinishedTask.value?.requiresConsoleSession)
+        } finally {
+            scope.cancel()
+            owner.clear()
+            pfdKeys.clear()
+            verifyOwnerKeys.clear()
+        }
+    }
+
+    @Test
+    fun wave3cCR01SafCursorMidSubtreeExceptionExtraErrorAndExtraLoadingAbortWithZeroDeletions() {
+        val safBacking = tmp.newFolder("w3c_cr01_saf_tree")
+        val sfoFile = File(safBacking, "PARAM.SFO").apply { writeText("sfo-v2") }
+        val staleRootEarly = File(safBacking, "STALE_ROOT_EARLY.BIN").apply { writeText("stale-root") }
+        val subEarly = File(safBacking, "AA_SUB_FIRST").apply { mkdirs() }
+        val staleSubEarly = File(subEarly, "STALE_EARLY.BIN").apply { writeText("stale-sub-early") }
+        val subFail = File(safBacking, "ZZ_SUB_FAIL").apply { mkdirs() }
+        val keepInSubFail = File(subFail, "PAYLOAD.BIN").apply { writeText("important-payload") }
+        val staleInSubFail = File(subFail, "OLD_EXTRA.BIN").apply { writeText("stale-in-zz") }
+
+        val localExpectedDir = tmp.newFolder("w3c_cr01_local_expected")
+        File(localExpectedDir, "PARAM.SFO").writeText("sfo-v2")
+        File(localExpectedDir, "ZZ_SUB_FAIL").mkdirs()
+        File(localExpectedDir, "ZZ_SUB_FAIL/PAYLOAD.BIN").writeText("important-payload")
+
+        val expectedInventory = SaveToolsController.computeDirectoryInventoryOnDisk(localExpectedDir)
+        val expectedDirs = SaveToolsController.collectDirectoryRelPathsOnDisk(localExpectedDir)
+        val dummyContext = ContextWrapper(null)
+
+        data class CursorRow(
+            val docId: String,
+            val displayName: String,
+            val mimeType: String,
+            val sizeBytes: Long,
+            val backingDoc: DocumentFile,
+        )
+
+        fun buildProxyCursor(
+            rows: List<CursorRow>,
+            throwAtMoveIndex: Int = -1,
+            closedCounter: AtomicInteger,
+        ): Cursor {
+            var pos = -1
+            var isClosed = false
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        val nextIdx = pos + 1
+                        if (throwAtMoveIndex >= 0 && nextIdx == throwAtMoveIndex) {
+                            throw IllegalStateException("Simulated SAF provider mid-subtree failure")
+                        }
+                        if (nextIdx < rows.size) {
+                            pos = nextIdx
+                            true
+                        } else {
+                            pos = rows.size
+                            false
+                        }
+                    }
+                    "isNull" -> false
+                    "getString" -> {
+                        val r = rows[pos]
+                        when (args[0] as Int) {
+                            0 -> r.docId
+                            1 -> r.displayName
+                            2 -> r.mimeType
+                            else -> null
+                        }
+                    }
+                    "getLong" -> {
+                        val r = rows[pos]
+                        when (args[0] as Int) {
+                            3 -> r.sizeBytes
+                            4 -> 1_700_000_000_000L
+                            else -> 0L
+                        }
+                    }
+                    "getInt" -> 0
+                    "close" -> {
+                        if (!isClosed) {
+                            isClosed = true
+                            closedCounter.incrementAndGet()
+                        }
+                        null
+                    }
+                    "isClosed" -> isClosed
+                    "getExtras" -> null
+                    "getCount" -> rows.size
+                    "getPosition" -> pos
+                    else -> when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        else -> null
+                    }
+                }
+            } as Cursor
+        }
+
+        val docMap = HashMap<String, DocumentFile>()
+        fun rowsForDirectory(dir: File, prefixId: String): List<CursorRow> {
+            val children = dir.listFiles().orEmpty().sortedBy { it.name }
+            return children.map { child ->
+                val id = "$prefixId/${child.name}"
+                val doc = DocumentFile.fromFile(child)
+                docMap[id] = doc
+                CursorRow(
+                    docId = id,
+                    displayName = child.name,
+                    mimeType = if (child.isDirectory) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream",
+                    sizeBytes = if (child.isFile) child.length() else 0L,
+                    backingDoc = doc,
+                )
+            }
+        }
+
+        val rootDoc = DocumentFile.fromFile(safBacking)
+        val closedCursors = AtomicInteger(0)
+
+        fun assertAllSafFilesUntouched(scenario: String) {
+            assertTrue("PARAM.SFO intacto ($scenario)", sfoFile.isFile)
+            assertTrue("STALE_ROOT_EARLY.BIN não pode ser apagado antes de validar toda a subárvore ($scenario)", staleRootEarly.isFile)
+            assertTrue("AA_SUB_FIRST/STALE_EARLY.BIN não pode ser apagado quando irmão posterior falha ($scenario)", staleSubEarly.isFile)
+            assertTrue("ZZ_SUB_FAIL/PAYLOAD.BIN intacto ($scenario)", keepInSubFail.isFile)
+            assertTrue("ZZ_SUB_FAIL/OLD_EXTRA.BIN intacto ($scenario)", staleInSubFail.isFile)
+        }
+
+        // 1) Exceção no meio da iteração do cursor de ZZ_SUB_FAIL -> aborta com IO_ERROR e ZERO exclusões!
+        val midThrowOpener: (
+            android.content.Context,
+            android.net.Uri?,
+            DocumentFile,
+            android.os.CancellationSignal?,
+            ((() -> Unit) -> Unit),
+        ) -> Pair<Iterator<SaveToolsController.SafQueriedEntry>, java.io.Closeable>? = { ctx, _, dir, _, _ ->
+            val name = dir.name.orEmpty()
+            val backingDir = when (name) {
+                safBacking.name -> safBacking
+                "AA_SUB_FIRST" -> subEarly
+                "ZZ_SUB_FAIL" -> subFail
+                else -> throw IllegalStateException("Unexpected dir: $name")
+            }
+            val rows = rowsForDirectory(backingDir, name)
+            val cursor = buildProxyCursor(
+                rows = rows,
+                throwAtMoveIndex = if (name == "ZZ_SUB_FAIL") 1 else -1,
+                closedCounter = closedCursors,
+            )
+            SaveToolsController.openSafChildrenIteratorFromCursor(
+                cursor = cursor,
+                context = ctx,
+                buildChildUriString = { id -> "content://saf.test/tree/root/document/$id" },
+                resolveBackingDocument = { id -> docMap[id] },
+            )
+        }
+
+        try {
+            SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+                safDir = rootDoc,
+                expectedInventory = expectedInventory,
+                expectedDirRelPaths = expectedDirs,
+                context = dummyContext,
+                queryOpener = midThrowOpener,
+            )
+            fail("Esperava IO_ERROR quando o cursor lança exceção no meio da subárvore")
+        } catch (err: SaveKitException) {
+            assertEquals(SaveErrorCode.IO_ERROR, err.code)
+        }
+        assertAllSafFilesUntouched("mid-subtree-exception-inventory")
+
+        try {
+            SaveToolsController.pruneUnexpectedSafEntries(
+                safDir = rootDoc,
+                localDir = localExpectedDir,
+                context = dummyContext,
+                queryOpener = midThrowOpener,
+            )
+            fail("Esperava IO_ERROR em pruneUnexpectedSafEntries quando o cursor falha")
+        } catch (err: SaveKitException) {
+            assertEquals(SaveErrorCode.IO_ERROR, err.code)
+        }
+        assertAllSafFilesUntouched("mid-subtree-exception-local")
+
+        // 2) EXTRA_LOADING == true sinalizado pelo provedor na subpasta -> aborta com IO_ERROR e ZERO exclusões!
+        val extraLoadingOpener: (
+            android.content.Context,
+            android.net.Uri?,
+            DocumentFile,
+            android.os.CancellationSignal?,
+            ((() -> Unit) -> Unit),
+        ) -> Pair<Iterator<SaveToolsController.SafQueriedEntry>, java.io.Closeable>? = { ctx, _, dir, _, _ ->
+            val name = dir.name.orEmpty()
+            val backingDir = when (name) {
+                safBacking.name -> safBacking
+                "AA_SUB_FIRST" -> subEarly
+                else -> subFail
+            }
+            val cursor = buildProxyCursor(rowsForDirectory(backingDir, name), closedCounter = closedCursors)
+            SaveToolsController.openSafChildrenIteratorFromCursor(
+                cursor = cursor,
+                context = ctx,
+                buildChildUriString = { id -> "content://saf.test/tree/root/document/$id" },
+                resolveBackingDocument = { id -> docMap[id] },
+                readExtraLoading = { name == "ZZ_SUB_FAIL" },
+            )
+        }
+        try {
+            SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+                safDir = rootDoc,
+                expectedInventory = expectedInventory,
+                expectedDirRelPaths = expectedDirs,
+                context = dummyContext,
+                queryOpener = extraLoadingOpener,
+            )
+            fail("Esperava IO_ERROR quando cursor sinaliza EXTRA_LOADING=true")
+        } catch (err: SaveKitException) {
+            assertEquals(SaveErrorCode.IO_ERROR, err.code)
+        }
+        assertAllSafFilesUntouched("extra-loading")
+
+        // 3) EXTRA_ERROR não-vazio sinalizado pelo provedor (na abertura e ao final de linhas parciais) -> ZERO exclusões!
+        for (errorOnlyAtEnd in listOf(false, true)) {
+            val extraErrorOpener: (
+                android.content.Context,
+                android.net.Uri?,
+                DocumentFile,
+                android.os.CancellationSignal?,
+                ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SaveToolsController.SafQueriedEntry>, java.io.Closeable>? = { ctx, _, dir, _, _ ->
+                val name = dir.name.orEmpty()
+                val backingDir = when (name) {
+                    safBacking.name -> safBacking
+                    "AA_SUB_FIRST" -> subEarly
+                    else -> subFail
+                }
+                val rows = rowsForDirectory(backingDir, name)
+                val cursor = buildProxyCursor(rows, closedCounter = closedCursors)
+                SaveToolsController.openSafChildrenIteratorFromCursor(
+                    cursor = cursor,
+                    context = ctx,
+                    buildChildUriString = { id -> "content://saf.test/tree/root/document/$id" },
+                    resolveBackingDocument = { id -> docMap[id] },
+                    readExtraError = { c ->
+                        if (name == "ZZ_SUB_FAIL" && (!errorOnlyAtEnd || c.position >= rows.size)) {
+                            "Provider incomplete listing"
+                        } else {
+                            null
+                        }
+                    },
+                )
+            }
+            try {
+                SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+                    safDir = rootDoc,
+                    expectedInventory = expectedInventory,
+                    expectedDirRelPaths = expectedDirs,
+                    context = dummyContext,
+                    queryOpener = extraErrorOpener,
+                )
+                fail("Esperava IO_ERROR quando cursor sinaliza EXTRA_ERROR (atEnd=$errorOnlyAtEnd)")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertAllSafFilesUntouched("extra-error-$errorOnlyAtEnd")
+        }
+        assertTrue("Todos os cursores abertos devem ser fechados", closedCursors.get() >= 8)
+
+        // 4) Controle positivo: quando toda a subárvore valida limpa via cursor, a poda remove apenas os inesperados!
+        val cleanOpener: (
+            android.content.Context,
+            android.net.Uri?,
+            DocumentFile,
+            android.os.CancellationSignal?,
+            ((() -> Unit) -> Unit),
+        ) -> Pair<Iterator<SaveToolsController.SafQueriedEntry>, java.io.Closeable>? = { ctx, _, dir, _, _ ->
+            val name = dir.name.orEmpty()
+            val backingDir = when (name) {
+                safBacking.name -> safBacking
+                "AA_SUB_FIRST" -> subEarly
+                else -> subFail
+            }
+            val cursor = buildProxyCursor(rowsForDirectory(backingDir, name), closedCounter = closedCursors)
+            SaveToolsController.openSafChildrenIteratorFromCursor(
+                cursor = cursor,
+                context = ctx,
+                buildChildUriString = { id -> "content://saf.test/tree/root/document/$id" },
+                resolveBackingDocument = { id -> docMap[id] },
+            )
+        }
+        SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+            safDir = rootDoc,
+            expectedInventory = expectedInventory,
+            expectedDirRelPaths = expectedDirs,
+            context = dummyContext,
+            queryOpener = cleanOpener,
+        )
+        assertTrue(sfoFile.isFile)
+        assertTrue(keepInSubFail.isFile)
+        assertFalse(staleRootEarly.exists())
+        assertFalse(subEarly.exists())
+        assertFalse(staleInSubFail.exists())
+    }
+
+    @Test
+    fun wave3cAR05Global4096EntryBudgetRejectsEarlyInSavePfdEngineAndController() {
+        val sfid = ByteArray(16) { (0x31 + it).toByte() }
+        val pfdKeys = PfdKeyMaterial(
+            sysconManagerKey16 = ByteArray(16) { (0x11 + it * 3).toByte() },
+            keygenKey20 = ByteArray(20) { (0x22 + it * 5).toByte() },
+            sfoHashKey20 = ByteArray(20) { (0x33 + it * 7).toByte() },
+            discHashKey20 = ByteArray(20) { (0x44 + it * 9).toByte() },
+            consoleId16 = ByteArray(16) { (0x55 + it * 3).toByte() },
+            authId8 = ByteArray(8) { (0x66 + it * 11).toByte() },
+            entryPaddingConstants4 = ByteArray(4) { (0x0B + it * 2).toByte() },
+            secureFileIdsByPrefix = mapOf("BLES00888" to sfid),
+        )
+        try {
+            val overflowDir = tmp.newFolder("w3c_ar05_overflow")
+            File(overflowDir, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00888-SAVE", copyProtected = false))
+            File(overflowDir, "SAVEDATA.DAT").writeBytes(ByteArray(32) { 0x12 })
+            val auxSub = File(overflowDir, "AUX_MANY").apply { mkdirs() }
+            // 3 entradas na raiz (PARAM.SFO, SAVEDATA.DAT, AUX_MANY) + 4094 arquivos vazios = 4097 (> 4096)!
+            for (i in 0 until 4_094) {
+                File(auxSub, "empty_$i.bin").createNewFile()
+            }
+
+            val rejectedPfdDest = File(tmp.newFolder("w3c_ar05_pfd_out"), "OUT_SAVE")
+            try {
+                SavePfdEngine.encryptAndUpdatePfd(
+                    sourceDir = overflowDir,
+                    destDir = rejectedPfdDest,
+                    keys = pfdKeys,
+                    protectedFileNames = setOf("SAVEDATA.DAT"),
+                    version = 4,
+                )
+                fail("SavePfdEngine deveria rejeitar >4096 entradas com SIZE_LIMIT_EXCEEDED")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.SIZE_LIMIT_EXCEEDED, err.code)
+            }
+            assertFalse("Diretório de saída não deve ser populado após rejeição precoce", rejectedPfdDest.exists())
+
+            try {
+                SaveToolsController.computeDirectoryInventoryOnDisk(overflowDir)
+                fail("computeDirectoryInventoryOnDisk deveria rejeitar >4096 entradas com SIZE_LIMIT_EXCEEDED")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.SIZE_LIMIT_EXCEEDED, err.code)
+            }
+
+            try {
+                SaveToolsController.collectDirectoryRelPathsOnDisk(overflowDir)
+                fail("collectDirectoryRelPathsOnDisk deveria rejeitar >4096 entradas com SIZE_LIMIT_EXCEEDED")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.SIZE_LIMIT_EXCEEDED, err.code)
+            }
+
+            val rejectedCopyDest = File(tmp.newFolder("w3c_ar05_copy_out"), "COPY_SAVE")
+            try {
+                SaveToolsController.copyDirectoryTreeVerifiedOnDisk(overflowDir, rejectedCopyDest)
+                fail("copyDirectoryTreeVerifiedOnDisk deveria rejeitar >4096 entradas com SIZE_LIMIT_EXCEEDED")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.SIZE_LIMIT_EXCEEDED, err.code)
+            }
+            assertFalse("copyDirectoryTreeVerifiedOnDisk não deve criar destino ao estourar orçamento", rejectedCopyDest.exists())
+        } finally {
+            pfdKeys.clear()
+        }
+    }
+
+    @Test
+    fun wave3cQa3B6LibraryZeroAndPluralCountersAcrossEnPtBrAndEs() {
+        val root = projectRoot()
+        val saveRes = root.resolve("app/src/withSaveTools/res")
+        val openTabSrc = root
+            .resolve("app/src/withSaveTools/kotlin/dev/celldroid/kit/ui/screens/savetools/SaveOpenTabScreen.kt")
+            .readText()
+        assertFalse(
+            "SaveOpenTabScreen não pode usar .split(\" · \") para quebrar linha de resumo",
+            openTabSrc.contains(".split(\" · \")"),
+        )
+
+        val parser = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+        fun readStrings(xmlFile: File): Map<String, String> {
+            val nodes = parser.parse(xmlFile).getElementsByTagName("string")
+            val map = LinkedHashMap<String, String>(nodes.length)
+            for (i in 0 until nodes.length) {
+                val n = nodes.item(i)
+                map[n.attributes.getNamedItem("name").nodeValue] = n.textContent
+            }
+            return map
+        }
+        fun readPlurals(xmlFile: File): Map<String, Map<String, String>> {
+            val nodes = parser.parse(xmlFile).getElementsByTagName("plurals")
+            val out = LinkedHashMap<String, Map<String, String>>(nodes.length)
+            for (i in 0 until nodes.length) {
+                val pNode = nodes.item(i)
+                val pName = pNode.attributes.getNamedItem("name").nodeValue
+                val items = LinkedHashMap<String, String>()
+                val children = pNode.childNodes
+                for (j in 0 until children.length) {
+                    val c = children.item(j)
+                    if (c.nodeName == "item") {
+                        val qty = c.attributes.getNamedItem("quantity").nodeValue
+                        assertFalse("quantity=\"zero\" não funciona em pt-BR/EN/ES no Android ($pName)", qty == "zero")
+                        items[qty] = c.textContent
+                    }
+                }
+                out[pName] = items
+            }
+            return out
+        }
+
+        val enStrings = readStrings(saveRes.resolve("values/strings.xml"))
+        val ptStrings = readStrings(saveRes.resolve("values-pt-rBR/strings.xml"))
+        val esStrings = readStrings(saveRes.resolve("values-es/strings.xml"))
+        val enPlurals = readPlurals(saveRes.resolve("values/strings.xml"))
+        val ptPlurals = readPlurals(saveRes.resolve("values-pt-rBR/strings.xml"))
+        val esPlurals = readPlurals(saveRes.resolve("values-es/strings.xml"))
+
+        assertEquals(enStrings.keys, ptStrings.keys)
+        assertEquals(enStrings.keys, esStrings.keys)
+        assertEquals(enPlurals.keys, ptPlurals.keys)
+        assertEquals(enPlurals.keys, esPlurals.keys)
+
+        // Nenhum save_lib_* em string ou plurals pode conter "(s)".
+        for ((lang, sMap) in listOf("en" to enStrings, "pt-BR" to ptStrings, "es" to esStrings)) {
+            for ((k, v) in sMap) {
+                if (k.startsWith("save_lib_")) {
+                    assertFalse("Proibido '(s)' em $lang:$k = \"$v\"", v.contains("(s)", ignoreCase = true))
+                }
+            }
+        }
+        for ((lang, pMap) in listOf("en" to enPlurals, "pt-BR" to ptPlurals, "es" to esPlurals)) {
+            for ((pKey, qMap) in pMap) {
+                assertTrue("Plural $lang:$pKey deve ter 'one'", "one" in qMap)
+                assertTrue("Plural $lang:$pKey deve ter 'other'", "other" in qMap)
+                for ((qty, v) in qMap) {
+                    assertFalse("Proibido '(s)' em $lang:$pKey[$qty] = \"$v\"", v.contains("(s)", ignoreCase = true))
+                }
+            }
+        }
+
+        // Simula fielmente a regra CLDR do Android (onde pt-BR mapeia 0 e 1 para "one", enquanto EN e ES mapeiam apenas 1 para "one"),
+        // provando que o branch explícito count == 0 evita "0 aberto" / "0 bloqueado" / "0 selecionado" em pt-BR!
+        fun resolveCounterAsUi(
+            lang: String,
+            locale: Locale,
+            strings: Map<String, String>,
+            plurals: Map<String, Map<String, String>>,
+            zeroKey: String,
+            pluralKey: String,
+            count: Int,
+        ): String {
+            if (count == 0) return strings.getValue(zeroKey)
+            val cldrQty = when (lang) {
+                "pt-BR" -> if (count == 0 || count == 1) "one" else "other"
+                else -> if (count == 1) "one" else "other"
+            }
+            val pattern = plurals.getValue(pluralKey).getValue(cldrQty)
+            return formatLibraryCounterText(
+                count = count,
+                zeroText = strings.getValue(zeroKey),
+                onePattern = plurals.getValue(pluralKey).getValue("one"),
+                otherPattern = plurals.getValue(pluralKey).getValue("other"),
+                locale = locale,
+            ).also { formatted ->
+                assertEquals(String.format(locale, pattern, count), formatted)
+            }
+        }
+
+        // EN: 0, 1, 2 nos 4 contadores + with_key / without_key
+        assertEquals("0 saves", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 0))
+        assertEquals("1 save", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 1))
+        assertEquals("2 saves", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 2))
+        assertEquals("0 unlocked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 0))
+        assertEquals("1 unlocked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 1))
+        assertEquals("2 unlocked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 2))
+        assertEquals("0 locked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 0))
+        assertEquals("1 locked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 1))
+        assertEquals("2 locked", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 2))
+        assertEquals("0 selected", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 0))
+        assertEquals("1 selected", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 1))
+        assertEquals("2 selected", resolveCounterAsUi("en", Locale.US, enStrings, enPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 2))
+        assertEquals("0 with key", String.format(Locale.US, enStrings.getValue("save_lib_summary_with_key"), 0))
+        assertEquals("2 missing key", String.format(Locale.US, enStrings.getValue("save_lib_summary_without_key"), 2))
+
+        // pt-BR: 0, 1, 2 nos 4 contadores + with_key / without_key
+        val ptLocale = Locale.forLanguageTag("pt-BR")
+        assertEquals("0 saves", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 0))
+        assertEquals("1 save", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 1))
+        assertEquals("2 saves", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 2))
+        assertEquals("0 abertos", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 0))
+        assertEquals("1 aberto", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 1))
+        assertEquals("2 abertos", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 2))
+        assertEquals("0 bloqueados", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 0))
+        assertEquals("1 bloqueado", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 1))
+        assertEquals("2 bloqueados", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 2))
+        assertEquals("0 selecionados", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 0))
+        assertEquals("1 selecionado", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 1))
+        assertEquals("2 selecionados", resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 2))
+        assertEquals("3 com chave", String.format(ptLocale, ptStrings.getValue("save_lib_summary_with_key"), 3))
+        assertEquals("0 sem chave", String.format(ptLocale, ptStrings.getValue("save_lib_summary_without_key"), 0))
+
+        // ES: 0, 1, 2 nos 4 contadores + with_key / without_key
+        val esLocale = Locale.forLanguageTag("es")
+        assertEquals("0 guardados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 0))
+        assertEquals("1 guardado", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 1))
+        assertEquals("2 guardados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 2))
+        assertEquals("0 desbloqueados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 0))
+        assertEquals("1 desbloqueado", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 1))
+        assertEquals("2 desbloqueados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 2))
+        assertEquals("0 bloqueados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 0))
+        assertEquals("1 bloqueado", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 1))
+        assertEquals("2 bloqueados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 2))
+        assertEquals("0 seleccionados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 0))
+        assertEquals("1 seleccionado", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 1))
+        assertEquals("2 seleccionados", resolveCounterAsUi("es", esLocale, esStrings, esPlurals, "save_lib_selected_count_zero", "save_lib_selected_count", 2))
+        assertEquals("1 con clave", String.format(esLocale, esStrings.getValue("save_lib_summary_with_key"), 1))
+        assertEquals("2 sin clave", String.format(esLocale, esStrings.getValue("save_lib_summary_without_key"), 2))
+
+        val ptZeroSummary = composeLibrarySummarySegments(
+            savesSegment = resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_saves_zero", "save_lib_summary_saves", 5),
+            withKeySegment = String.format(ptLocale, ptStrings.getValue("save_lib_summary_with_key"), 5),
+            withoutKeySegment = String.format(ptLocale, ptStrings.getValue("save_lib_summary_without_key"), 0),
+            unlockedSegment = resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_unlocked_zero", "save_lib_summary_unlocked", 0),
+            lockedSegment = resolveCounterAsUi("pt-BR", ptLocale, ptStrings, ptPlurals, "save_lib_summary_locked_zero", "save_lib_summary_locked", 1),
+        )
+        assertEquals("5 saves · 5 com chave · 0 sem chave · 0 abertos · 1 bloqueado", ptZeroSummary)
+    }
+
+    @Test
+    fun wave4cA401CursorConfirmedDirectoryNeverDeletedOnTransientFalseOrMismatchedBackingDoc() = runBlocking {
+        val safRoot = tmp.newFolder("w4c_a401_saf_root")
+        val validSfo = File(safRoot, "PARAM.SFO").apply { writeBytes(buildMinimalConsoleSfo("BLES00901-SAVE", copyProtected = false)) }
+        val realProtectedSubDir = File(safRoot, "SUB_PROTECTED").apply { mkdirs() }
+        val realCriticalChild = File(realProtectedSubDir, "CRITICAL_SAVE.BIN").apply { writeText("must-never-be-deleted") }
+
+        val localExpectedWithoutSub = tmp.newFolder("w4c_a401_expected").apply {
+            File(this, "PARAM.SFO").writeBytes(validSfo.readBytes())
+        }
+        val expectedInventory = SaveToolsController.computeDirectoryInventoryOnDisk(localExpectedWithoutSub)
+
+        val dirDeleteCalled = AtomicBoolean(false)
+        val childDeleteCalled = AtomicBoolean(false)
+
+        class ControlledSafNodeFile(
+            backingTarget: File,
+            private val docName: String,
+            private val isDirProvider: () -> Boolean,
+            private val isFileProvider: () -> Boolean,
+            private val deleteTracker: AtomicBoolean,
+        ) : File(backingTarget.path) {
+            override fun getName(): String = docName
+            override fun isDirectory(): Boolean = isDirProvider()
+            override fun isFile(): Boolean = isFileProvider()
+            override fun canRead(): Boolean = true
+            override fun canWrite(): Boolean = true
+            override fun exists(): Boolean = true
+            override fun delete(): Boolean {
+                deleteTracker.set(true)
+                return true
+            }
+            override fun renameTo(dest: File): Boolean = false
+        }
+
+        val dummyCtx = ContextWrapper(null)
+
+        fun singleRowCursor(docId: String, name: String, mimeType: String): Cursor {
+            var pos = -1
+            return Proxy.newProxyInstance(
+                Cursor::class.java.classLoader,
+                arrayOf(Cursor::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "moveToNext" -> {
+                        if (pos < 0) {
+                            pos = 0
+                            true
+                        } else {
+                            pos = 1
+                            false
+                        }
+                    }
+                    "isNull" -> false
+                    "getString" -> when (args[0] as Int) {
+                        0 -> docId
+                        1 -> name
+                        2 -> mimeType
+                        else -> null
+                    }
+                    "getLong" -> 0L
+                    "getInt" -> 0
+                    "close" -> null
+                    "isClosed" -> pos >= 1
+                    "getExtras" -> null
+                    "getCount" -> 1
+                    "getPosition" -> pos
+                    else -> when (method.returnType) {
+                        java.lang.Boolean.TYPE -> false
+                        java.lang.Integer.TYPE -> 0
+                        java.lang.Long.TYPE -> 0L
+                        else -> null
+                    }
+                }
+            } as Cursor
+        }
+
+        data class ModeSpec(
+            val label: String,
+            val cursorMime: String,
+            val backingIsDir: () -> Boolean,
+            val backingIsFile: () -> Boolean,
+        )
+
+        val transientFlipCalls = AtomicInteger(0)
+        val modes = listOf(
+            // 1) Cursor confirma diretório (MIME_TYPE_DIR), mas DocumentFile.isDirectory retorna false transitoriamente (ambos false):
+            ModeSpec(
+                label = "transient-false-both",
+                cursorMime = DocumentsContract.Document.MIME_TYPE_DIR,
+                backingIsDir = { false },
+                backingIsFile = { false },
+            ),
+            // 2) Cursor confirma diretório, DocumentFile.isDirectory passa na 1ª checagem e falha transitoriamente na 2ª checagem:
+            ModeSpec(
+                label = "transient-false-on-second-check",
+                cursorMime = DocumentsContract.Document.MIME_TYPE_DIR,
+                backingIsDir = { transientFlipCalls.incrementAndGet() == 1 },
+                backingIsFile = { false },
+            ),
+            // 3) Tipo divergente: cursor confirma diretório (MIME_TYPE_DIR), mas DocumentFile reporta arquivo (isFile=true, isDirectory=false):
+            ModeSpec(
+                label = "mismatched-cursor-dir-doc-file",
+                cursorMime = DocumentsContract.Document.MIME_TYPE_DIR,
+                backingIsDir = { false },
+                backingIsFile = { true },
+            ),
+            // 4) Tipo divergente inverso: cursor reporta arquivo, mas DocumentFile subjacente é diretório (isDirectory=true):
+            ModeSpec(
+                label = "mismatched-cursor-file-doc-dir",
+                cursorMime = "application/octet-stream",
+                backingIsDir = { true },
+                backingIsFile = { false },
+            ),
+        )
+
+        for (mode in modes) {
+            dirDeleteCalled.set(false)
+            childDeleteCalled.set(false)
+
+            val protectedSubDoc = DocumentFile.fromFile(
+                ControlledSafNodeFile(
+                    backingTarget = realProtectedSubDir,
+                    docName = "SUB_PROTECTED",
+                    isDirProvider = mode.backingIsDir,
+                    isFileProvider = mode.backingIsFile,
+                    deleteTracker = dirDeleteCalled,
+                ),
+            )
+            val criticalChildDoc = DocumentFile.fromFile(
+                ControlledSafNodeFile(
+                    backingTarget = realCriticalChild,
+                    docName = "CRITICAL_SAVE.BIN",
+                    isDirProvider = { false },
+                    isFileProvider = { true },
+                    deleteTracker = childDeleteCalled,
+                ),
+            )
+            val sfoDoc = DocumentFile.fromFile(validSfo)
+
+            fun buildEntryForSub(): SaveToolsController.SafQueriedEntry {
+                transientFlipCalls.set(0)
+                val (iter, closeable) = SaveToolsController.openSafChildrenIteratorFromCursor(
+                    cursor = singleRowCursor("sub_id", "SUB_PROTECTED", mode.cursorMime),
+                    context = dummyCtx,
+                    buildChildUriString = { "content://saf.test/tree/root/document/$it" },
+                    resolveBackingDocument = { protectedSubDoc },
+                )
+                return closeable.use { iter.next() }
+            }
+
+            // a) deleteSafConfirmedFileStrict jamais pode apagar diretório nem tipo divergente/transitório:
+            try {
+                SaveToolsController.deleteSafConfirmedFileStrict(buildEntryForSub())
+                fail("deleteSafConfirmedFileStrict deveria abortar com IO_ERROR em ${mode.label}")
+            } catch (err: SaveKitException) {
+                assertEquals("Código esperado em deleteSafConfirmedFileStrict (${mode.label})", SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse("Diretório jamais pode ser apagado em ${mode.label}", dirDeleteCalled.get())
+            assertFalse("Subárvore jamais pode ser apagada em ${mode.label}", childDeleteCalled.get())
+
+            val queryOpener: (
+                android.content.Context,
+                android.net.Uri?,
+                DocumentFile,
+                android.os.CancellationSignal?,
+                ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SaveToolsController.SafQueriedEntry>, Closeable>? = { ctx, _, dir, _, _ ->
+                transientFlipCalls.set(0)
+                when (dir.name) {
+                    safRoot.name -> {
+                        var idx = -1
+                        val rows = listOf(
+                            Triple("sfo_id", "PARAM.SFO", "application/octet-stream"),
+                            Triple("sub_id", "SUB_PROTECTED", mode.cursorMime),
+                        )
+                        val c = Proxy.newProxyInstance(
+                            Cursor::class.java.classLoader,
+                            arrayOf(Cursor::class.java),
+                        ) { _, m, a ->
+                            when (m.name) {
+                                "moveToNext" -> (++idx) < rows.size
+                                "isNull" -> false
+                                "getString" -> when (a[0] as Int) {
+                                    0 -> rows[idx].first
+                                    1 -> rows[idx].second
+                                    2 -> rows[idx].third
+                                    else -> null
+                                }
+                                "getLong" -> 0L
+                                "getInt" -> 0
+                                "close" -> null
+                                "isClosed" -> idx >= rows.size
+                                "getExtras" -> null
+                                "getCount" -> rows.size
+                                "getPosition" -> idx
+                                else -> when (m.returnType) {
+                                    java.lang.Boolean.TYPE -> false
+                                    java.lang.Integer.TYPE -> 0
+                                    java.lang.Long.TYPE -> 0L
+                                    else -> null
+                                }
+                            }
+                        } as Cursor
+                        SaveToolsController.openSafChildrenIteratorFromCursor(
+                            cursor = c,
+                            context = ctx,
+                            buildChildUriString = { "content://saf.test/tree/root/document/$it" },
+                            resolveBackingDocument = { id -> if (id == "sfo_id") sfoDoc else protectedSubDoc },
+                        )
+                    }
+                    "SUB_PROTECTED" -> {
+                        SaveToolsController.openSafChildrenIteratorFromCursor(
+                            cursor = singleRowCursor("child_id", "CRITICAL_SAVE.BIN", "application/octet-stream"),
+                            context = ctx,
+                            buildChildUriString = { "content://saf.test/tree/root/document/$it" },
+                            resolveBackingDocument = { criticalChildDoc },
+                        )
+                    }
+                    else -> throw IllegalStateException("Unexpected dir ${dir.name}")
+                }
+            }
+
+            // b) deleteSafTreeRecursiveOnSaf jamais pode cair em delete() direto quando isDirectory falha:
+            try {
+                SaveToolsController.deleteSafTreeRecursiveOnSaf(
+                    node = protectedSubDoc,
+                    context = dummyCtx,
+                    expectedDirEntry = buildEntryForSub(),
+                    queryOpener = queryOpener,
+                )
+                fail("deleteSafTreeRecursiveOnSaf deveria abortar com IO_ERROR em ${mode.label}")
+            } catch (err: SaveKitException) {
+                assertEquals("Código esperado em deleteSafTreeRecursiveOnSaf (${mode.label})", SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse("Diretório intacto após deleteSafTreeRecursiveOnSaf (${mode.label})", dirDeleteCalled.get())
+            assertFalse("Subárvore intacta após deleteSafTreeRecursiveOnSaf (${mode.label})", childDeleteCalled.get())
+
+            // c) Poda por inventário e poda contra diretório local abortam com IO_ERROR e ZERO deleções:
+            val rootDoc = DocumentFile.fromFile(safRoot)
+            try {
+                SaveToolsController.pruneUnexpectedSafEntriesFromInventory(
+                    safDir = rootDoc,
+                    expectedInventory = expectedInventory,
+                    context = dummyCtx,
+                    queryOpener = queryOpener,
+                )
+                fail("pruneUnexpectedSafEntriesFromInventory deveria abortar com IO_ERROR em ${mode.label}")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse(dirDeleteCalled.get())
+            assertFalse(childDeleteCalled.get())
+
+            try {
+                SaveToolsController.pruneUnexpectedSafEntries(
+                    safDir = rootDoc,
+                    localDir = localExpectedWithoutSub,
+                    context = dummyCtx,
+                    queryOpener = queryOpener,
+                )
+                fail("pruneUnexpectedSafEntries deveria abortar com IO_ERROR em ${mode.label}")
+            } catch (err: SaveKitException) {
+                assertEquals(SaveErrorCode.IO_ERROR, err.code)
+            }
+            assertFalse(dirDeleteCalled.get())
+            assertFalse(childDeleteCalled.get())
+
+            // d) writeLocalFileToSafDir tentando gravar arquivo homônimo sobre SUB_PROTECTED aborta com IO_ERROR e ZERO deleções:
+            val filesDir = tmp.newFolder()
+            val cacheDir = tmp.newFolder()
+            val outDir = tmp.newFolder()
+            val journalDir = tmp.newFolder()
+            val ctx = object : ContextWrapper(null) {
+                override fun getFilesDir(): File = filesDir
+                override fun getCacheDir(): File = cacheDir
+            }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            try {
+                val store = InMemoryPkgPreferencesStore()
+                store.updatePreferences { it.copy(defaultOutputDir = outDir.absolutePath) }
+                val controller = SaveToolsController(
+                    context = ctx,
+                    scope = scope,
+                    preferencesStore = store,
+                    storageAccessManager = StorageAccessManager(ctx),
+                    consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                    taskCoordinator = PkgTaskCoordinator(scope, store),
+                    saveVault = InMemorySaveProfileVault(),
+                    ioDispatcher = Dispatchers.IO,
+                    journalDir = journalDir,
+                    safDocInputOpener = { _, d ->
+                        File(safRoot, d.name!!).inputStream()
+                    },
+                    safDocOutputOpener = { _, d ->
+                        File(safRoot, d.name!!).outputStream()
+                    },
+                    safFileCreator = { _, _, exactName ->
+                        val created = File(safRoot, exactName).apply { writeBytes(ByteArray(0)) }
+                        DocumentFile.fromFile(created)
+                    },
+                    safChildrenQueryOpener = { cCtx, tUri, d, sig, reg ->
+                        if (d.name == safRoot.name) {
+                            transientFlipCalls.set(0)
+                            val dynamicFiles = safRoot.listFiles().orEmpty()
+                                .filter { it.name.startsWith(".cdk_") }
+                            var idx = -1
+                            val staticRows = listOf(
+                                Triple("sfo_id", "PARAM.SFO", "application/octet-stream") to sfoDoc,
+                                Triple("sub_id", "SUB_PROTECTED", mode.cursorMime) to protectedSubDoc,
+                            )
+                            val dynRows = dynamicFiles.map { f ->
+                                Triple("dyn_${f.name}", f.name, "application/octet-stream") to DocumentFile.fromFile(f)
+                            }
+                            val allRows = staticRows + dynRows
+                            val cur = Proxy.newProxyInstance(
+                                Cursor::class.java.classLoader,
+                                arrayOf(Cursor::class.java),
+                            ) { _, m, a ->
+                                when (m.name) {
+                                    "moveToNext" -> (++idx) < allRows.size
+                                    "isNull" -> false
+                                    "getString" -> when (a[0] as Int) {
+                                        0 -> allRows[idx].first.first
+                                        1 -> allRows[idx].first.second
+                                        2 -> allRows[idx].first.third
+                                        else -> null
+                                    }
+                                    "getLong" -> 0L
+                                    "getInt" -> 0
+                                    "close" -> null
+                                    "isClosed" -> idx >= allRows.size
+                                    "getExtras" -> null
+                                    "getCount" -> allRows.size
+                                    "getPosition" -> idx
+                                    else -> when (m.returnType) {
+                                        java.lang.Boolean.TYPE -> false
+                                        java.lang.Integer.TYPE -> 0
+                                        java.lang.Long.TYPE -> 0L
+                                        else -> null
+                                    }
+                                }
+                            } as Cursor
+                            SaveToolsController.openSafChildrenIteratorFromCursor(
+                                cursor = cur,
+                                context = cCtx,
+                                buildChildUriString = { "content://saf.test/tree/root/document/$it" },
+                                resolveBackingDocument = { id -> allRows.first { it.first.first == id }.second },
+                            )
+                        } else {
+                            queryOpener(cCtx, tUri, d, sig, reg)
+                        }
+                    },
+                    stringResolver = { _, _ -> "localized" },
+                )
+                val replacementLocalFile = File(tmp.newFolder(), "SUB_PROTECTED").apply { writeText("new-file-payload") }
+                try {
+                    controller.writeLocalFileToSafDir(replacementLocalFile, rootDoc, "SUB_PROTECTED")
+                    fail("writeLocalFileToSafDir deveria abortar com IO_ERROR em ${mode.label}")
+                } catch (err: SaveKitException) {
+                    assertEquals(SaveErrorCode.IO_ERROR, err.code)
+                }
+                assertFalse("Diretório SUB_PROTECTED jamais pode ser deletado (${mode.label})", dirDeleteCalled.get())
+                assertFalse("Filho CRITICAL_SAVE.BIN jamais pode ser deletado (${mode.label})", childDeleteCalled.get())
+                assertTrue(realProtectedSubDir.isDirectory)
+                assertEquals("must-never-be-deleted", realCriticalChild.readText())
+                // Limpa eventuais .cdk_tmp_* criados antes da falha do alvo:
+                safRoot.listFiles().orEmpty().filter { it.name.startsWith(".cdk_") }.forEach { it.delete() }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun wave4cB401CancellationBetweenIoInspectionAndContinuationResumptionCleansUpStagingDir() = runBlocking {
+        val safBackingRoot = tmp.newFolder("w4c_b401_saf_root")
+        val standaloneSafSave = File(safBackingRoot, "BLES00555-STANDALONE").apply { mkdirs() }
+        File(standaloneSafSave, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00555-STANDALONE", copyProtected = false))
+        File(standaloneSafSave, "SAVEDATA.DAT").writeBytes(ByteArray(128) { (0x21 + it).toByte() })
+
+        val consoleFolderName = String(byteArrayOf(0x50, 0x53, 0x33), Charsets.US_ASCII)
+        val safLibRoot = tmp.newFolder("w4c_b401_saf_lib")
+        val libSaveDir = File(File(File(safLibRoot, consoleFolderName), "SAVEDATA").apply { mkdirs() }, "BLES00555-LIBSAVE").apply { mkdirs() }
+        File(libSaveDir, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00555-LIBSAVE", copyProtected = false))
+        File(libSaveDir, "SAVEDATA.DAT").writeBytes(ByteArray(128) { (0x41 + it).toByte() })
+
+        val filesDir = tmp.newFolder("w4c_b401_files")
+        val cacheDir = tmp.newFolder("w4c_b401_cache")
+        val outDir = tmp.newFolder("w4c_b401_out")
+        val journalDir = tmp.newFolder("w4c_b401_journal")
+        val testContext = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+        }
+
+        val safOpenCacheRoot = File(SaveToolsController.canonicalAppDir(cacheDir), "savetools/saf_open")
+        val armCancelOnResumption = AtomicBoolean(false)
+        val capturedStageBeforeResumption = AtomicReference<File?>(null)
+        val resumptionInterceptedLatch = AtomicReference(CountDownLatch(1))
+        val controllerRef = AtomicReference<SaveToolsController?>(null)
+
+        val interceptingScopeDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (armCancelOnResumption.get()) {
+                    val existingStages = safOpenCacheRoot.listFiles().orEmpty().filter { it.isDirectory }
+                    if (existingStages.isNotEmpty() && armCancelOnResumption.compareAndSet(true, false)) {
+                        val stage = existingStages.single()
+                        capturedStageBeforeResumption.set(stage)
+                        // Cancela a sessão exatamente ENTRE o término do bloco withContext(ioDispatcher)
+                        // e a execução da continuação da coroutine externa!
+                        controllerRef.get()?.endSession()
+                        resumptionInterceptedLatch.get().countDown()
+                    }
+                }
+                Dispatchers.Default.dispatch(context, block)
+            }
+        }
+
+        val safKeyDirect = "content://usb.simulated/tree/b401_direct"
+        val safKeyLib = "content://usb.simulated/tree/b401_lib"
+        val rawDocFieldCache = java.util.concurrent.ConcurrentHashMap<Class<*>, java.lang.reflect.Field>()
+        fun rawFileOf(doc: DocumentFile): File {
+            val f = rawDocFieldCache.computeIfAbsent(doc.javaClass) { cls ->
+                cls.getDeclaredField("mFile").apply { isAccessible = true }
+            }
+            return f.get(doc) as File
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + interceptingScopeDispatcher)
+        try {
+            val store = InMemoryPkgPreferencesStore()
+            store.updatePreferences { it.copy(defaultOutputDir = outDir.absolutePath) }
+            val controller = SaveToolsController(
+                context = testContext,
+                scope = scope,
+                preferencesStore = store,
+                storageAccessManager = StorageAccessManager(testContext),
+                consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                taskCoordinator = PkgTaskCoordinator(scope, store),
+                saveVault = InMemorySaveProfileVault(),
+                ioDispatcher = Dispatchers.IO,
+                journalDir = journalDir,
+                safTreeResolver = { _, _, key ->
+                    when (key) {
+                        safKeyDirect -> DocumentFile.fromFile(standaloneSafSave)
+                        safKeyLib -> DocumentFile.fromFile(safLibRoot)
+                        else -> null
+                    }
+                },
+                safDocInputOpener = { _, doc -> rawFileOf(doc).inputStream() },
+                safDocOutputOpener = { _, doc -> rawFileOf(doc).outputStream() },
+                stringResolver = { _, _ -> "localized" },
+            )
+            controllerRef.set(controller)
+
+            // 1) openSafTreeInternal cancelado na janela de retomada do withContext(ioDispatcher):
+            capturedStageBeforeResumption.set(null)
+            resumptionInterceptedLatch.set(CountDownLatch(1))
+            armCancelOnResumption.set(true)
+            controller.openSafTreeKeyForTest(safKeyDirect)
+            assertTrue(
+                "Deveria interceptar a retomada logo após criar o diretório de staging em openSafTreeInternal",
+                resumptionInterceptedLatch.get().await(5, TimeUnit.SECONDS),
+            )
+            val directStage = capturedStageBeforeResumption.get()
+            assertTrue("Diretório temporário saf_tree_* deveria ter sido criado", directStage != null)
+            withTimeout(5_000L) {
+                while (directStage!!.exists() || safOpenCacheRoot.listFiles().orEmpty().isNotEmpty()) {
+                    delay(15L)
+                }
+            }
+            assertFalse("Diretório saf_tree_* deve ser limpo após cancelamento na retomada", directStage!!.exists())
+            assertNull(controller.activeInspectionTempDirForTest())
+            assertNull(controller.session.value.openSave)
+
+            // 2) openLibrarySave (ramo SAF) cancelado na janela de retomada do withContext(ioDispatcher):
+            controller.openSaveLibrarySafKeyForTest(safKeyLib)
+            withTimeout(5_000L) {
+                while (!controller.session.value.library.isLoaded || controller.session.value.library.isScanning) {
+                    delay(15L)
+                }
+            }
+            val libItem = controller.session.value.library.items.single()
+            capturedStageBeforeResumption.set(null)
+            resumptionInterceptedLatch.set(CountDownLatch(1))
+            armCancelOnResumption.set(true)
+            controller.openLibrarySave(libItem)
+            assertTrue(
+                "Deveria interceptar a retomada logo após criar o diretório de staging em openLibrarySave",
+                resumptionInterceptedLatch.get().await(5, TimeUnit.SECONDS),
+            )
+            val libStage = capturedStageBeforeResumption.get()
+            assertTrue("Diretório temporário saf_lib_* deveria ter sido criado", libStage != null)
+            withTimeout(5_000L) {
+                while (libStage!!.exists() || safOpenCacheRoot.listFiles().orEmpty().isNotEmpty()) {
+                    delay(15L)
+                }
+            }
+            assertFalse("Diretório saf_lib_* deve ser limpo após cancelamento na retomada", libStage!!.exists())
+            assertTrue(safOpenCacheRoot.listFiles().orEmpty().isEmpty())
+            assertNull(controller.activeInspectionTempDirForTest())
+            assertNull(controller.session.value.openSave)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun wave4cB402AndR4M4SystemBackOnTab0EndsSessionAndFailingPreferencesStoreEmitsRecoverableError() = runBlocking {
+        // Verificação estrutural do BackHandler incondicional em SaveToolsHostScreen.kt:
+        val hostScreenSrc = projectRoot()
+            .resolve("app/src/withSaveTools/kotlin/dev/celldroid/kit/ui/screens/savetools/SaveToolsHostScreen.kt")
+            .readText()
+        assertTrue(
+            "SaveToolsHostScreen deve interceptar System Back na aba 0 via BackHandler(enabled = true, onBack = ::handleBackAction)",
+            hostScreenSrc.contains("BackHandler(enabled = true, onBack = ::handleBackAction)"),
+        )
+
+        val filesDir = tmp.newFolder("w4c_b402_files")
+        val cacheDir = tmp.newFolder("w4c_b402_cache")
+        val outDir = tmp.newFolder("w4c_b402_out")
+        val journalDir = tmp.newFolder("w4c_b402_journal")
+        val testContext = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+        }
+
+        val safStandaloneDir = tmp.newFolder("w4c_b402_standalone_saf")
+        File(safStandaloneDir, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00666-SAVE", copyProtected = false))
+        val safKey = "content://usb.simulated/tree/b402_standalone"
+
+        val localLibRoot = tmp.newFolder("w4c_r4m4_local_lib")
+        val localLibSave = File(File(localLibRoot, "SAVEDATA").apply { mkdirs() }, "BLES00666-LIB").apply { mkdirs() }
+        File(localLibSave, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00666-LIB", copyProtected = false))
+
+        val backingStore = InMemoryPkgPreferencesStore()
+        backingStore.updatePreferences { it.copy(defaultOutputDir = outDir.absolutePath) }
+        val failUpdateWithIo = AtomicBoolean(false)
+        val failUpdateWithCancel = AtomicBoolean(false)
+
+        val wrappedStore = object : PkgPreferencesStore by backingStore {
+            override suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
+                if (failUpdateWithCancel.get()) {
+                    throw CancellationException("Simulated cancellation during updatePreferences")
+                }
+                if (failUpdateWithIo.get()) {
+                    throw IOException("Disk full persisting preferences")
+                }
+                backingStore.updatePreferences(transform)
+            }
+        }
+
+        val uncaughtErrors = CopyOnWriteArrayList<Throwable>()
+        val handler = CoroutineExceptionHandler { _, throwable ->
+            uncaughtErrors += throwable
+        }
+        val rawFieldCache = java.util.concurrent.ConcurrentHashMap<Class<*>, java.lang.reflect.Field>()
+        fun rawFile(doc: DocumentFile): File {
+            val f = rawFieldCache.computeIfAbsent(doc.javaClass) { cls ->
+                cls.getDeclaredField("mFile").apply { isAccessible = true }
+            }
+            return f.get(doc) as File
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + handler)
+        try {
+            val controller = SaveToolsController(
+                context = testContext,
+                scope = scope,
+                preferencesStore = wrappedStore,
+                storageAccessManager = StorageAccessManager(testContext),
+                consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                taskCoordinator = PkgTaskCoordinator(scope, wrappedStore),
+                saveVault = InMemorySaveProfileVault(),
+                ioDispatcher = Dispatchers.IO,
+                journalDir = journalDir,
+                safTreeResolver = { _, _, key -> if (key == safKey) DocumentFile.fromFile(safStandaloneDir) else null },
+                safDocInputOpener = { _, doc -> rawFile(doc).inputStream() },
+                safDocOutputOpener = { _, doc -> rawFile(doc).outputStream() },
+                stringResolver = { _, _ -> "recoverable-error" },
+            )
+
+            val emittedEvents = CopyOnWriteArrayList<SaveToolsEvent>()
+            val collectJob = launch { controller.events.collect { emittedEvents += it } }
+            try {
+                // --- B4-02: System Back na aba 0 com save avulso aberto encerra sessão (igual ao botão Voltar do topo),
+                // preservando navegação temporária para telas auxiliares (Keys, Connect, Tasks)! ---
+                controller.openSafTreeKeyForTest(safKey)
+                withTimeout(5_000L) {
+                    while (controller.session.value.isInspecting || controller.session.value.openSave == null) {
+                        delay(15L)
+                    }
+                }
+                controller.setManualTitleKeyHex("00112233445566778899AABBCCDDEEFF")
+                val stagedTemp = controller.activeInspectionTempDirForTest()
+                assertTrue("Save SAF avulso deve manter staging ativo", stagedTemp != null && stagedTemp.isDirectory)
+                assertTrue(controller.session.value.hasManualTitleKey)
+                assertFalse(controller.session.value.library.isLoaded)
+
+                // 1) Navegação temporária para tela auxiliar (DisposableEffect.onDispose chama apenas clearManualTitleKey):
+                val genBeforeAuxNav = controller.currentSessionGenerationForTest()
+                controller.clearManualTitleKey()
+                assertFalse(controller.session.value.hasManualTitleKey)
+                assertTrue("Save aberto deve permanecer preservado em navegação auxiliar", controller.session.value.openSave != null)
+                assertTrue("Diretório temporário deve permanecer preservado em navegação auxiliar", stagedTemp!!.exists())
+                assertEquals(genBeforeAuxNav, controller.currentSessionGenerationForTest())
+
+                // 2) System Back fora da aba 0 apenas volta para a aba OPEN sem encerrar a sessão:
+                controller.selectTab(SaveToolsTab.EDIT)
+                var leftSaveTools = false
+                executeSaveToolsBackAction(
+                    hasKeysCtaDialog = false,
+                    hasPendingConfirmation = false,
+                    hasActivePicker = false,
+                    hasDeferredPermissionDialog = false,
+                    activeSubScreen = controller.session.value.activeSubScreen,
+                    currentPage = SaveToolsTab.EDIT.ordinal,
+                    hasOpenSave = controller.session.value.openSave != null,
+                    isLibraryLoaded = controller.session.value.library.isLoaded,
+                    onDismissKeysCtaDialog = {},
+                    onDismissOverwriteConfirmation = controller::dismissOverwriteConfirmation,
+                    onDismissActivePicker = {},
+                    onDismissDeferredPermissionDialog = {},
+                    onCloseSubScreen = controller::closeSubScreen,
+                    onSelectOpenTab = { controller.selectTab(SaveToolsTab.OPEN) },
+                    onCloseOpenSave = controller::closeOpenSave,
+                    onEndSessionAndLeave = {
+                        controller.endSession()
+                        leftSaveTools = true
+                    },
+                )
+                assertFalse(leftSaveTools)
+                assertEquals(SaveToolsTab.OPEN, controller.session.value.activeTab)
+                assertTrue(controller.session.value.openSave != null)
+
+                // 3) System Back na aba 0 com save avulso aberto (sem biblioteca) chama controller.endSession() e sai:
+                controller.setManualTitleKeyHex("FFEEDDCCBBAA99887766554433221100")
+                executeSaveToolsBackAction(
+                    hasKeysCtaDialog = false,
+                    hasPendingConfirmation = false,
+                    hasActivePicker = false,
+                    hasDeferredPermissionDialog = false,
+                    activeSubScreen = controller.session.value.activeSubScreen,
+                    currentPage = 0,
+                    hasOpenSave = controller.session.value.openSave != null,
+                    isLibraryLoaded = controller.session.value.library.isLoaded,
+                    onDismissKeysCtaDialog = {},
+                    onDismissOverwriteConfirmation = controller::dismissOverwriteConfirmation,
+                    onDismissActivePicker = {},
+                    onDismissDeferredPermissionDialog = {},
+                    onCloseSubScreen = controller::closeSubScreen,
+                    onSelectOpenTab = { controller.selectTab(SaveToolsTab.OPEN) },
+                    onCloseOpenSave = controller::closeOpenSave,
+                    onEndSessionAndLeave = {
+                        controller.endSession()
+                        leftSaveTools = true
+                    },
+                )
+                assertTrue("System Back na aba 0 deve acionar saída do Save Tools", leftSaveTools)
+                assertEquals(genBeforeAuxNav + 1L, controller.currentSessionGenerationForTest())
+                assertNull("openSave deve ser limpo por endSession()", controller.session.value.openSave)
+                assertFalse("Chave manual deve ser zerada por endSession()", controller.session.value.hasManualTitleKey)
+                assertNull("inspectionTempDir deve ser liberado por endSession()", controller.activeInspectionTempDirForTest())
+                assertFalse("Staging temporário deve ser removido do disco por endSession()", stagedTemp.exists())
+
+                // --- R4-M4: Falha em preferencesStore.updatePreferences emite erro recuperável sem derrubar coroutine! ---
+                emittedEvents.clear()
+                failUpdateWithIo.set(true)
+
+                // a) openSaveLibraryFolder persiste lastSaveLibraryUriOrPath com falha de IO -> carrega biblioteca + emite erro recuperável + zero crash!
+                controller.openSaveLibraryFolder(localLibRoot)
+                withTimeout(5_000L) {
+                    while (!controller.session.value.library.isLoaded || controller.session.value.library.isScanning) {
+                        delay(15L)
+                    }
+                }
+                assertEquals(1, controller.session.value.library.items.size)
+                withTimeout(5_000L) {
+                    while (emittedEvents.isEmpty()) delay(15L)
+                }
+                assertTrue(emittedEvents.any { it is SaveToolsEvent.ShowSnackbar })
+                assertTrue("Nenhuma exceção não tratada pode escapar para o CoroutineExceptionHandler", uncaughtErrors.isEmpty())
+
+                // b) clearSaveLibrary (~linha 1059) com falha de IO -> limpa estado da UI, emite erro recuperável e zero crash!
+                emittedEvents.clear()
+                controller.clearSaveLibrary()
+                assertFalse(controller.session.value.library.isLoaded)
+                withTimeout(5_000L) {
+                    while (emittedEvents.isEmpty()) delay(15L)
+                }
+                assertTrue(emittedEvents.any { it is SaveToolsEvent.ShowSnackbar })
+                assertTrue("clearSaveLibrary não pode causar uncaught exception", uncaughtErrors.isEmpty())
+
+                // c) CancellationException em updatePreferences deve ser relançada limpo (sem emitir erro falso nem uncaught crash):
+                failUpdateWithIo.set(false)
+                failUpdateWithCancel.set(true)
+                emittedEvents.clear()
+                controller.clearSaveLibrary()
+                delay(80L)
+                assertTrue("CancellationException não deve gerar snackbar de erro", emittedEvents.isEmpty())
+                assertTrue("CancellationException não deve escapar como uncaught exception", uncaughtErrors.isEmpty())
+            } finally {
+                collectJob.cancel()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun wave5cB1PersistPreferencesSafelyReturnsFalseAndEmitsPreferencesSaveFailedNeverGeneric() = runBlocking {
+        val filesDir = tmp.newFolder("w5c_b1_files")
+        val cacheDir = tmp.newFolder("w5c_b1_cache")
+        val outDir = tmp.newFolder("w5c_b1_out")
+        val journalDir = tmp.newFolder("w5c_b1_journal")
+        val testContext = object : ContextWrapper(null) {
+            override fun getFilesDir(): File = filesDir
+            override fun getCacheDir(): File = cacheDir
+        }
+
+        val backingStore = InMemoryPkgPreferencesStore()
+        backingStore.updatePreferences {
+            it.copy(
+                defaultOutputDir = outDir.absolutePath,
+                lastSaveLibraryUriOrPath = "dir:/prior/committed/root",
+            )
+        }
+        val failPrefsWithIo = AtomicBoolean(false)
+        val wrappedStore = object : PkgPreferencesStore by backingStore {
+            override suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
+                if (failPrefsWithIo.get()) {
+                    throw IOException("Simulated preferences disk full")
+                }
+                backingStore.updatePreferences(transform)
+            }
+            override suspend fun addRecentSavePath(path: String) {
+                if (failPrefsWithIo.get()) {
+                    throw IOException("Simulated addRecentSavePath IO failure")
+                }
+                backingStore.addRecentSavePath(path)
+            }
+            override suspend fun removeRecentSavePath(path: String) {
+                if (failPrefsWithIo.get()) {
+                    throw IOException("Simulated removeRecentSavePath IO failure")
+                }
+                backingStore.removeRecentSavePath(path)
+            }
+            override suspend fun clearRecentSavePaths() {
+                if (failPrefsWithIo.get()) {
+                    throw IOException("Simulated clearRecentSavePaths IO failure")
+                }
+                backingStore.clearRecentSavePaths()
+            }
+        }
+
+        val resolvedResIds = CopyOnWriteArrayList<Int>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val controller = SaveToolsController(
+                context = testContext,
+                scope = scope,
+                preferencesStore = wrappedStore,
+                storageAccessManager = StorageAccessManager(testContext),
+                consoleConnectionManager = ConsoleConnectionManager(context = null, scope = scope),
+                taskCoordinator = PkgTaskCoordinator(scope, wrappedStore),
+                saveVault = InMemorySaveProfileVault(),
+                ioDispatcher = Dispatchers.IO,
+                journalDir = journalDir,
+                stringResolver = { resId, _ ->
+                    resolvedResIds += resId
+                    when (resId) {
+                        R.string.preferences_save_failed -> "PREFS_SAVE_FAILED"
+                        R.string.save_err_generic -> "SAVE_ERR_GENERIC"
+                        else -> "OTHER_$resId"
+                    }
+                },
+            )
+
+            val emittedSnackbars = CopyOnWriteArrayList<String>()
+            val collectJob = launch {
+                controller.events.collect { ev ->
+                    if (ev is SaveToolsEvent.ShowSnackbar) {
+                        emittedSnackbars += ev.message
+                    }
+                }
+            }
+            try {
+                // 1) Sucesso direto em persistPreferencesSafely retorna true sem emitir erro.
+                assertTrue(controller.persistPreferencesSafelyForTest { })
+                delay(30L)
+                assertTrue(emittedSnackbars.isEmpty())
+
+                // 2) IOException direto em persistPreferencesSafely retorna false e emite R.string.preferences_save_failed (jamais save_err_generic!).
+                resolvedResIds.clear()
+                emittedSnackbars.clear()
+                val okOnIo = controller.persistPreferencesSafelyForTest {
+                    throw IOException("Disk full")
+                }
+                assertFalse("persistPreferencesSafely deve retornar false em IOException", okOnIo)
+                withTimeout(3_000L) {
+                    while (emittedSnackbars.isEmpty()) delay(15L)
+                }
+                assertEquals(listOf("PREFS_SAVE_FAILED"), emittedSnackbars.toList())
+                assertTrue(R.string.preferences_save_failed in resolvedResIds)
+                assertFalse("Jamais pode usar R.string.save_err_generic", R.string.save_err_generic in resolvedResIds)
+
+                // 3) CancellationException continua sendo relançada sem emitir snackbar.
+                resolvedResIds.clear()
+                emittedSnackbars.clear()
+                try {
+                    controller.persistPreferencesSafelyForTest {
+                        throw CancellationException("Cancelled")
+                    }
+                    fail("Esperava CancellationException")
+                } catch (_: CancellationException) {
+                    // Esperado.
+                }
+                delay(30L)
+                assertTrue(emittedSnackbars.isEmpty())
+                assertFalse(R.string.save_err_generic in resolvedResIds)
+
+                // 4) Call sites reais sob falha de IO (openRecentSavePath ausente + openSaveLibraryFolder + clearRecentSaves):
+                failPrefsWithIo.set(true)
+                resolvedResIds.clear()
+                emittedSnackbars.clear()
+
+                val missingFile = File(tmp.root, "non_existent_recent_save_9999.bin")
+                controller.openRecentSavePath(missingFile.absolutePath)
+                withTimeout(3_000L) {
+                    while (emittedSnackbars.isEmpty()) delay(15L)
+                }
+                delay(40L)
+                assertEquals(
+                    "openRecentSavePath ausente com falha em removeRecentSavePath deve emitir apenas preferences_save_failed (sem save_err_generic duplicado)",
+                    listOf("PREFS_SAVE_FAILED"),
+                    emittedSnackbars.toList(),
+                )
+                assertFalse(R.string.save_err_generic in resolvedResIds)
+
+                val localLibRoot = tmp.newFolder("w5c_b1_lib")
+                val localLibSave = File(File(localLibRoot, "SAVEDATA").apply { mkdirs() }, "BLES00505-LIB").apply { mkdirs() }
+                File(localLibSave, "PARAM.SFO").writeBytes(buildMinimalConsoleSfo("BLES00505-LIB", copyProtected = false))
+
+                resolvedResIds.clear()
+                emittedSnackbars.clear()
+                controller.openSaveLibraryFolder(localLibRoot)
+                withTimeout(5_000L) {
+                    while (!controller.session.value.library.isLoaded || controller.session.value.library.isScanning) {
+                        delay(15L)
+                    }
+                }
+                withTimeout(3_000L) {
+                    while (emittedSnackbars.isEmpty()) delay(15L)
+                }
+                assertEquals(1, controller.session.value.library.items.size)
+                assertEquals("dir:/prior/committed/root", backingStore.preferences.value.lastSaveLibraryUriOrPath)
+                assertEquals(listOf("PREFS_SAVE_FAILED"), emittedSnackbars.toList())
+                assertTrue(R.string.preferences_save_failed in resolvedResIds)
+                assertFalse(R.string.save_err_generic in resolvedResIds)
+            } finally {
+                collectJob.cancel()
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun buildMinimalConsoleSfo(dirName: String, copyProtected: Boolean): ByteArray {
+        data class Entry(val key: String, val fmt: Int, val len: Int, val cap: Int, val data: ByteArray)
+        fun utf8(k: String, v: String, cap: Int): Entry {
+            val raw = ByteArray(cap)
+            val b = v.encodeToByteArray()
+            b.copyInto(raw, 0)
+            return Entry(k, 0x0204, b.size + 1, cap, raw)
+        }
+        fun u32(k: String, v: Int): Entry {
+            val raw = ByteBuffer.allocate(4).order(LITTLE_ENDIAN).putInt(v).array()
+            return Entry(k, 0x0404, 4, 4, raw)
+        }
+        val params = ByteArray(1024).also { ByteBuffer.wrap(it).order(LITTLE_ENDIAN).putInt(0x18, 1) }
+        val entries = listOf(
+            Entry("ACCOUNT_ID", 0x0004, 16, 16, ByteArray(16)),
+            u32("ATTRIBUTE", if (copyProtected) 1 else 0),
+            utf8("CATEGORY", "SD", 4),
+            utf8("DETAIL", "Detail", 32),
+            Entry("PARAMS", 0x0004, 1024, 1024, params),
+            utf8("SAVEDATA_DIRECTORY", dirName, 64),
+            utf8("SUB_TITLE", "Sub", 32),
+            utf8("TITLE", "Test Title", 64),
+        )
+        val kt = ByteArrayOutputStream()
+        val kOff = IntArray(entries.size)
+        entries.forEachIndexed { i, e ->
+            kOff[i] = kt.size()
+            kt.write((e.key + "\u0000").toByteArray(Charsets.US_ASCII))
+        }
+        while (kt.size() % 4 != 0) kt.write(0)
+        val kb = kt.toByteArray()
+        val ks = 20 + entries.size * 16
+        val ds = ks + kb.size
+        val out = ByteArray(ds + entries.sumOf { it.cap })
+        val buf = ByteBuffer.wrap(out).order(LITTLE_ENDIAN)
+        buf.putInt(0, 0x46535000)
+        buf.putInt(4, 0x00000101)
+        buf.putInt(8, ks)
+        buf.putInt(12, ds)
+        buf.putInt(16, entries.size)
+        kb.copyInto(out, ks)
+        var rel = 0
+        entries.forEachIndexed { i, e ->
+            val p = 20 + i * 16
+            buf.putShort(p, kOff[i].toShort())
+            buf.putShort(p + 2, e.fmt.toShort())
+            buf.putInt(p + 4, e.len)
+            buf.putInt(p + 8, e.cap)
+            buf.putInt(p + 12, rel)
+            e.data.copyInto(out, ds + rel)
+            rel += e.cap
+        }
+        return out
     }
 }

@@ -1,10 +1,15 @@
 package dev.celldroid.kit.ui.screens.savetools
 
 import android.content.Context
+import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.CancellationSignal
+import android.os.OperationCanceledException
+import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import dev.celldroid.core.crypto.ZeroingByteAccumulator
 import dev.celldroid.core.net.ConsoleWebmanClient
 import dev.celldroid.core.service.TaskCancelledException
 import dev.celldroid.core.service.TaskStage
@@ -16,7 +21,9 @@ import dev.celldroid.kit.model.ConsoleProfile
 import dev.celldroid.kit.model.formatByteSize
 import dev.celldroid.kit.net.ConsoleFtpClient
 import dev.celldroid.kit.net.ConsoleFtpException
+import dev.celldroid.kit.net.ConsoleRemoteUser
 import dev.celldroid.kit.net.FtpErrorCode
+import dev.celldroid.kit.net.FtpRemoteEntry
 import dev.celldroid.kit.net.FtpRestoreItem
 import dev.celldroid.kit.net.FtpRestorePhase
 import dev.celldroid.kit.net.FtpTargetConfig
@@ -77,9 +84,12 @@ import dev.celldroid.save.ValueScanQuery
 import dev.celldroid.save.ValueScanSession
 import dev.celldroid.save.ValueScanType
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -96,13 +106,21 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -137,9 +155,37 @@ class SaveToolsController(
     val taskCoordinator: PkgTaskCoordinator,
     val saveVault: SaveProfileVault,
     private val ftpClient: ConsoleFtpClient = ConsoleFtpClient(),
+    private val ftpPortOverride: Int? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val journalDir: File = File(canonicalAppDir(context.filesDir), "savetools/transactions"),
     private val httpGetTransport: (suspend (console: ConsoleProfile, pathAndQuery: String) -> Pair<Int, String>)? = null,
+    private val safTreeResolver: (Context, Uri?, String) -> DocumentFile? = { ctx, uri, _ ->
+        uri?.let { DocumentFile.fromTreeUri(ctx, it) }
+    },
+    private val safDocInputOpener: (Context, DocumentFile) -> InputStream? = { ctx, doc ->
+        ctx.contentResolver.openInputStream(doc.uri)
+    },
+    private val safDocOutputOpener: (Context, DocumentFile) -> OutputStream? = { ctx, doc ->
+        ctx.contentResolver.openOutputStream(doc.uri, "wt")
+    },
+    private val safFileCreator: (DocumentFile, String, String) -> DocumentFile? = { dir, mime, name ->
+        dir.createFile(mime, name)
+    },
+    private val stringResolver: (Int, Array<out Any>) -> String = { resId, args ->
+        resolveAndroidStringSafe(context, resId, args)
+    },
+    private val pngThumbnailDecoder: (ByteArray, Int) -> Bitmap? = ::decodeLibraryThumbnailFromBytesDefault,
+    private val safDocRenamer: (DocumentFile, String) -> Boolean = { doc, newName ->
+        doc.renameTo(newName)
+    },
+    private val safChildrenQueryOpener: (
+        context: Context,
+        treeUri: Uri?,
+        dir: DocumentFile,
+        cancellationSignal: CancellationSignal?,
+        registerCancelCallback: ((() -> Unit) -> Unit),
+    ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+    private val safDocDeleter: (DocumentFile) -> Boolean = { it.delete() },
 ) {
     private val _session = MutableStateFlow(SaveToolsSessionState())
     val session: StateFlow<SaveToolsSessionState> = _session.asStateFlow()
@@ -159,13 +205,68 @@ class SaveToolsController(
         SaveTransactionJournal(journalDir)
     }
 
+    private val sessionGeneration = AtomicLong(0L)
     private val inspectGeneration = AtomicLong(0L)
+    private val libraryScanGeneration = AtomicLong(0L)
     private val remoteGeneration = AtomicLong(0L)
     private val scanGeneration = AtomicLong(0L)
+
+    internal fun currentSessionGenerationForTest(): Long = sessionGeneration.get()
     private val confirmationSeq = AtomicLong(1L)
     private var inspectJob: Job? = null
+    @Volatile
+    private var libraryScanJob: Job? = null
     private var remoteJob: Job? = null
     private var scanJob: Job? = null
+    private val activeSafCancelHooksByJob = ConcurrentHashMap<Job, CopyOnWriteArrayList<() -> Unit>>()
+
+    private fun cancelJobWithSafHooks(job: Job?) {
+        if (job == null) return
+        invokeSafHooksForJobTree(job)
+        job.cancel()
+        invokeSafHooksForJobTree(job)
+    }
+
+    private fun invokeSafHooksForJobTree(root: Job) {
+        val visited = HashSet<Job>()
+        val queue = ArrayDeque<Job>()
+        if (visited.add(root)) queue.addLast(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            activeSafCancelHooksByJob[current]?.forEach { hook ->
+                runCatching { hook() }
+            }
+            for (child in current.children) {
+                if (visited.add(child)) {
+                    queue.addLast(child)
+                }
+            }
+        }
+    }
+
+    private fun isJobInSubtree(root: Job, target: Job): Boolean {
+        if (root === target) return true
+        val visited = HashSet<Job>()
+        val queue = ArrayDeque<Job>()
+        visited.add(root)
+        queue.addLast(root)
+        while (queue.isNotEmpty()) {
+            val current = queue.removeFirst()
+            for (child in current.children) {
+                if (child === target) return true
+                if (visited.add(child)) {
+                    queue.addLast(child)
+                }
+            }
+        }
+        return false
+    }
+
+    private val libraryThumbLock = Any()
+    private val libraryThumbnailCache = object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Bitmap>?): Boolean =
+            size > MAX_LIBRARY_THUMBNAIL_CACHE_ENTRIES
+    }
 
     private val hexMutex = Mutex()
     private var activeHexBuffer: PagedHexBuffer? = null
@@ -177,11 +278,41 @@ class SaveToolsController(
     private val manualKeyLock = Any()
     private var manualTitleKeyChars: CharArray? = null
 
+    private val inspectionTempLock = Any()
+    private var inspectionTempDir: File? = null
+
+    internal fun activeInspectionTempDirForTest(): File? = synchronized(inspectionTempLock) {
+        inspectionTempDir
+    }
+
+    private fun replaceInspectionTempDir(newTempDir: File?) {
+        val toDelete: File? = synchronized(inspectionTempLock) {
+            val prev = inspectionTempDir
+            inspectionTempDir = newTempDir
+            if (prev != null &&
+                (newTempDir == null || normalizeTrustedStoragePrefix(prev).path != normalizeTrustedStoragePrefix(newTempDir).path)
+            ) {
+                prev
+            } else {
+                null
+            }
+        }
+        if (toDelete != null) {
+            deleteTreeQuietly(toDelete.toPath())
+        }
+    }
+
     // Limita requisições HTTP ao servidor do Console (MAX_WWW_THREADS = 8).
     private val consoleHttpSemaphore = Semaphore(2)
 
     init {
         refreshBackupsAndTransactions()
+        scope.launch {
+            saveVault.statusFlow.collect {
+                recomputeLibraryKeyStatuses()
+            }
+        }
+        restorePersistedSaveLibraryOnInit()
     }
 
     override fun toString(): String =
@@ -215,9 +346,17 @@ class SaveToolsController(
     fun endSession() {
         clearManualTitleKey()
         inspectJob?.cancel()
+        inspectJob = null
+        cancelJobWithSafHooks(libraryScanJob)
+        libraryScanJob = null
         remoteJob?.cancel()
+        remoteJob = null
+        sessionGeneration.incrementAndGet()
         inspectGeneration.incrementAndGet()
+        libraryScanGeneration.incrementAndGet()
         remoteGeneration.incrementAndGet()
+        replaceInspectionTempDir(null)
+        clearLibraryThumbnailCache()
         resetValueScannerSessionOnly()
         scope.launch(ioDispatcher) {
             hexMutex.withLock {
@@ -229,7 +368,10 @@ class SaveToolsController(
             it.copy(
                 activeSubScreen = SaveSubScreen.NONE,
                 isInspecting = false,
+                openSave = null,
                 pendingConfirmation = null,
+                isLoadingRemote = false,
+                library = it.library.copy(isScanning = false),
             )
         }
     }
@@ -344,6 +486,19 @@ class SaveToolsController(
         val pending = _session.value.pendingConfirmation ?: return
         _session.update { it.copy(pendingConfirmation = null) }
         runOperation {
+            if (pending.expectedLibraryRootKey != null || pending.expectedLibraryScanGeneration != null) {
+                val lib = _session.value.library
+                val activeRootKey = currentCommittedLibraryRootKey(lib)
+                if (!lib.isLoaded ||
+                    lib.isScanning ||
+                    activeRootKey.isNullOrEmpty() ||
+                    activeRootKey != pending.expectedLibraryRootKey ||
+                    lib.committedScanGeneration <= 0L ||
+                    lib.committedScanGeneration != pending.expectedLibraryScanGeneration
+                ) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+            }
             pending.onConfirm()
         }
     }
@@ -352,6 +507,9 @@ class SaveToolsController(
         targetLabel: String,
         operationLabel: String,
         isRemoteFtp: Boolean = false,
+        expectedLibraryRootKey: String? = null,
+        expectedLibraryScanGeneration: Long? = null,
+        usbExportTargetIdentity: String? = null,
         block: suspend () -> Unit,
     ) {
         _session.update {
@@ -361,6 +519,9 @@ class SaveToolsController(
                     targetLabel = sanitizeInternalStoragePaths(targetLabel),
                     operationLabel = sanitizeInternalStoragePaths(operationLabel),
                     isRemoteFtp = isRemoteFtp,
+                    expectedLibraryRootKey = expectedLibraryRootKey,
+                    expectedLibraryScanGeneration = expectedLibraryScanGeneration,
+                    usbExportTargetIdentity = usbExportTargetIdentity,
                     onConfirm = block,
                 ),
             )
@@ -416,15 +577,96 @@ class SaveToolsController(
         _session.update { it.copy(selectedRemoteCategory = category) }
     }
 
-    /** Função #1: Abre pasta local de dado salvo (Console / Portátil). */
+    /** Função #1: Abre pasta local de dado salvo (ou detecta automaticamente raiz de biblioteca). */
     fun openLocalSaveFolder(
         dir: File,
         recordRecent: Boolean = true,
         preserveManualKeyIfSameDir: Boolean = false,
     ) {
         val cleanDir = normalizeTrustedStoragePrefix(dir)
+        val priorOpen = _session.value.openSave
         val sameOpenDir = preserveManualKeyIfSameDir &&
-            _session.value.openSave?.workingDir?.let(::normalizeTrustedStoragePrefix)?.absolutePath == cleanDir.absolutePath
+            priorOpen?.workingDir?.let(::normalizeTrustedStoragePrefix)?.path == cleanDir.path
+        val retainedIsTemp = sameOpenDir && priorOpen?.isTemporaryStaging == true
+        val retainedTempDir = if (retainedIsTemp) {
+            synchronized(inspectionTempLock) { inspectionTempDir }
+        } else {
+            null
+        }
+        val retainedOrigFolder = if (sameOpenDir) priorOpen?.originalSourceFolderName else null
+        val retainedSourceLabel = if (sameOpenDir) priorOpen?.sourcePathLabel else null
+        if (!sameOpenDir) {
+            clearManualTitleKey()
+        }
+        inspectJob?.cancel()
+        val gen = inspectGeneration.incrementAndGet()
+        _session.update { it.copy(isInspecting = true) }
+        inspectJob = scope.launch {
+            var delegateToLibrary = false
+            try {
+                val inspected = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
+                    val autoLibrary = if (retainedIsTemp) {
+                        false
+                    } else {
+                        runCatchingCancellable {
+                            !hasDirectParamSfoLocal(cleanDir) && isLocalSaveLibraryCandidate(cleanDir)
+                        }.getOrDefault(false)
+                    }
+                    if (autoLibrary) {
+                        return@withContext null
+                    }
+                    inspectDirectoryInternal(
+                        dir = cleanDir,
+                        sourceLabel = retainedSourceLabel ?: displayPathForUi(cleanDir),
+                        isTempStaging = retainedIsTemp,
+                        originalSourceFolderName = retainedOrigFolder ?: validateOriginalSourceSegmentOrNull(cleanDir.name),
+                    )
+                }
+                if (inspectGeneration.get() == gen) {
+                    if (inspected == null) {
+                        delegateToLibrary = true
+                    } else if (applyInspectedSave(inspected, ownedTempDir = retainedTempDir, expectedGeneration = gen)) {
+                        if (recordRecent && !retainedIsTemp) {
+                            persistPreferencesSafely {
+                                preferencesStore.addRecentSavePath(cleanDir.absolutePath)
+                            }
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (inspectGeneration.get() == gen) {
+                    emitError(t)
+                }
+            } finally {
+                if (inspectGeneration.get() == gen) {
+                    _session.update { it.copy(isInspecting = false) }
+                }
+            }
+            if (delegateToLibrary && inspectGeneration.get() == gen) {
+                openSaveLibraryFolder(cleanDir)
+            }
+        }
+    }
+
+    private fun openSingleLocalSaveFolderInternal(
+        cleanDir: File,
+        recordRecent: Boolean,
+        preserveManualKeyIfSameDir: Boolean,
+    ) {
+        val priorOpen = _session.value.openSave
+        val sameOpenDir = preserveManualKeyIfSameDir &&
+            priorOpen?.workingDir?.let(::normalizeTrustedStoragePrefix)?.path == cleanDir.path
+        val retainedIsTemp = sameOpenDir && priorOpen?.isTemporaryStaging == true
+        val retainedTempDir = if (retainedIsTemp) {
+            synchronized(inspectionTempLock) { inspectionTempDir }
+        } else {
+            null
+        }
+        val retainedOrigFolder = if (sameOpenDir) priorOpen?.originalSourceFolderName else null
+        val retainedSourceLabel = if (sameOpenDir) priorOpen?.sourcePathLabel else null
         if (!sameOpenDir) {
             clearManualTitleKey()
         }
@@ -434,16 +676,21 @@ class SaveToolsController(
         inspectJob = scope.launch {
             try {
                 val inspected = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
                     inspectDirectoryInternal(
                         dir = cleanDir,
-                        sourceLabel = displayPathForUi(cleanDir),
-                        isTempStaging = false,
+                        sourceLabel = retainedSourceLabel ?: displayPathForUi(cleanDir),
+                        isTempStaging = retainedIsTemp,
+                        originalSourceFolderName = retainedOrigFolder ?: validateOriginalSourceSegmentOrNull(cleanDir.name),
                     )
                 }
                 if (inspectGeneration.get() == gen) {
-                    applyInspectedSave(inspected)
-                    if (recordRecent) {
-                        preferencesStore.addRecentSavePath(cleanDir.absolutePath)
+                    if (applyInspectedSave(inspected, ownedTempDir = retainedTempDir, expectedGeneration = gen)) {
+                        if (recordRecent && !retainedIsTemp) {
+                            persistPreferencesSafely {
+                                preferencesStore.addRecentSavePath(cleanDir.absolutePath)
+                            }
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -463,18 +710,7 @@ class SaveToolsController(
     /** Função #1: Abre arquivo local (ZIP de backup, PARAM.SFO, PSV, VMP, VME, MCR, VM2, PSU, patch). */
     fun openLocalSaveFile(file: File, recordRecent: Boolean = true) {
         val cleanFile = normalizeTrustedStoragePrefix(file)
-        if (cleanFile.isDirectory) {
-            openLocalSaveFolder(cleanFile, recordRecent)
-            return
-        }
         val lowerName = cleanFile.name.lowercase(Locale.ROOT)
-        if (lowerName == "param.sfo" || lowerName == "param.pfd") {
-            val parent = cleanFile.parentFile?.let(::normalizeTrustedStoragePrefix)
-            if (parent != null && parent.isDirectory) {
-                openLocalSaveFolder(parent, recordRecent)
-                return
-            }
-        }
         if (lowerName.endsWith(".savepatch") || lowerName.endsWith(".bsdpatch")) {
             importSavePatchFile(cleanFile)
             selectTab(SaveToolsTab.EDIT)
@@ -486,15 +722,31 @@ class SaveToolsController(
         val gen = inspectGeneration.incrementAndGet()
         _session.update { it.copy(isInspecting = true) }
         inspectJob = scope.launch {
+            var redirectFolder: File? = null
             try {
                 val inspected = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
+                    if (cleanFile.isDirectory) {
+                        redirectFolder = cleanFile
+                        return@withContext null
+                    }
+                    if (lowerName == "param.sfo" || lowerName == "param.pfd") {
+                        val parent = cleanFile.parentFile?.let(::normalizeTrustedStoragePrefix)
+                        if (parent != null && parent.isDirectory) {
+                            redirectFolder = parent
+                            return@withContext null
+                        }
+                    }
                     inspectSingleFileInternal(cleanFile, displayPathForUi(cleanFile))
                 }
-                if (inspectGeneration.get() == gen) {
-                    applyInspectedSave(inspected)
-                    routeCardOrContainerIfApplicable(cleanFile, inspected.formatKind)
-                    if (recordRecent) {
-                        preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+                if (inspectGeneration.get() == gen && inspected != null) {
+                    if (applyInspectedSave(inspected, expectedGeneration = gen)) {
+                        routeCardOrContainerIfApplicable(cleanFile, inspected.formatKind)
+                        if (recordRecent) {
+                            persistPreferencesSafely {
+                                preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+                            }
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -508,45 +760,113 @@ class SaveToolsController(
                     _session.update { it.copy(isInspecting = false) }
                 }
             }
+            val folder = redirectFolder
+            if (folder != null && inspectGeneration.get() == gen) {
+                openLocalSaveFolder(folder, recordRecent)
+            }
         }
     }
 
-    /** Função #1: Abre pasta via SAF / USB OTG copiando de forma segura para staging local. */
+    /** Função #1: Abre pasta via SAF / USB OTG (detecta biblioteca sem copiar tudo ou faz staging de save único). */
     fun openSafTree(treeUri: Uri) {
+        openSafTreeInternal(treeUri = treeUri, safKey = treeUri.toString())
+    }
+
+    internal fun openSafTreeKeyForTest(safKey: String) {
+        openSafTreeInternal(treeUri = null, safKey = safKey.trim())
+    }
+
+    private fun openSafTreeInternal(treeUri: Uri?, safKey: String) {
         clearManualTitleKey()
         inspectJob?.cancel()
         val gen = inspectGeneration.incrementAndGet()
         _session.update { it.copy(isInspecting = true) }
         inspectJob = scope.launch {
+            var delegatedToLibrary = false
+            val createdStageRoot = AtomicReference<File?>(null)
             try {
-                val inspected = withContext(ioDispatcher) {
-                    val docTree = DocumentFile.fromTreeUri(context, treeUri)
+                val stagedPair = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
+                    val docTree = resolveSafTree(treeUri, safKey)
                         ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-                    val folderName = sanitizeFileStem(docTree.name ?: "SAF_SAVE")
+                    if (!hasDirectParamSfoSaf(docTree, treeUri = treeUri) &&
+                        isSafSaveLibraryCandidate(docTree, treeUri = treeUri)
+                    ) {
+                        return@withContext null
+                    }
+                    val rawTreeName = docTree.name
+                    val validatedOrigFolder = validateOriginalSourceSegmentOrNull(rawTreeName)
+                    val folderName = sanitizeFileStem(rawTreeName ?: "SAF_SAVE")
                     val stageParent = Files.createTempDirectory(workStagingRoot("saf_open").toPath(), "saf_tree_").toFile()
-                    val stagedDir = File(stageParent, folderName).apply { mkdirs() }
-                    copyDocumentTreeToDirBounded(
-                        tree = docTree,
-                        destDir = stagedDir,
-                        maxDepth = MAX_SAVE_TREE_DEPTH,
-                        maxTotalBytes = 128L * 1024L * 1024L,
-                    )
-                    inspectDirectoryInternal(
-                        dir = stagedDir,
-                        sourceLabel = docTree.name ?: treeUri.toString(),
-                        isTempStaging = true,
-                    )
+                    createdStageRoot.set(stageParent)
+                    var innerOk = false
+                    try {
+                        val stagedDir = File(stageParent, folderName).apply { mkdirs() }
+                        val safSourceInv = computeSafDirectoryInventory(
+                            safDir = docTree,
+                            maxDepth = MAX_SAVE_TREE_DEPTH,
+                            treeUri = treeUri,
+                        )
+                        val safSourceDirs = collectSafDirectoryRelPaths(
+                            safDir = docTree,
+                            maxDepth = MAX_SAVE_TREE_DEPTH,
+                            treeUri = treeUri,
+                        )
+                        copyDocumentTreeToDirBounded(
+                            tree = docTree,
+                            destDir = stagedDir,
+                            maxDepth = MAX_SAVE_TREE_DEPTH,
+                            maxTotalBytes = 128L * 1024L * 1024L,
+                            treeUri = treeUri,
+                        )
+                        verifyExactSafInventory(safSourceInv, computeDirectoryInventory(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH))
+                        if (safSourceDirs != collectDirectoryRelPathsOnDisk(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH)) {
+                            throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                        }
+                        val ui = inspectDirectoryInternal(
+                            dir = stagedDir,
+                            sourceLabel = rawTreeName ?: safKey,
+                            isTempStaging = true,
+                            originalSourceFolderName = validatedOrigFolder,
+                        )
+                        innerOk = true
+                        stageParent to ui
+                    } finally {
+                        if (!innerOk) {
+                            createdStageRoot.compareAndSet(stageParent, null)
+                            deleteTreeQuietly(stageParent.toPath())
+                        }
+                    }
                 }
-                if (inspectGeneration.get() == gen) {
-                    applyInspectedSave(inspected)
+                if (stagedPair == null) {
+                    if (inspectGeneration.get() == gen) {
+                        delegatedToLibrary = true
+                    }
+                } else if (inspectGeneration.get() == gen) {
+                    if (applyInspectedSave(stagedPair.second, ownedTempDir = stagedPair.first, expectedGeneration = gen)) {
+                        createdStageRoot.set(null)
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 if (inspectGeneration.get() == gen) emitError(t)
             } finally {
+                val orphanStage = createdStageRoot.getAndSet(null)
+                if (orphanStage != null) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(orphanStage.toPath())
+                    }
+                }
                 if (inspectGeneration.get() == gen) {
                     _session.update { it.copy(isInspecting = false) }
+                }
+            }
+            if (delegatedToLibrary && inspectGeneration.get() == gen) {
+                if (treeUri != null) {
+                    openSaveLibrarySafTree(treeUri)
+                } else {
+                    openSaveLibrarySafKeyForTest(safKey)
                 }
             }
         }
@@ -564,23 +884,85 @@ class SaveToolsController(
         val gen = inspectGeneration.incrementAndGet()
         _session.update { it.copy(isInspecting = true) }
         inspectJob = scope.launch {
+            val createdStageRoot = AtomicReference<File?>(null)
             try {
-                val stagedFile = withContext(ioDispatcher) {
+                val validatedOrigFile = validateOriginalSourceSegmentOrNull(displayName)
+                val lowerDisplay = displayName.trim().lowercase(Locale.ROOT)
+                val isPatchDoc = lowerDisplay.endsWith(".savepatch") || lowerDisplay.endsWith(".bsdpatch")
+                val stagedResult = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
                     val cleanName = sanitizeFileName(displayName.ifBlank { "save_input.bin" })
                     val stageDir = Files.createTempDirectory(workStagingRoot("saf_doc").toPath(), "saf_doc_").toFile()
-                    val out = File(stageDir, cleanName)
-                    copyUriToFileBounded(docUri, out, maxBytes = 96L * 1024L * 1024L)
-                    out
+                    createdStageRoot.set(stageDir)
+                    var innerOk = false
+                    try {
+                        val out = File(stageDir, cleanName)
+                        copyUriToFileBounded(docUri, out, maxBytes = 96L * 1024L * 1024L)
+                        if (isPatchDoc) {
+                            val parsed = SavePatchEngine.parse(readRegularFileBytesBounded(out, MAX_PATCH_FILE_BYTES))
+                            innerOk = true
+                            Triple(stageDir, out, null to parsed)
+                        } else {
+                            val ui = inspectSingleFileInternal(
+                                file = out,
+                                sourceLabel = displayName.ifBlank { out.name },
+                                isTempStaging = true,
+                                originalSourceFileName = validatedOrigFile,
+                            )
+                            innerOk = true
+                            Triple(stageDir, out, ui to null)
+                        }
+                    } finally {
+                        if (!innerOk) {
+                            createdStageRoot.compareAndSet(stageDir, null)
+                            deleteTreeQuietly(stageDir.toPath())
+                        }
+                    }
                 }
+                val stageDir = stagedResult.first
+                val stagedFile = stagedResult.second
+                val (inspectedUi, parsedPatch) = stagedResult.third
                 if (inspectGeneration.get() == gen) {
-                    openLocalSaveFile(stagedFile, recordRecent = false)
+                    if (parsedPatch != null) {
+                        val defaultSelected = parsedPatch.entries
+                            .filter { it.required && it.unsupportedReason == null }
+                            .mapTo(LinkedHashSet()) { it.name }
+                        val defaultChoices = parsedPatch.options.mapNotNull { (tag, opts) ->
+                            opts.firstOrNull()?.hex?.let { tag to it }
+                        }.toMap()
+                        _session.update {
+                            it.copy(
+                                loadedPatchFile = null,
+                                loadedPatch = parsedPatch,
+                                selectedPatchNames = defaultSelected,
+                                selectedPatchChoices = defaultChoices,
+                                patchDryRunResult = null,
+                            )
+                        }
+                        selectTab(SaveToolsTab.EDIT)
+                        emitSnackbar(str(R.string.save_msg_done, displayName.ifBlank { stagedFile.name }))
+                    } else if (inspectedUi != null) {
+                        if (applyInspectedSave(inspectedUi, ownedTempDir = stageDir, expectedGeneration = gen)) {
+                            createdStageRoot.set(null)
+                            routeCardOrContainerIfApplicable(stagedFile, inspectedUi.formatKind)
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 if (inspectGeneration.get() == gen) {
-                    _session.update { it.copy(isInspecting = false) }
                     emitError(t)
+                }
+            } finally {
+                val orphanStage = createdStageRoot.getAndSet(null)
+                if (orphanStage != null) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(orphanStage.toPath())
+                    }
+                }
+                if (inspectGeneration.get() == gen) {
+                    _session.update { it.copy(isInspecting = false) }
                 }
             }
         }
@@ -588,26 +970,53 @@ class SaveToolsController(
 
     fun openRecentSavePath(rawPath: String) {
         val f = normalizeTrustedStoragePrefix(File(rawPath))
-        if (!f.exists()) {
-            scope.launch { preferencesStore.removeRecentSavePath(rawPath) }
-            emitSnackbar(str(R.string.save_err_generic))
-            return
+        scope.launch {
+            val kind = withContext(ioDispatcher) {
+                currentCoroutineContext().ensureActive()
+                when {
+                    !f.exists() -> 0
+                    f.isDirectory -> 1
+                    else -> 2
+                }
+            }
+            when (kind) {
+                0 -> {
+                    if (
+                        persistPreferencesSafely {
+                            preferencesStore.removeRecentSavePath(rawPath)
+                        }
+                    ) {
+                        emitSnackbar(str(R.string.save_err_generic))
+                    }
+                }
+                1 -> openLocalSaveFolder(f)
+                else -> openLocalSaveFile(f)
+            }
         }
-        if (f.isDirectory) openLocalSaveFolder(f) else openLocalSaveFile(f)
     }
 
     fun removeRecentSavePath(rawPath: String) {
-        scope.launch { preferencesStore.removeRecentSavePath(rawPath) }
+        scope.launch {
+            persistPreferencesSafely {
+                preferencesStore.removeRecentSavePath(rawPath)
+            }
+        }
     }
 
     fun clearRecentSaves() {
-        scope.launch { preferencesStore.clearRecentSavePaths() }
+        scope.launch {
+            persistPreferencesSafely {
+                preferencesStore.clearRecentSavePaths()
+            }
+        }
     }
 
     fun closeOpenSave() {
         clearManualTitleKey()
         inspectJob?.cancel()
+        inspectJob = null
         inspectGeneration.incrementAndGet()
+        replaceInspectionTempDir(null)
         _session.update {
             it.copy(
                 isInspecting = false,
@@ -615,6 +1024,871 @@ class SaveToolsController(
                 sfoDraft = SaveSfoEditDraft(),
                 selectedPayloadForExport = null,
             )
+        }
+    }
+
+    /** Fecha o dado salvo atualmente inspecionado preservando integralmente a biblioteca na Aba 1. */
+    fun closeSave() = closeOpenSave()
+
+    // -------------------------------------------------------------------------
+    // Biblioteca de Dados Salvos por Pasta (`SAVEDATA` local ou SAF / USB OTG)
+    // -------------------------------------------------------------------------
+
+    fun openSaveLibraryFolder(dir: File) {
+        launchLocalSaveLibraryScan(dir = dir, persistPreference = true, preserveControls = false)
+    }
+
+    fun openSaveLibrarySafTree(treeUri: Uri) {
+        launchSafSaveLibraryScan(
+            treeUri = treeUri,
+            safKey = treeUri.toString(),
+            persistPreference = true,
+            preserveControls = false,
+        )
+    }
+
+    internal fun openSaveLibrarySafKeyForTest(safKey: String) {
+        launchSafSaveLibraryScan(
+            treeUri = null,
+            safKey = safKey,
+            persistPreference = true,
+            preserveControls = false,
+        )
+    }
+
+    fun refreshSaveLibrary() {
+        val currentLib = _session.value.library
+        when {
+            currentLib.localRootDir != null ->
+                launchLocalSaveLibraryScan(
+                    dir = currentLib.localRootDir,
+                    persistPreference = false,
+                    preserveControls = true,
+                )
+            currentLib.safRootTreeUri != null || currentLib.safRootKey != null -> {
+                val key = currentLib.safRootKey ?: currentLib.safRootTreeUri.toString()
+                launchSafSaveLibraryScan(
+                    treeUri = currentLib.safRootTreeUri,
+                    safKey = key,
+                    persistPreference = false,
+                    preserveControls = true,
+                )
+            }
+        }
+    }
+
+    /** Cancela imediatamente uma varredura ativa da biblioteca preservando a raiz anterior já confirmada. */
+    fun cancelLibraryScan() {
+        cancelJobWithSafHooks(libraryScanJob)
+        libraryScanJob = null
+        libraryScanGeneration.incrementAndGet()
+        _session.update { state ->
+            if (!state.library.isScanning) state
+            else state.copy(library = state.library.copy(isScanning = false))
+        }
+    }
+
+    fun clearSaveLibrary() {
+        cancelJobWithSafHooks(libraryScanJob)
+        libraryScanJob = null
+        libraryScanGeneration.incrementAndGet()
+        clearLibraryThumbnailCache()
+        _session.update { it.copy(library = SaveLibraryStateUi()) }
+        scope.launch {
+            persistPreferencesSafely {
+                preferencesStore.updatePreferences { it.copy(lastSaveLibraryUriOrPath = null) }
+            }
+        }
+    }
+
+    fun setLibrarySearchQuery(query: String) {
+        val bounded = query.take(128)
+        _session.update { it.copy(library = it.library.copy(searchQuery = bounded)) }
+    }
+
+    fun setLibraryFilter(filter: SaveLibraryFilter) {
+        _session.update { it.copy(library = it.library.copy(filter = filter)) }
+    }
+
+    fun setLibrarySort(sort: SaveLibrarySort) {
+        _session.update { it.copy(library = it.library.copy(sort = sort)) }
+    }
+
+    fun toggleLibrarySelection(
+        itemId: String,
+        expectedRootKey: String,
+        expectedScanGeneration: Long,
+    ) {
+        _session.update { state ->
+            val lib = state.library
+            if (!lib.isLoaded ||
+                lib.isScanning ||
+                expectedRootKey.isEmpty() ||
+                expectedScanGeneration <= 0L ||
+                lib.sourceRootKey != expectedRootKey ||
+                lib.committedScanGeneration != expectedScanGeneration
+            ) {
+                return@update state
+            }
+            val matchedItem = lib.items.firstOrNull { it.id == itemId } ?: return@update state
+            if (matchedItem.sourceRootKey != expectedRootKey || matchedItem.scanGeneration != expectedScanGeneration) {
+                return@update state
+            }
+            val updated = LinkedHashSet(lib.selectedIds)
+            if (!updated.add(itemId)) updated.remove(itemId)
+            state.copy(library = lib.copy(selectedIds = updated))
+        }
+    }
+
+    fun selectVisibleLibraryItems() {
+        _session.update { state ->
+            if (!state.library.isLoaded || state.library.isScanning) return@update state
+            val visibleIds = state.library.visibleItems().mapTo(LinkedHashSet()) { it.id }
+            val merged = LinkedHashSet(state.library.selectedIds).apply { addAll(visibleIds) }
+            state.copy(library = state.library.copy(selectedIds = merged))
+        }
+    }
+
+    fun clearLibrarySelection() {
+        _session.update { state ->
+            if (state.library.isScanning) return@update state
+            state.copy(library = state.library.copy(selectedIds = emptySet()))
+        }
+    }
+
+    /** Abre um item da biblioteca no inspetor completo (para SAF copia em staging somente este save). */
+    fun openLibrarySave(item: SaveLibraryItemUi) {
+        val initialLib = try {
+            requireMatchingCommittedLibraryRoot(item)
+        } catch (t: Throwable) {
+            emitError(t)
+            return
+        }
+        val expectedRootKey = currentCommittedLibraryRootKey(initialLib) ?: return
+        val expectedScanGen = initialLib.committedScanGeneration
+        clearManualTitleKey()
+        inspectJob?.cancel()
+        val gen = inspectGeneration.incrementAndGet()
+        _session.update { it.copy(isInspecting = true) }
+        inspectJob = scope.launch {
+            val createdStageRoot = AtomicReference<File?>(null)
+            try {
+                if (item.localDir != null) {
+                    val (cleanDir, inspected) = withContext(ioDispatcher) {
+                        currentCoroutineContext().ensureActive()
+                        val activeLib = requireMatchingCommittedLibraryRoot(item)
+                        if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+                            activeLib.committedScanGeneration != expectedScanGen
+                        ) {
+                            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                        }
+                        val verifiedDir = resolveVerifiedLocalLibraryItemDir(activeLib, item)
+                        verifiedDir to inspectDirectoryInternal(
+                            dir = verifiedDir,
+                            sourceLabel = displayPathForUi(verifiedDir),
+                            isTempStaging = false,
+                            originalSourceFolderName = validateOriginalSourceSegmentOrNull(verifiedDir.name),
+                        )
+                    }
+                    if (inspectGeneration.get() == gen) {
+                        requireMatchingCommittedLibraryRoot(item)
+                        if (applyInspectedSave(inspected, ownedTempDir = null, expectedGeneration = gen)) {
+                            persistPreferencesSafely {
+                                preferencesStore.addRecentSavePath(cleanDir.absolutePath)
+                            }
+                        }
+                    }
+                } else {
+                    val (stageRoot, inspected) = withContext(ioDispatcher) {
+                        currentCoroutineContext().ensureActive()
+                        val activeLib = requireMatchingCommittedLibraryRoot(item)
+                        if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+                            activeLib.committedScanGeneration != expectedScanGen
+                        ) {
+                            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                        }
+                        val (saveDoc, _) = resolveVerifiedSafLibraryItemDoc(activeLib, item)
+                        val validatedOrigFolder = validateOriginalSourceSegmentOrNull(saveDoc.name ?: item.folderName)
+                        val stageFolder = sanitizeFileStem(saveDoc.name ?: item.folderName)
+                        val stageParent = Files.createTempDirectory(workStagingRoot("saf_open").toPath(), "saf_lib_").toFile()
+                        createdStageRoot.set(stageParent)
+                        var innerOk = false
+                        try {
+                            val stagedDir = File(stageParent, stageFolder).apply { mkdirs() }
+                            val safSourceInv = computeSafDirectoryInventory(
+                                safDir = saveDoc,
+                                maxDepth = MAX_SAVE_TREE_DEPTH,
+                                treeUri = activeLib.safRootTreeUri,
+                            )
+                            val safSourceDirs = collectSafDirectoryRelPaths(
+                                safDir = saveDoc,
+                                maxDepth = MAX_SAVE_TREE_DEPTH,
+                                treeUri = activeLib.safRootTreeUri,
+                            )
+                            copyDocumentTreeToDirBounded(
+                                tree = saveDoc,
+                                destDir = stagedDir,
+                                maxDepth = MAX_SAVE_TREE_DEPTH,
+                                maxTotalBytes = 128L * 1024L * 1024L,
+                                treeUri = activeLib.safRootTreeUri,
+                            )
+                            verifyExactSafInventory(safSourceInv, computeDirectoryInventory(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH))
+                            if (safSourceDirs != collectDirectoryRelPathsOnDisk(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH)) {
+                                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                            }
+                            val ui = inspectDirectoryInternal(
+                                dir = stagedDir,
+                                sourceLabel = item.folderName,
+                                isTempStaging = true,
+                                originalSourceFolderName = validatedOrigFolder,
+                            )
+                            innerOk = true
+                            stageParent to ui
+                        } finally {
+                            if (!innerOk) {
+                                createdStageRoot.compareAndSet(stageParent, null)
+                                deleteTreeQuietly(stageParent.toPath())
+                            }
+                        }
+                    }
+                    if (inspectGeneration.get() == gen) {
+                        requireMatchingCommittedLibraryRoot(item)
+                        if (applyInspectedSave(inspected, ownedTempDir = stageRoot, expectedGeneration = gen)) {
+                            createdStageRoot.set(null)
+                        }
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (inspectGeneration.get() == gen) emitError(t)
+            } finally {
+                val orphanStage = createdStageRoot.getAndSet(null)
+                if (orphanStage != null) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(orphanStage.toPath())
+                    }
+                }
+                if (inspectGeneration.get() == gen) {
+                    _session.update { it.copy(isInspecting = false) }
+                }
+            }
+        }
+    }
+
+    /** Carrega miniatura `ICON0.PNG` sob demanda com cache LRU limitado (48 itens) e `inSampleSize` (<= 192px). */
+    suspend fun loadLibraryThumbnail(item: SaveLibraryItemUi): Bitmap? {
+        if (!item.hasIcon0) return null
+        val cacheKey = "${item.sourceRootKey}:${item.id}:${item.modifiedEpochMs}"
+        synchronized(libraryThumbLock) {
+            val cached = libraryThumbnailCache[cacheKey]
+            if (cached != null && !cached.isRecycled) return cached
+        }
+        val decoded = withContext(ioDispatcher) {
+            currentCoroutineContext().ensureActive()
+            val pngBytes = when {
+                item.icon0LocalFile != null -> runCatchingCancellable {
+                    readRegularFileBytesBounded(item.icon0LocalFile, MAX_LIBRARY_ICON_BYTES)
+                }.getOrNull()
+                item.safRelativeSegments.isNotEmpty() || item.icon0SafSegments.isNotEmpty() -> runCatchingCancellable {
+                    val activeLib = _session.value.library
+                    val committedKey = currentCommittedLibraryRootKey(activeLib)
+                    if (item.sourceRootKey.isNotEmpty() && committedKey != item.sourceRootKey) {
+                        return@runCatchingCancellable null
+                    }
+                    val (saveDoc, _) = resolveVerifiedSafLibraryItemDoc(activeLib, item)
+                    val iconName = item.icon0SafSegments.lastOrNull() ?: ICON0_FILE_NAME
+                    val iconDoc = findSafDirectChildStrictOrNull(
+                        parent = saveDoc,
+                        exactName = iconName,
+                        treeUri = activeLib.safRootTreeUri,
+                    )?.takeIf { it.isFile }
+                    if (iconDoc != null) readSafDocBytesBounded(iconDoc, MAX_LIBRARY_ICON_BYTES) else null
+                }.getOrNull()
+                item.icon0SafUri != null -> runCatchingCancellable {
+                    readContentUriBytesBounded(item.icon0SafUri, MAX_LIBRARY_ICON_BYTES)
+                }.getOrNull()
+                else -> null
+            } ?: return@withContext null
+            if (pngBytes.size < 33) return@withContext null
+            pngThumbnailDecoder(pngBytes, MAX_LIBRARY_THUMBNAIL_PX)
+        } ?: return null
+
+        synchronized(libraryThumbLock) {
+            libraryThumbnailCache[cacheKey] = decoded
+        }
+        return decoded
+    }
+
+    /** Ação em lote #1: Reassina todos os saves marcados na biblioteca para o perfil ativo. */
+    fun batchResignSelectedLibrarySaves() {
+        batchResignSelectedLibrarySaves(requireConfirmation = true)
+    }
+
+    fun batchResignSelectedLibrarySaves(requireConfirmation: Boolean) {
+        val initialLib = _session.value.library
+        if (!initialLib.isLoaded || initialLib.isScanning) return
+        val expectedRootKey = currentCommittedLibraryRootKey(initialLib) ?: return
+        val expectedScanGen = initialLib.committedScanGeneration
+        if (expectedScanGen <= 0L) return
+        val selectedItems = selectedLibraryItemsOrdered()
+        if (selectedItems.isEmpty()) return
+        try {
+            for (item in selectedItems) {
+                requireMatchingCommittedLibraryRoot(item)
+            }
+        } catch (t: Throwable) {
+            emitError(t)
+            return
+        }
+        if (saveVault.getActiveProfile() == null) {
+            emitError(SaveKitException(SaveErrorCode.MISSING_KEY))
+            return
+        }
+        if (selectedItems.any { it.hasPfd } && !saveVault.status().hasCorePfdKeys) {
+            emitPfdKeysRequiredCta()
+            return
+        }
+        val batchSessionGen = sessionGeneration.get()
+        val unlock = _session.value.resignUnlockCopyLock
+        val libLabel = initialLib.sourceDisplayLabel.ifBlank { "SAVEDATA" }
+        val targetLabel = "${selectedItems.size} · $libLabel"
+        val opLabel = str(R.string.save_backup_bulk_resign_cta)
+
+        val execute: suspend () -> Unit = executeBlock@{
+            if (sessionGeneration.get() != batchSessionGen) return@executeBlock
+            val libBeforeRun = _session.value.library
+            if (!libBeforeRun.isLoaded ||
+                libBeforeRun.isScanning ||
+                currentCommittedLibraryRootKey(libBeforeRun) != expectedRootKey ||
+                libBeforeRun.committedScanGeneration != expectedScanGen
+            ) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            for (item in selectedItems) {
+                requireMatchingCommittedLibraryRoot(item)
+            }
+            val doneCount = try {
+                runSaveTask(
+                    title = opLabel,
+                    detail = targetLabel,
+                    stage = TaskStage.PACKING,
+                    totalBytes = selectedItems.size.toLong(),
+                ) { listener, cancel ->
+                    val token = SaveCancellationToken { cancel.isCancelled }
+                    val snapshot = saveVault.loadSnapshot() ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    var owner: SaveOwnerProfile? = null
+                    var pfdKeys: PfdKeyMaterial? = null
+                    try {
+                        owner = buildActiveOwnerProfileFromSnapshot(snapshot)
+                            ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                        if (selectedItems.any { it.hasPfd }) {
+                            pfdKeys = buildPfdKeyMaterialFromSnapshot(snapshot)
+                        }
+                        var processed = 0
+                        for ((idx, item) in selectedItems.withIndex()) {
+                            if (cancel.isCancelled) throw TaskCancelledException()
+                            currentCoroutineContext().ensureActive()
+                            val activeLib = requireMatchingCommittedLibraryRoot(item)
+                            if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+                                activeLib.committedScanGeneration != expectedScanGen
+                            ) {
+                                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                            }
+                            listener.onProgress(
+                                dev.celldroid.core.service.TaskProgress(
+                                    stage = TaskStage.PACKING,
+                                    bytesProcessed = idx.toLong(),
+                                    totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                                    currentItem = item.folderName,
+                                ),
+                            )
+                            mutateSingleLibraryItem(
+                                item = item,
+                                txKind = "LIB_BATCH_RESIGN",
+                                cancel = token,
+                                expectedRootKey = expectedRootKey,
+                                expectedScanGeneration = expectedScanGen,
+                                pfdKeysProvider = { pfdKeys },
+                            ) { srcDir, stagingOut ->
+                                val pfdFileNow = resolveCaseAwareSaveFile(
+                                    dir = srcDir,
+                                    preferredExactName = item.pfdFileName,
+                                    canonicalName = SavePfdEngine.PFD_FILE_NAME,
+                                )
+                                if (pfdFileNow != null) {
+                                    val keys = pfdKeys ?: buildPfdKeyMaterialFromSnapshot(snapshot).also { pfdKeys = it }
+                                    SavePfdEngine.resignSave(
+                                        sourceDir = srcDir,
+                                        destDir = stagingOut,
+                                        profile = owner,
+                                        keys = keys,
+                                        secureFileId16 = null,
+                                        unlockCopyProtection = unlock,
+                                        cancel = token,
+                                    )
+                                } else {
+                                    if (item.hasPfd) {
+                                        throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                                    }
+                                    copyDirectoryTreeVerified(srcDir, stagingOut)
+                                    val sfoFile = resolveCaseAwareSaveFile(
+                                        dir = stagingOut,
+                                        preferredExactName = item.sfoFileName,
+                                        canonicalName = SavePfdEngine.SFO_FILE_NAME,
+                                    )
+                                    if (sfoFile != null && sfoFile.isFile) {
+                                        val doc = SaveSfoDocument.parse(readRegularFileBytesBounded(sfoFile, MAX_SFO_BYTES))
+                                        doc.applyOwnerProfile(owner)
+                                        if (unlock && doc.attribute != null) {
+                                            doc.setCopyProtected(false)
+                                        }
+                                        writeBytesAtomically(sfoFile, doc.toBytes())
+                                    }
+                                }
+                            }
+                            processed++
+                        }
+                        listener.onProgress(
+                            dev.celldroid.core.service.TaskProgress(
+                                stage = TaskStage.PACKING,
+                                bytesProcessed = processed.toLong(),
+                                totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                                currentItem = "",
+                            ),
+                        )
+                        processed
+                    } finally {
+                        owner?.clear()
+                        pfdKeys?.clear()
+                        snapshot.clear()
+                    }
+                }
+            } finally {
+                refreshBackupsAndTransactions()
+            }
+            if (sessionGeneration.get() == batchSessionGen) {
+                refreshSaveLibrarySuspend(expectedSessionGeneration = batchSessionGen)
+                if (sessionGeneration.get() == batchSessionGen) {
+                    emitSnackbar(str(R.string.save_msg_done, "$doneCount"))
+                }
+            }
+        }
+
+        if (requireConfirmation) {
+            requestOverwriteConfirmation(
+                targetLabel = targetLabel,
+                operationLabel = opLabel,
+                expectedLibraryRootKey = expectedRootKey,
+                expectedLibraryScanGeneration = expectedScanGen,
+                block = execute,
+            )
+        } else {
+            runOperation { execute() }
+        }
+    }
+
+    /** Ação em lote #2: Remove trava Copy-Protected nos saves marcados e re-assina `PARAM.PFD` quando presente. */
+    fun batchUnlockCopyLockSelectedLibrarySaves() {
+        batchUnlockCopyLockSelectedLibrarySaves(requireConfirmation = true)
+    }
+
+    fun batchUnlockCopyLockSelectedLibrarySaves(requireConfirmation: Boolean) {
+        val initialLib = _session.value.library
+        if (!initialLib.isLoaded || initialLib.isScanning) return
+        val expectedRootKey = currentCommittedLibraryRootKey(initialLib) ?: return
+        val expectedScanGen = initialLib.committedScanGeneration
+        if (expectedScanGen <= 0L) return
+        val selectedItems = selectedLibraryItemsOrdered()
+        if (selectedItems.isEmpty()) return
+        try {
+            for (item in selectedItems) {
+                requireMatchingCommittedLibraryRoot(item)
+            }
+        } catch (t: Throwable) {
+            emitError(t)
+            return
+        }
+        if (selectedItems.any { it.hasPfd } && !saveVault.status().hasCorePfdKeys) {
+            emitPfdKeysRequiredCta()
+            return
+        }
+        val batchSessionGen = sessionGeneration.get()
+        val libLabel = initialLib.sourceDisplayLabel.ifBlank { "SAVEDATA" }
+        val targetLabel = "${selectedItems.size} · $libLabel"
+        val opLabel = str(R.string.save_pfd_unlock_cta)
+
+        val execute: suspend () -> Unit = executeBlock@{
+            if (sessionGeneration.get() != batchSessionGen) return@executeBlock
+            val libBeforeRun = _session.value.library
+            if (!libBeforeRun.isLoaded ||
+                libBeforeRun.isScanning ||
+                currentCommittedLibraryRootKey(libBeforeRun) != expectedRootKey ||
+                libBeforeRun.committedScanGeneration != expectedScanGen
+            ) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            for (item in selectedItems) {
+                requireMatchingCommittedLibraryRoot(item)
+            }
+            val doneCount = try {
+                runSaveTask(
+                    title = opLabel,
+                    detail = targetLabel,
+                    stage = TaskStage.PACKING,
+                    totalBytes = selectedItems.size.toLong(),
+                ) { listener, cancel ->
+                    val token = SaveCancellationToken { cancel.isCancelled }
+                    val snapshot = if (selectedItems.any { it.hasPfd }) {
+                        saveVault.loadSnapshot() ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    } else {
+                        null
+                    }
+                    var pfdKeys: PfdKeyMaterial? = null
+                    try {
+                        if (snapshot != null) {
+                            pfdKeys = buildPfdKeyMaterialFromSnapshot(snapshot)
+                        }
+                        var processed = 0
+                        for ((idx, item) in selectedItems.withIndex()) {
+                            if (cancel.isCancelled) throw TaskCancelledException()
+                            currentCoroutineContext().ensureActive()
+                            val activeLib = requireMatchingCommittedLibraryRoot(item)
+                            if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+                                activeLib.committedScanGeneration != expectedScanGen
+                            ) {
+                                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                            }
+                            listener.onProgress(
+                                dev.celldroid.core.service.TaskProgress(
+                                    stage = TaskStage.PACKING,
+                                    bytesProcessed = idx.toLong(),
+                                    totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                                    currentItem = item.folderName,
+                                ),
+                            )
+                            mutateSingleLibraryItem(
+                                item = item,
+                                txKind = "LIB_BATCH_UNLOCK_COPY",
+                                cancel = token,
+                                expectedRootKey = expectedRootKey,
+                                expectedScanGeneration = expectedScanGen,
+                                pfdKeysProvider = { pfdKeys },
+                            ) { srcDir, stagingOut ->
+                                val pfdFileNow = resolveCaseAwareSaveFile(
+                                    dir = srcDir,
+                                    preferredExactName = item.pfdFileName,
+                                    canonicalName = SavePfdEngine.PFD_FILE_NAME,
+                                )
+                                if (pfdFileNow != null) {
+                                    val keys = pfdKeys ?: run {
+                                        val freshSnap = saveVault.loadSnapshot()
+                                            ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                                        try {
+                                            buildPfdKeyMaterialFromSnapshot(freshSnap)
+                                        } finally {
+                                            freshSnap.clear()
+                                        }
+                                    }.also { pfdKeys = it }
+                                    SavePfdEngine.unlockCopyProtection(
+                                        sourceDir = srcDir,
+                                        destDir = stagingOut,
+                                        keys = keys,
+                                        secureFileId16 = null,
+                                        cancel = token,
+                                    )
+                                } else {
+                                    if (item.hasPfd) {
+                                        throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                                    }
+                                    copyDirectoryTreeVerified(srcDir, stagingOut)
+                                    val sfoFile = resolveCaseAwareSaveFile(
+                                        dir = stagingOut,
+                                        preferredExactName = item.sfoFileName,
+                                        canonicalName = SavePfdEngine.SFO_FILE_NAME,
+                                    )
+                                    if (sfoFile != null && sfoFile.isFile) {
+                                        val doc = SaveSfoDocument.parse(readRegularFileBytesBounded(sfoFile, MAX_SFO_BYTES))
+                                        if (doc.attribute != null) {
+                                            doc.setCopyProtected(false)
+                                        }
+                                        writeBytesAtomically(sfoFile, doc.toBytes())
+                                    }
+                                }
+                            }
+                            processed++
+                        }
+                        listener.onProgress(
+                            dev.celldroid.core.service.TaskProgress(
+                                stage = TaskStage.PACKING,
+                                bytesProcessed = processed.toLong(),
+                                totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                                currentItem = "",
+                            ),
+                        )
+                        processed
+                    } finally {
+                        pfdKeys?.clear()
+                        snapshot?.clear()
+                    }
+                }
+            } finally {
+                refreshBackupsAndTransactions()
+            }
+            if (sessionGeneration.get() == batchSessionGen) {
+                refreshSaveLibrarySuspend(expectedSessionGeneration = batchSessionGen)
+                if (sessionGeneration.get() == batchSessionGen) {
+                    emitSnackbar(str(R.string.save_msg_done, "$doneCount"))
+                }
+            }
+        }
+
+        if (requireConfirmation) {
+            requestOverwriteConfirmation(
+                targetLabel = targetLabel,
+                operationLabel = opLabel,
+                expectedLibraryRootKey = expectedRootKey,
+                expectedLibraryScanGeneration = expectedScanGen,
+                block = execute,
+            )
+        } else {
+            runOperation { execute() }
+        }
+    }
+
+    /** Ação em lote #3: Verifica assinaturas criptográficas `PARAM.PFD` dos saves marcados. */
+    fun batchVerifyPfdSelectedLibrarySaves() {
+        val initialLib = _session.value.library
+        if (!initialLib.isLoaded || initialLib.isScanning) return
+        val originRootKey = currentCommittedLibraryRootKey(initialLib) ?: return
+        val originScanGeneration = initialLib.committedScanGeneration
+        if (originScanGeneration <= 0L) return
+        val selectedItems = selectedLibraryItemsOrdered()
+        if (selectedItems.isEmpty()) return
+        if (selectedItems.any { it.hasPfd } && !saveVault.status().hasCorePfdKeys) {
+            emitPfdKeysRequiredCta()
+            return
+        }
+        val batchSessionGen = sessionGeneration.get()
+        val libLabel = initialLib.sourceDisplayLabel.ifBlank { "SAVEDATA" }
+        runOperation {
+            val result = runSaveTask(
+                title = str(R.string.save_pfd_verify_cta),
+                detail = "${selectedItems.size} · $libLabel",
+                stage = TaskStage.VERIFYING,
+                totalBytes = selectedItems.size.toLong(),
+            ) { listener, cancel ->
+                val snapshot = if (selectedItems.any { it.hasPfd }) {
+                    saveVault.loadSnapshot() ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                } else {
+                    null
+                }
+                var pfdKeys: PfdKeyMaterial? = null
+                try {
+                    if (snapshot != null) {
+                        pfdKeys = buildPfdKeyMaterialFromSnapshot(snapshot)
+                    }
+                    var okCount = 0
+                    var failCount = 0
+                    var skippedNoPfd = 0
+                    var incompleteCount = 0
+                    val failedIds = LinkedHashSet<String>()
+                    val incompleteIds = LinkedHashSet<String>()
+
+                    for ((idx, item) in selectedItems.withIndex()) {
+                        if (cancel.isCancelled) throw TaskCancelledException()
+                        currentCoroutineContext().ensureActive()
+                        val activeLib = requireMatchingCommittedLibraryRoot(item)
+                        if (currentCommittedLibraryRootKey(activeLib) != originRootKey ||
+                            activeLib.committedScanGeneration != originScanGeneration
+                        ) {
+                            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                        }
+                        listener.onProgress(
+                            dev.celldroid.core.service.TaskProgress(
+                                stage = TaskStage.VERIFYING,
+                                bytesProcessed = idx.toLong(),
+                                totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                                currentItem = item.folderName,
+                            ),
+                        )
+                        if (!item.hasPfd) {
+                            skippedNoPfd++
+                            continue
+                        }
+                        val outcome = withStagedOrLocalLibraryItemDir(item) { saveDir ->
+                            val pfdFile = resolveCaseAwareSaveFile(
+                                dir = saveDir,
+                                preferredExactName = item.pfdFileName,
+                                canonicalName = SavePfdEngine.PFD_FILE_NAME,
+                            ) ?: return@withStagedOrLocalLibraryItemDir BatchItemVerifyOutcome.FAILED
+                            if (!pfdFile.isFile) return@withStagedOrLocalLibraryItemDir BatchItemVerifyOutcome.FAILED
+                            val keys = pfdKeys ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                            try {
+                                val report = SavePfdEngine.verifyDirectory(
+                                    saveDir = saveDir,
+                                    keys = keys,
+                                    secureFileId16 = null,
+                                    requireProtectedFileKeys = false,
+                                    savedataDirectory = item.savedataDirectory,
+                                    titleId = item.titleId,
+                                )
+                                when {
+                                    !report.isValid || report.suspectedUnlockSavedataMutation ->
+                                        BatchItemVerifyOutcome.FAILED
+                                    report.hasSkippedProtectedHashes || !report.isFullyVerified ->
+                                        BatchItemVerifyOutcome.INCOMPLETE_MISSING_KEY
+                                    else -> BatchItemVerifyOutcome.VERIFIED_OK
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (sk: SaveKitException) {
+                                if (sk.code == SaveErrorCode.MISSING_KEY) {
+                                    BatchItemVerifyOutcome.INCOMPLETE_MISSING_KEY
+                                } else {
+                                    BatchItemVerifyOutcome.FAILED
+                                }
+                            }
+                        }
+                        when (outcome) {
+                            BatchItemVerifyOutcome.VERIFIED_OK -> okCount++
+                            BatchItemVerifyOutcome.INCOMPLETE_MISSING_KEY -> {
+                                incompleteCount++
+                                incompleteIds += item.id
+                            }
+                            BatchItemVerifyOutcome.FAILED -> {
+                                failCount++
+                                failedIds += item.id
+                            }
+                        }
+                    }
+                    listener.onProgress(
+                        dev.celldroid.core.service.TaskProgress(
+                            stage = TaskStage.VERIFYING,
+                            bytesProcessed = selectedItems.size.toLong(),
+                            totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                            currentItem = "",
+                        ),
+                    )
+                    SaveLibraryBatchVerifyResult(
+                        verifiedOkCount = okCount,
+                        failedCount = failCount,
+                        skippedNoPfdCount = skippedNoPfd,
+                        incompleteMissingKeyCount = incompleteCount,
+                        failedSaveIds = failedIds,
+                        incompleteSaveIds = incompleteIds,
+                    )
+                } finally {
+                    pfdKeys?.clear()
+                    snapshot?.clear()
+                }
+            }
+            if (sessionGeneration.get() != batchSessionGen) return@runOperation
+            var published = false
+            _session.update { state ->
+                if (sessionGeneration.get() != batchSessionGen) return@update state
+                val lib = state.library
+                val matchesOrigin = lib.isLoaded &&
+                    !lib.isScanning &&
+                    currentCommittedLibraryRootKey(lib) == originRootKey &&
+                    lib.committedScanGeneration == originScanGeneration
+                if (matchesOrigin) {
+                    published = true
+                    state.copy(library = lib.copy(lastBatchVerifyResult = result))
+                } else {
+                    state
+                }
+            }
+            if (published) {
+                emitSnackbar(
+                    str(
+                        R.string.save_lib_verify_summary,
+                        result.verifiedOkCount,
+                        result.failedCount,
+                        result.incompleteOrSkippedCount,
+                    ),
+                    suggestOpenKeys = result.incompleteMissingKeyCount > 0,
+                )
+            }
+        }
+    }
+
+    /** Ação em lote #4: Cria backups `.zip` verificados (SHA-256) apenas dos saves marcados na biblioteca. */
+    fun batchBackupZipSelectedLibrarySaves() {
+        val initialLib = _session.value.library
+        if (!initialLib.isLoaded || initialLib.isScanning) return
+        val expectedRootKey = currentCommittedLibraryRootKey(initialLib) ?: return
+        val expectedScanGen = initialLib.committedScanGeneration
+        if (expectedScanGen <= 0L) return
+        val selectedItems = selectedLibraryItemsOrdered()
+        if (selectedItems.isEmpty()) return
+        val libLabel = initialLib.sourceDisplayLabel.ifBlank { "SAVEDATA" }
+        runOperation {
+            val (doneCount, lastZip) = runSaveTask(
+                title = str(R.string.save_backup_bulk_zip_cta),
+                detail = "${selectedItems.size} · $libLabel",
+                stage = TaskStage.PACKING,
+                totalBytes = selectedItems.size.toLong(),
+            ) { listener, cancel ->
+                val token = SaveCancellationToken { cancel.isCancelled }
+                val backupsDir = defaultSubdir(SaveToolsSubdir.BACKUPS)
+                var count = 0
+                var latestZip: File? = null
+
+                for ((idx, item) in selectedItems.withIndex()) {
+                    if (cancel.isCancelled) throw TaskCancelledException()
+                    currentCoroutineContext().ensureActive()
+                    val activeLib = requireMatchingCommittedLibraryRoot(item)
+                    if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+                        activeLib.committedScanGeneration != expectedScanGen
+                    ) {
+                        throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                    }
+                    listener.onProgress(
+                        dev.celldroid.core.service.TaskProgress(
+                            stage = TaskStage.PACKING,
+                            bytesProcessed = idx.toLong(),
+                            totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                            currentItem = item.folderName,
+                        ),
+                    )
+                    val outZip = withStagedOrLocalLibraryItemDir(item) { saveDir ->
+                        val destZip = allocateUniqueFile(
+                            parent = backupsDir,
+                            stem = "Lib_${sanitizeFileStem(item.folderName)}_${timestampCompact()}",
+                            ext = ".zip",
+                        )
+                        SaveZipBackupEngine.createBackupZip(
+                            sourceDir = saveDir,
+                            zipFile = destZip,
+                            metadata = SaveBackupMetadata(
+                                platform = item.platform,
+                                titleId = item.titleId.ifBlank { extractTitlePrefix(item.folderName) },
+                                slotName = item.folderName,
+                            ),
+                            cancel = token,
+                        )
+                        SaveZipBackupEngine.verifyBackupZip(destZip, cancel = token)
+                        destZip
+                    }
+                    latestZip = outZip
+                    count++
+                }
+                listener.onProgress(
+                    dev.celldroid.core.service.TaskProgress(
+                        stage = TaskStage.PACKING,
+                        bytesProcessed = count.toLong(),
+                        totalBytes = selectedItems.size.toLong().coerceAtLeast(1L),
+                        currentItem = "",
+                    ),
+                )
+                count to latestZip
+            }
+            refreshBackupsAndTransactions()
+            if (lastZip != null) {
+                _session.update { it.copy(lastOutputFile = lastZip) }
+            }
+            emitSnackbar(str(R.string.save_msg_done, "$doneCount .zip"))
         }
     }
 
@@ -994,9 +2268,16 @@ class SaveToolsController(
                 var srcKey: ByteArray? = null
                 var dstKey: ByteArray? = null
                 try {
-                    srcKey = decodeManualTitleKeyOrNull() ?: snapshot.secureFileId(dir.name)
-                    dstKey = snapshot.secureFileId(cleanTargetName) ?: srcKey?.copyOf()
                     pfdKeys = buildPfdKeyMaterialFromSnapshot(snapshot)
+                    srcKey = decodeManualTitleKeyOrNull()
+                        ?: pfdKeys.resolveSecureFileId(
+                            dirName = dir.name,
+                            savedataDirectory = current.sfoSummary?.savedataDirectory,
+                        )
+                    dstKey = pfdKeys.resolveSecureFileId(
+                        dirName = cleanTargetName,
+                        savedataDirectory = cleanTargetName,
+                    ) ?: srcKey?.copyOf()
                     ownerProfile = buildActiveOwnerProfileFromSnapshot(snapshot)
                     currentCoroutineContext().ensureActive()
                     SavePfdEngine.reRegionSave(
@@ -1186,26 +2467,47 @@ class SaveToolsController(
             emitSnackbar(str(R.string.save_missing_console_hint))
             return
         }
+        val capturedSessionGen = sessionGeneration.get()
         runOperation {
-            val downloadedDir = runSaveTask(
-                title = str(R.string.save_remote_download_open_cta),
-                detail = entry.folderName,
-                stage = TaskStage.UNPACKING,
-            ) { _, cancel ->
-                val cfg = buildFtpConfig(activeConsole)
-                val destParent = allocateUniqueDir(
-                    defaultSubdir(SaveToolsSubdir.EXPORTED),
-                    "FTP_${entry.userId8}_${timestampCompact()}",
-                )
-                val destSaveDir = File(destParent, sanitizeFileStem(entry.folderName)).apply { mkdirs() }
-                downloadRemoteSaveDirectoryRecursive(
-                    cfg = cfg,
-                    remoteDirPath = entry.remotePath,
-                    localDestDir = destSaveDir,
-                    cancel = SaveCancellationToken { cancel.isCancelled },
-                )
-                destSaveDir
+            if (sessionGeneration.get() != capturedSessionGen) return@runOperation
+            val downloadedDir = try {
+                runSaveTask(
+                    title = str(R.string.save_remote_download_open_cta),
+                    detail = entry.folderName,
+                    stage = TaskStage.UNPACKING,
+                    requiresConsoleSession = true,
+                ) { _, cancel ->
+                    val cfg = buildFtpConfig(activeConsole)
+                    val destParent = allocateUniqueDir(
+                        defaultSubdir(SaveToolsSubdir.EXPORTED),
+                        "FTP_${entry.userId8}_${timestampCompact()}",
+                    )
+                    val destSaveDir = File(destParent, sanitizeFileStem(entry.folderName))
+                    val entryBudget = AtomicInteger(MAX_SAVE_TREE_ENTRIES)
+                    var completed = false
+                    try {
+                        downloadRemoteSaveDirectoryRecursive(
+                            cfg = cfg,
+                            remoteDirPath = entry.remotePath,
+                            localDestDir = destSaveDir,
+                            cancel = SaveCancellationToken { cancel.isCancelled },
+                            entryBudget = entryBudget,
+                        )
+                        completed = true
+                    } finally {
+                        if (!completed) {
+                            deleteTreeQuietly(destParent.toPath())
+                        }
+                    }
+                    destSaveDir
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (sessionGeneration.get() != capturedSessionGen) return@runOperation
+                throw t
             }
+            if (sessionGeneration.get() != capturedSessionGen) return@runOperation
             _session.update { state ->
                 state.copy(
                     scannerState = state.scannerState.copy(remoteCaptureTargetEntry = entry),
@@ -1225,7 +2527,12 @@ class SaveToolsController(
         val userId8 = _session.value.selectedRemoteUserId8 ?: SavedConsoleProfile.DEFAULT_USER_ID8
         val readXReg = _session.value.remoteXRegistryOptIn
         runOperation {
-            val label = withContext(ioDispatcher) {
+            val label = runSaveTask(
+                title = str(R.string.save_remote_capture_profile_cta),
+                detail = activeConsole.host,
+                stage = TaskStage.UNPACKING,
+                requiresConsoleSession = true,
+            ) { _, _ ->
                 val (idpsHex, psidHex) = fetchConsoleIdpsAndPsidHttp(activeConsole)
                 var accountIdHex: String? = null
                 if (readXReg) {
@@ -1270,6 +2577,215 @@ class SaveToolsController(
                 profile.label
             }
             emitSnackbar(str(R.string.save_msg_profile_extracted, label))
+        }
+    }
+
+    /**
+     * Seção 5.11: Lista os usuários locais em `/dev_hdd0/home/<8 dígitos>` via FTP somente leitura
+     * para importação direta de perfis e `act.dat` na tela de Chaves.
+     */
+    suspend fun fetchRemoteUsersForKeys(console: ConsoleProfile): Result<List<ConsoleRemoteUser>> =
+        runCatchingCancellable {
+            val cleanHost = ConsoleWebmanClient.sanitizeHost(console.host)
+            if (cleanHost.isEmpty()) {
+                throw ConsoleFtpException(FtpErrorCode.INVALID_TARGET)
+            }
+            val users = withContext(ioDispatcher) {
+                ftpClient.listConsoleUsers(buildFtpConfig(console))
+            }
+            _session.update { state ->
+                val sel = state.selectedRemoteUserId8
+                    ?.takeIf { id -> users.any { it.userId8 == id } }
+                    ?: users.firstOrNull()?.userId8
+                state.copy(remoteUsers = users, selectedRemoteUserId8 = sel)
+            }
+            users
+        }
+
+    /**
+     * Seção 5.11: Importa um ou múltiplos perfis diretamente do Console via HTTP (`IDPS`/`PSID`) e
+     * leitura opt-in única de `xRegistry.sys`, com importação opcional combinada de `exdata/act.dat`
+     * sem descartar os perfis já importados caso o `act.dat` esteja ausente ou acima do limite.
+     */
+    suspend fun importProfilesAndOptionalActDatFromPs3(
+        console: ConsoleProfile,
+        selectedUsers: List<ConsoleRemoteUser>,
+        readXRegistryAccountId: Boolean,
+        alsoImportActDatForUserId: String?,
+        setFirstActive: Boolean = true,
+    ): Result<Ps3DirectImportResult> = runCatchingCancellable {
+        val cleanHost = ConsoleWebmanClient.sanitizeHost(console.host)
+        if (cleanHost.isEmpty()) {
+            throw ConsoleFtpException(FtpErrorCode.INVALID_TARGET)
+        }
+        val cleanUsers = selectedUsers
+            .map { user -> ConsoleFtpClient.validateUserId8(user.userId8) to user }
+            .distinctBy { it.first }
+        val cleanActUserId = alsoImportActDatForUserId
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let(ConsoleFtpClient::validateUserId8)
+
+        if (cleanUsers.isEmpty() && cleanActUserId == null) {
+            throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+        }
+
+        withContext(ioDispatcher) {
+            var xRegBytes: ByteArray? = null
+            var actBytes: ByteArray? = null
+            try {
+                val preparedProfiles = ArrayList<SavedConsoleProfile>(cleanUsers.size)
+                if (cleanUsers.isNotEmpty()) {
+                    currentCoroutineContext().ensureActive()
+                    val (idpsHex, psidHex) = fetchConsoleIdpsAndPsidHttp(console)
+                    val accountIdsByUser = HashMap<String, String?>(cleanUsers.size)
+                    if (readXRegistryAccountId) {
+                        xRegBytes = try {
+                            ftpClient.downloadXRegistrySys(buildFtpConfig(console))
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            null
+                        }
+                        val loadedXReg = xRegBytes
+                        if (loadedXReg != null) {
+                            for ((uid, _) in cleanUsers) {
+                                currentCoroutineContext().ensureActive()
+                                accountIdsByUser[uid] = parseAccountIdFromXRegistry(loadedXReg, uid)
+                            }
+                            loadedXReg.fill(0)
+                            xRegBytes = null
+                        }
+                    }
+
+                    if (idpsHex == null && psidHex == null && accountIdsByUser.values.all { it == null }) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR)
+                    }
+
+                    val existingIds = saveVault.status().profiles.mapTo(HashSet()) { it.id }
+                    val consoleNameBase = console.name.trim().ifEmpty { "Console" }
+                    for ((uid, remoteUser) in cleanUsers) {
+                        currentCoroutineContext().ensureActive()
+                        val profileId = deterministicRemoteProfileId(console.id, uid)
+                        val existing = saveVault.getProfile(profileId)
+                        val resolvedLabel = remoteUser.localUsername.trim()
+                            .takeIf { it.isNotEmpty() && it != uid }
+                            ?: existing?.label?.takeIf { it.isNotBlank() }
+                            ?: "$consoleNameBase ($uid)"
+                        val sanitizedProfile = SavedConsoleProfile(
+                            id = profileId,
+                            label = resolvedLabel,
+                            userId8 = uid,
+                            accountIdHex16 = accountIdsByUser[uid] ?: existing?.accountIdHex16,
+                            psidHex32 = psidHex ?: existing?.psidHex32,
+                            idpsHex32 = idpsHex ?: existing?.idpsHex32,
+                            fuseIdHex = existing?.fuseIdHex,
+                            sourceLabel = cleanHost,
+                        ).sanitized()
+                        existingIds += sanitizedProfile.id
+                        if (existingIds.size > SaveProfileVault.MAX_PROFILES) {
+                            throw SaveVaultException(
+                                SaveVaultErrorKind.INPUT_TOO_LARGE,
+                                "Limite máximo de perfis excedido.",
+                            )
+                        }
+                        preparedProfiles += sanitizedProfile
+                    }
+                }
+
+                var actDatImported = false
+                var actDatMissing = false
+                var actDatTooLarge = false
+                if (cleanActUserId != null) {
+                    try {
+                        currentCoroutineContext().ensureActive()
+                        val downloaded = ftpClient.downloadUserActDat(
+                            config = buildFtpConfig(console),
+                            userId8 = cleanActUserId,
+                            maxBytes = ConsoleFtpClient.DEFAULT_MAX_ACT_DAT_BYTES,
+                        )
+                        if (downloaded.size > ConsoleFtpClient.DEFAULT_MAX_ACT_DAT_BYTES.toInt()) {
+                            downloaded.fill(0)
+                            actDatTooLarge = true
+                        } else if (downloaded.isEmpty()) {
+                            downloaded.fill(0)
+                            throw SaveVaultException(SaveVaultErrorKind.INVALID_ACT_DAT, "Arquivo act.dat vazio.")
+                        } else {
+                            actBytes = downloaded
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (ftpErr: ConsoleFtpException) {
+                        when {
+                            ftpErr.code == FtpErrorCode.SOURCE_UNAVAILABLE || ftpErr.replyCode == 550 -> {
+                                actDatMissing = true
+                            }
+                            ftpErr.code == FtpErrorCode.TOO_LARGE -> {
+                                actDatTooLarge = true
+                            }
+                            else -> throw ftpErr
+                        }
+                    }
+                }
+
+                // Commit atômico único no cofre somente após sucesso de todas as leituras e validações de rede.
+                currentCoroutineContext().ensureActive()
+                val hadPriorActiveProfile = saveVault.getActiveProfile() != null
+                val allowSwitchActive = setFirstActive &&
+                    (!hadPriorActiveProfile || (!actDatMissing && !actDatTooLarge))
+                val targetActivateId = if (allowSwitchActive) preparedProfiles.firstOrNull()?.id else null
+
+                val verifiedActBytes = actBytes
+                saveVault.commitRemoteProfilesAndOptionalActDat(
+                    profiles = preparedProfiles,
+                    actDatBytes = verifiedActBytes,
+                    activateProfileId = targetActivateId,
+                )
+                if (verifiedActBytes != null) {
+                    actDatImported = true
+                }
+
+                Ps3DirectImportResult(
+                    profilesImported = preparedProfiles.size,
+                    actDatImported = actDatImported,
+                    actDatMissing = actDatMissing,
+                    actDatTooLarge = actDatTooLarge,
+                )
+            } finally {
+                xRegBytes?.fill(0)
+                actBytes?.fill(0)
+            }
+        }
+    }
+
+    /**
+     * Seção 5.11: Importa `exdata/act.dat` somente leitura do usuário selecionado e salva no cofre,
+     * preservando `ConsoleFtpException.code` no [Result] em caso de erro para a camada de UI.
+     */
+    suspend fun importActDatFromPs3(
+        console: ConsoleProfile,
+        userId8: String,
+    ): Result<Int> = runCatchingCancellable {
+        val cleanHost = ConsoleWebmanClient.sanitizeHost(console.host)
+        if (cleanHost.isEmpty()) {
+            throw ConsoleFtpException(FtpErrorCode.INVALID_TARGET)
+        }
+        val cleanUserId = ConsoleFtpClient.validateUserId8(userId8)
+        withContext(ioDispatcher) {
+            var actBytes: ByteArray? = null
+            try {
+                currentCoroutineContext().ensureActive()
+                actBytes = ftpClient.downloadUserActDat(
+                    config = buildFtpConfig(console),
+                    userId8 = cleanUserId,
+                    maxBytes = ConsoleFtpClient.DEFAULT_MAX_ACT_DAT_BYTES,
+                )
+                currentCoroutineContext().ensureActive()
+                saveVault.saveActDat(actBytes)
+                actBytes.size
+            } finally {
+                actBytes?.fill(0)
+            }
         }
     }
 
@@ -1561,32 +3077,47 @@ class SaveToolsController(
 
     /** Função #18: Prepara árvore padrão em pendrive USB OTG FAT32 via SAF com detecção de colisão e backup prévio. */
     fun exportOpenSaveToUsbSaf(usbRootTreeUri: Uri) {
+        exportOpenSaveToUsbSafInternal(usbRootTreeUri = usbRootTreeUri, usbRootKey = usbRootTreeUri.toString())
+    }
+
+    internal fun exportOpenSaveToUsbSafKeyForTest(safKey: String) {
+        exportOpenSaveToUsbSafInternal(usbRootTreeUri = null, usbRootKey = safKey.trim())
+    }
+
+    private fun exportOpenSaveToUsbSafInternal(usbRootTreeUri: Uri?, usbRootKey: String) {
         val current = _session.value.openSave ?: return
         runOperation {
             val plan = withContext(ioDispatcher) {
-                val rootTree = DocumentFile.fromTreeUri(context, usbRootTreeUri)
+                val rootTree = resolveSafTree(usbRootTreeUri, usbRootKey)
                     ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
                 _session.update { it.copy(safUsbTreeUri = usbRootTreeUri) }
-                prepareUsbSafExportPlan(current, rootTree)
+                prepareUsbSafExportPlan(current, usbRootKey, rootTree)
             }
             if (!plan.hasCollision) {
                 val exportedFiles = withContext(ioDispatcher) {
                     currentCoroutineContext().ensureActive()
-                    val rootTree = DocumentFile.fromTreeUri(context, usbRootTreeUri)
+                    val rootTree = resolveSafTree(usbRootTreeUri, usbRootKey)
                         ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-                    executeUsbSafExportPlan(current, rootTree, plan, backupExistingFirst = false)
+                    executeUsbSafExportPlan(current, usbRootKey, rootTree, plan, backupExistingFirst = false)
                 }
                 emitSnackbar(str(R.string.save_msg_usb_exported, exportedFiles))
             } else {
                 requestOverwriteConfirmation(
                     targetLabel = plan.displayPath,
                     operationLabel = str(R.string.save_backup_usb_export_cta),
+                    usbExportTargetIdentity = plan.exactTargetIdentity,
                 ) {
                     val exportedFiles = withContext(ioDispatcher) {
                         currentCoroutineContext().ensureActive()
-                        val rootTree = DocumentFile.fromTreeUri(context, usbRootTreeUri)
+                        val liveOpenSave = _session.value.openSave ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                        if (liveOpenSave.workingDir?.let(::normalizeTrustedStoragePrefix)?.path != plan.expectedSourceDirPath ||
+                            liveOpenSave.sourceFile?.let(::normalizeTrustedStoragePrefix)?.path != plan.expectedSourceFilePath
+                        ) {
+                            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                        }
+                        val rootTree = resolveSafTree(usbRootTreeUri, usbRootKey)
                             ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-                        executeUsbSafExportPlan(current, rootTree, plan, backupExistingFirst = true)
+                        executeUsbSafExportPlan(liveOpenSave, usbRootKey, rootTree, plan, backupExistingFirst = true)
                     }
                     refreshBackupsAndTransactions()
                     emitSnackbar(str(R.string.save_msg_usb_exported, exportedFiles))
@@ -1761,6 +3292,7 @@ class SaveToolsController(
                 title = str(R.string.save_backup_ftp_bulk_pull_cta),
                 detail = "${activeConsole.host} · $userId8",
                 stage = TaskStage.UNPACKING,
+                requiresConsoleSession = true,
             ) { listener, cancel ->
                 val cfg = buildFtpConfig(activeConsole)
                 val entries = ftpClient.listRemoteSaves(cfg, userId8)
@@ -1777,14 +3309,16 @@ class SaveToolsController(
                         ),
                     )
                     val tempPullRoot = Files.createTempDirectory(workStagingRoot("ftp_bulk").toPath(), "pull_")
-                    val tempPull = File(tempPullRoot.toFile(), sanitizeFileStem(entry.folderName)).apply { mkdirs() }
+                    val tempPull = File(tempPullRoot.toFile(), sanitizeFileStem(entry.folderName))
                     val token = SaveCancellationToken { cancel.isCancelled }
+                    val entryBudget = AtomicInteger(MAX_SAVE_TREE_ENTRIES)
                     try {
                         downloadRemoteSaveDirectoryRecursive(
                             cfg = cfg,
                             remoteDirPath = entry.remotePath,
                             localDestDir = tempPull,
                             cancel = token,
+                            entryBudget = entryBudget,
                         )
                         currentCoroutineContext().ensureActive()
                         val zipOut = allocateUniqueFile(
@@ -1832,7 +3366,12 @@ class SaveToolsController(
         val remoteTargetDir = "/dev_hdd0/home/$userId8/${category.folderName}/$folderName"
 
         runOperation {
-            withContext(ioDispatcher) {
+            runSaveTask(
+                title = str(R.string.save_backup_ftp_restore_cta),
+                detail = remoteTargetDir,
+                stage = TaskStage.PREPARING,
+                requiresConsoleSession = true,
+            ) { _, _ ->
                 ensureConsoleIdleForRestore(activeConsole)
                 val probeCfg = buildFtpConfig(activeConsole, remoteDir = remoteTargetDir, overwrite = false)
                 val probe = ftpClient.probeRemoteDirectoryExistence(probeCfg, remoteTargetDir)
@@ -1853,6 +3392,7 @@ class SaveToolsController(
                         title = str(R.string.save_backup_ftp_restore_cta),
                         detail = remoteTargetDir,
                         stage = TaskStage.PACKING,
+                        requiresConsoleSession = true,
                     ) { listener, cancel ->
                         ensureConsoleIdleForRestore(activeConsole)
                         val cfg = buildFtpConfig(activeConsole)
@@ -1877,9 +3417,16 @@ class SaveToolsController(
                             }
 
                             val priorRoot = Files.createTempDirectory(workStagingRoot("ftp_prior").toPath(), "prior_")
-                            val priorStage = File(priorRoot.toFile(), folderName).apply { mkdirs() }
+                            val priorStage = File(priorRoot.toFile(), folderName)
+                            val entryBudget = AtomicInteger(MAX_SAVE_TREE_ENTRIES)
                             try {
-                                downloadRemoteSaveDirectoryRecursive(cfg, remoteTargetDir, priorStage, token)
+                                downloadRemoteSaveDirectoryRecursive(
+                                    cfg = cfg,
+                                    remoteDirPath = remoteTargetDir,
+                                    localDestDir = priorStage,
+                                    cancel = token,
+                                    entryBudget = entryBudget,
+                                )
                                 val remoteHasSfoOrPfd = File(priorStage, SavePfdEngine.SFO_FILE_NAME).isFile ||
                                     File(priorStage, SavePfdEngine.PFD_FILE_NAME).isFile
                                 if ((localHasSfoOrPfd || remoteHasSfoOrPfd) && unlockState != UnlockSavedataState.DISABLED) {
@@ -2012,7 +3559,9 @@ class SaveToolsController(
                     classic1Info = info,
                 )
             }
-            preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+            persistPreferencesSafely {
+                preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+            }
         }
     }
 
@@ -2247,7 +3796,9 @@ class SaveToolsController(
                     classic2FsckReport = report,
                 )
             }
-            preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+            persistPreferencesSafely {
+                preferencesStore.addRecentSavePath(cleanFile.absolutePath)
+            }
         }
     }
 
@@ -2698,7 +4249,12 @@ class SaveToolsController(
             return
         }
         runOperation {
-            val vmcs = withContext(ioDispatcher) {
+            val vmcs = runSaveTask(
+                title = str(R.string.save_cont_vmc_list_cta),
+                detail = activeConsole.host,
+                stage = TaskStage.PREPARING,
+                requiresConsoleSession = true,
+            ) { _, _ ->
                 ftpClient.listRemoteVmcs(buildFtpConfig(activeConsole)).filter { !it.isDirectory }
             }
             _session.update { it.copy(remoteVmcs = vmcs) }
@@ -2714,6 +4270,7 @@ class SaveToolsController(
                 title = str(R.string.save_cont_vmc_download),
                 detail = entry.name,
                 stage = TaskStage.UNPACKING,
+                requiresConsoleSession = true,
             ) { _, _ ->
                 val cardsDir = defaultSubdir(SaveToolsSubdir.CARDS)
                 val ext = entry.name.substringAfterLast('.', "").let { if (it.isEmpty()) "" else ".$it" }
@@ -2745,7 +4302,12 @@ class SaveToolsController(
         val cleanRemoteName = sanitizeFileName(cleanVmc.name)
         val remoteVmcDir = "/dev_hdd0/savedata/vmc"
         runOperation {
-            withContext(ioDispatcher) {
+            runSaveTask(
+                title = str(R.string.save_cont_vmc_upload_cta),
+                detail = cleanRemoteName,
+                stage = TaskStage.PREPARING,
+                requiresConsoleSession = true,
+            ) { _, _ ->
                 enforceRegularFileMaxSize(cleanVmc, MAX_CARD_FILE_BYTES)
                 ensureConsoleIdleForRestore(activeConsole)
                 val probeCfg = buildFtpConfig(activeConsole, remoteDir = remoteVmcDir, overwrite = false)
@@ -2766,6 +4328,7 @@ class SaveToolsController(
                     title = str(R.string.save_cont_vmc_upload_cta),
                     detail = cleanRemoteName,
                     stage = TaskStage.PACKING,
+                    requiresConsoleSession = true,
                 ) { listener, _ ->
                     enforceRegularFileMaxSize(cleanVmc, MAX_CARD_FILE_BYTES)
                     ensureConsoleIdleForRestore(activeConsole)
@@ -3612,7 +5175,20 @@ class SaveToolsController(
     fun hexSaveInPlace() {
         val targetFile = _session.value.hexState.targetFile?.let(::normalizeTrustedStoragePrefix) ?: return
         val parentDir = targetFile.parentFile?.let(::normalizeTrustedStoragePrefix)
-        if (parentDir != null && File(parentDir, SavePfdEngine.PFD_FILE_NAME).isFile) {
+        val initialPfdFile = if (parentDir != null) {
+            try {
+                SavePfdEngine.findDirectRegularFileCaseAware(parentDir, SavePfdEngine.PFD_FILE_NAME).also {
+                    SavePfdEngine.findDirectRegularFileCaseAware(parentDir, SavePfdEngine.SFO_FILE_NAME)
+                    SavePfdEngine.findDirectRegularFileCaseAware(parentDir, targetFile.name)
+                }
+            } catch (t: Throwable) {
+                emitError(t)
+                return
+            }
+        } else {
+            null
+        }
+        if (parentDir != null && initialPfdFile != null) {
             if (!requirePfdCapabilitiesForEntryOrEmitCta(parentDir, targetFile.name)) {
                 return
             }
@@ -3629,7 +5205,20 @@ class SaveToolsController(
                         val buf = activeHexBuffer ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
                         buf.saveToNewFile(tempOut)
                     }
-                    if (parentDir != null && File(parentDir, SavePfdEngine.PFD_FILE_NAME).isFile) {
+                    val pfdInParent = if (parentDir != null) {
+                        SavePfdEngine.findDirectRegularFileCaseAware(parentDir, SavePfdEngine.PFD_FILE_NAME)
+                    } else {
+                        null
+                    }
+                    val sfoInParent = if (parentDir != null) {
+                        SavePfdEngine.findDirectRegularFileCaseAware(parentDir, SavePfdEngine.SFO_FILE_NAME)
+                    } else {
+                        null
+                    }
+                    if (parentDir != null) {
+                        SavePfdEngine.findDirectRegularFileCaseAware(parentDir, targetFile.name)
+                    }
+                    if (parentDir != null && pfdInParent != null) {
                         val isTemp = _session.value.openSave?.isTemporaryStaging == true &&
                             _session.value.openSave?.workingDir?.absolutePath == parentDir.absolutePath
                         mutateSaveDirectoryTransactionally(
@@ -3637,21 +5226,27 @@ class SaveToolsController(
                             txKind = "HEX_SAVE_INPLACE",
                             isTempStaging = isTemp,
                         ) { srcDir, stagingOut ->
+                            val srcPfdFile = SavePfdEngine.findDirectRegularFileCaseAware(srcDir, SavePfdEngine.PFD_FILE_NAME)
+                                ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                            SavePfdEngine.findDirectRegularFileCaseAware(srcDir, SavePfdEngine.SFO_FILE_NAME)
+                            val srcTargetFile = SavePfdEngine.findDirectRegularFileCaseAware(srcDir, targetFile.name)
+                                ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
                             val pfdInfo = SavePfdEngine.inspect(
                                 readRegularFileBytesBounded(
-                                    File(srcDir, SavePfdEngine.PFD_FILE_NAME),
+                                    srcPfdFile,
                                     SavePfdEngine.PFD_FILE_BYTES.toLong(),
                                 ),
                             )
                             val protectedNames = pfdInfo.activeEntries
                                 .filter { it.isProtected }
                                 .mapTo(LinkedHashSet()) { it.fileName }
-                            val isProtected = targetFile.name in protectedNames
-                            val needsDiscHash = !isProtected && targetFile.name != SavePfdEngine.SFO_FILE_NAME
+                            val isProtected = protectedNames.any { it.equals(srcTargetFile.name, ignoreCase = true) }
+                            val needsDiscHash = !isProtected &&
+                                !srcTargetFile.name.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)
                             ensurePfdCapabilitiesOrThrow(srcDir, requireDiscHash = needsDiscHash)
                             val workSub = File(tempRoot.toFile(), srcDir.name)
                             copyDirectoryTreeVerified(srcDir, workSub)
-                            replaceSingleFileInStaging(tempOut, SavePathSafety.resolve(workSub, targetFile.name))
+                            replaceSingleFileInStaging(tempOut, SavePathSafety.resolve(workSub, srcTargetFile.name))
                             withPfdKeys { keys, manualKey16 ->
                                 currentCoroutineContext().ensureActive()
                                 SavePfdEngine.rebuildPfd(
@@ -3673,7 +5268,7 @@ class SaveToolsController(
                             buildHexUiSnapshotLocked(reopened, targetFile, 0L, 1, canUndo = false, canRedo = false)
                         }
                     } else {
-                        if (parentDir != null && File(parentDir, SavePfdEngine.SFO_FILE_NAME).isFile) {
+                        if (parentDir != null && sfoInParent != null) {
                             createSafetyAutoBackupZip(parentDir)
                         } else {
                             backupSingleFileAsVerifiedZip(targetFile, SavePlatform.CONSOLE)
@@ -3939,72 +5534,144 @@ class SaveToolsController(
             emitSnackbar(str(R.string.save_remote_list_users_cta))
             return
         }
+        val capturedSessionGen = sessionGeneration.get()
         runOperation {
-            val payloadFile = runSaveTask(
-                title = if (isSnapshotB) str(R.string.save_sub_scan_ftp_b) else str(R.string.save_sub_scan_ftp_a),
-                detail = entry.folderName,
-                stage = TaskStage.UNPACKING,
-            ) { _, cancel ->
-                val token = SaveCancellationToken { cancel.isCancelled }
-                val cfg = buildFtpConfig(activeConsole)
-                val pullRoot = Files.createTempDirectory(
-                    workStagingRoot("ftp_snap_${if (isSnapshotB) "B" else "A"}").toPath(),
-                    "snap_",
-                )
-                val pullDir = File(pullRoot.toFile(), sanitizeFileStem(entry.folderName)).apply { mkdirs() }
-                downloadRemoteSaveDirectoryRecursive(cfg, entry.remotePath, pullDir, token)
+            if (sessionGeneration.get() != capturedSessionGen) return@runOperation
+            val pendingStageRoot = AtomicReference<Path?>(null)
+            try {
+                val (payloadFile, activeStageRoot) = try {
+                    runSaveTask(
+                        title = if (isSnapshotB) str(R.string.save_sub_scan_ftp_b) else str(R.string.save_sub_scan_ftp_a),
+                        detail = entry.folderName,
+                        stage = TaskStage.UNPACKING,
+                        requiresConsoleSession = true,
+                    ) { _, cancel ->
+                        val token = SaveCancellationToken { cancel.isCancelled }
+                        val cfg = buildFtpConfig(activeConsole)
+                        val pullRoot = Files.createTempDirectory(
+                            workStagingRoot("ftp_snap_${if (isSnapshotB) "B" else "A"}").toPath(),
+                            "snap_",
+                        )
+                        var activeRoot: Path = pullRoot
+                        var decRoot: Path? = null
+                        var taskSucceeded = false
+                        try {
+                            val pullDir = File(pullRoot.toFile(), sanitizeFileStem(entry.folderName))
+                            val entryBudget = AtomicInteger(MAX_SAVE_TREE_ENTRIES)
+                            downloadRemoteSaveDirectoryRecursive(
+                                cfg = cfg,
+                                remoteDirPath = entry.remotePath,
+                                localDestDir = pullDir,
+                                cancel = token,
+                                entryBudget = entryBudget,
+                            )
+                            token.check()
+                            currentCoroutineContext().ensureActive()
 
-                // Se houver PARAM.PFD e chaves carregadas, descriptografa para escanear valores em claro!
-                val scanDir = if (File(pullDir, SavePfdEngine.PFD_FILE_NAME).isFile && vaultStatus.value.hasCorePfdKeys) {
-                    val decRoot = Files.createTempDirectory(workStagingRoot("ftp_snap_dec").toPath(), "dec_")
-                    val decDir = File(decRoot.toFile(), pullDir.name)
-                    val ok = runCatchingCancellable {
-                        withPfdKeys { keys, manualKey16 ->
-                            SavePfdEngine.decryptProtectedFiles(pullDir, decDir, keys, manualKey16, cancel = token)
+                            // Se houver PARAM.PFD e chaves carregadas, descriptografa para escanear valores em claro!
+                            val scanDir = if (File(pullDir, SavePfdEngine.PFD_FILE_NAME).isFile && vaultStatus.value.hasCorePfdKeys) {
+                                val createdDecRoot = Files.createTempDirectory(workStagingRoot("ftp_snap_dec").toPath(), "dec_")
+                                decRoot = createdDecRoot
+                                val decDir = File(createdDecRoot.toFile(), pullDir.name)
+                                val ok = runCatchingCancellable {
+                                    withPfdKeys { keys, manualKey16 ->
+                                        SavePfdEngine.decryptProtectedFiles(pullDir, decDir, keys, manualKey16, cancel = token)
+                                    }
+                                }.isSuccess
+                                token.check()
+                                currentCoroutineContext().ensureActive()
+                                if (ok) {
+                                    activeRoot = createdDecRoot
+                                    decRoot = null
+                                    deleteTreeQuietly(pullRoot)
+                                    decDir
+                                } else {
+                                    decRoot = null
+                                    deleteTreeQuietly(createdDecRoot)
+                                    pullDir
+                                }
+                            } else {
+                                pullDir
+                            }
+                            val preferredName = _session.value.scannerState.remoteCapturePayloadName
+                            val candidate = scanDir.listFiles()
+                                ?.filter { it.isFile && it.name !in UNPROTECTED_META_FILES }
+                                ?.sortedByDescending { it.length() }
+                                ?.let { list ->
+                                    list.firstOrNull { it.name == preferredName } ?: list.firstOrNull()
+                                }
+                                ?: File(scanDir, SavePfdEngine.SFO_FILE_NAME)
+                            token.check()
+                            currentCoroutineContext().ensureActive()
+                            pendingStageRoot.set(activeRoot)
+                            taskSucceeded = true
+                            candidate to activeRoot
+                        } finally {
+                            if (!taskSucceeded) {
+                                deleteTreeQuietly(decRoot)
+                                deleteTreeQuietly(activeRoot)
+                                deleteTreeQuietly(pullRoot)
+                            }
                         }
-                    }.isSuccess
-                    if (ok) {
-                        deleteTreeQuietly(pullRoot)
-                        decDir
-                    } else {
-                        deleteTreeQuietly(decRoot)
-                        pullDir
                     }
-                } else {
-                    pullDir
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    if (sessionGeneration.get() != capturedSessionGen) return@runOperation
+                    throw t
                 }
-                val preferredName = _session.value.scannerState.remoteCapturePayloadName
-                val candidate = scanDir.listFiles()
-                    ?.filter { it.isFile && it.name !in UNPROTECTED_META_FILES }
-                    ?.sortedByDescending { it.length() }
-                    ?.let { list ->
-                        list.firstOrNull { it.name == preferredName } ?: list.firstOrNull()
+                if (sessionGeneration.get() != capturedSessionGen) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(pendingStageRoot.getAndSet(null) ?: activeStageRoot)
                     }
-                    ?: File(scanDir, SavePfdEngine.SFO_FILE_NAME)
-                candidate
-            }
-            _session.update { state ->
-                val sc = state.scannerState
-                val updated = if (isSnapshotB) {
-                    sc.copy(
-                        fileB = payloadFile,
-                        remoteCaptureTargetEntry = entry,
-                        remoteCapturePayloadName = payloadFile.name,
-                    )
-                } else {
+                    return@runOperation
+                }
+                if (!isSnapshotB) {
                     resetValueScannerSessionOnly()
-                    sc.copy(
-                        fileA = payloadFile,
-                        hasActiveSession = false,
-                        matches = emptyList(),
-                        totalMatchesShown = 0,
-                        remoteCaptureTargetEntry = entry,
-                        remoteCapturePayloadName = payloadFile.name,
-                    )
                 }
-                state.copy(scannerState = updated, activeSubScreen = SaveSubScreen.VALUE_SCANNER)
+                var committedToSession = false
+                _session.update { state ->
+                    if (sessionGeneration.get() != capturedSessionGen) {
+                        committedToSession = false
+                        state
+                    } else {
+                        committedToSession = true
+                        val sc = state.scannerState
+                        val updated = if (isSnapshotB) {
+                            sc.copy(
+                                fileB = payloadFile,
+                                remoteCaptureTargetEntry = entry,
+                                remoteCapturePayloadName = payloadFile.name,
+                            )
+                        } else {
+                            sc.copy(
+                                fileA = payloadFile,
+                                hasActiveSession = false,
+                                matches = emptyList(),
+                                totalMatchesShown = 0,
+                                remoteCaptureTargetEntry = entry,
+                                remoteCapturePayloadName = payloadFile.name,
+                            )
+                        }
+                        state.copy(scannerState = updated, activeSubScreen = SaveSubScreen.VALUE_SCANNER)
+                    }
+                }
+                if (!committedToSession) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(pendingStageRoot.getAndSet(null) ?: activeStageRoot)
+                    }
+                    return@runOperation
+                }
+                pendingStageRoot.set(null)
+                emitSnackbar(str(R.string.save_msg_done, payloadFile.name))
+            } finally {
+                val leakedRoot = pendingStageRoot.getAndSet(null)
+                if (leakedRoot != null) {
+                    withContext(NonCancellable + ioDispatcher) {
+                        deleteTreeQuietly(leakedRoot)
+                    }
+                }
             }
-            emitSnackbar(str(R.string.save_msg_done, payloadFile.name))
         }
     }
 
@@ -4016,20 +5683,30 @@ class SaveToolsController(
         dir: File,
         sourceLabel: String,
         isTempStaging: Boolean,
+        originalSourceFolderName: String? = validateOriginalSourceSegmentOrNull(dir.name),
     ): OpenSaveInspectionUi {
-        val kind = SaveDirectoryDetector.detect(dir)
-        val platform = platformForKind(kind)
-        val sfoFile = File(dir, SavePfdEngine.SFO_FILE_NAME)
-        val pfdFile = File(dir, SavePfdEngine.PFD_FILE_NAME)
+        val sfoFile = resolveCaseAwareSaveFile(dir, null, SavePfdEngine.SFO_FILE_NAME)
+        val pfdFile = resolveCaseAwareSaveFile(dir, null, SavePfdEngine.PFD_FILE_NAME)
 
-        val sfoDoc = if (sfoFile.isFile) {
+        val sfoDoc = if (sfoFile != null && sfoFile.isFile) {
             runCatchingCancellable {
                 SaveSfoDocument.parse(readRegularFileBytesBounded(sfoFile, MAX_SFO_BYTES))
             }.getOrNull()
         } else {
             null
         }
-        val pfdInspection = if (pfdFile.isFile && pfdFile.length() == SavePfdEngine.PFD_FILE_BYTES.toLong()) {
+        val detectedKind = SaveDirectoryDetector.detect(dir)
+        val kind = if (detectedKind != SaveFormatKind.UNKNOWN) {
+            detectedKind
+        } else {
+            when (sfoDoc?.category) {
+                "SD" -> SaveFormatKind.CONSOLE_FOLDER
+                "MS" -> SaveFormatKind.PORTABLE_FOLDER
+                else -> SaveFormatKind.UNKNOWN
+            }
+        }
+        val platform = platformForKind(kind)
+        val pfdInspection = if (pfdFile != null && pfdFile.isFile && pfdFile.length() == SavePfdEngine.PFD_FILE_BYTES.toLong()) {
             runCatchingCancellable {
                 SavePfdEngine.inspect(
                     readRegularFileBytesBounded(pfdFile, SavePfdEngine.PFD_FILE_BYTES.toLong()),
@@ -4065,11 +5742,12 @@ class SaveToolsController(
         val pic1 = decodeThumbnailOrNull(File(dir, "PIC1.PNG"), maxDim = 640)
 
         return OpenSaveInspectionUi(
-            displayName = sfoDoc?.title?.takeIf { it.isNotBlank() } ?: dir.name,
+            displayName = sfoDoc?.title?.takeIf { it.isNotBlank() } ?: (originalSourceFolderName ?: dir.name),
             sourcePathLabel = sourceLabel,
             workingDir = dir,
             sourceFile = null,
             isTemporaryStaging = isTempStaging,
+            originalSourceFolderName = originalSourceFolderName,
             platform = platform,
             formatKind = kind,
             isEncrypted = protectedNames.isNotEmpty(),
@@ -4084,7 +5762,12 @@ class SaveToolsController(
         )
     }
 
-    private fun inspectSingleFileInternal(file: File, sourceLabel: String): OpenSaveInspectionUi {
+    private fun inspectSingleFileInternal(
+        file: File,
+        sourceLabel: String,
+        isTempStaging: Boolean = false,
+        originalSourceFileName: String? = validateOriginalSourceSegmentOrNull(file.name),
+    ): OpenSaveInspectionUi {
         val detection = SaveDirectoryDetector.inspectFile(file)
         if (detection.kind == SaveFormatKind.SAVE_ZIP_BACKUP) {
             enforceRegularFileMaxSize(file, MAX_ZIP_INSPECT_BYTES)
@@ -4098,11 +5781,12 @@ class SaveToolsController(
                 )
             }
             return OpenSaveInspectionUi(
-                displayName = manifest.slotName.ifBlank { file.name },
+                displayName = manifest.slotName.ifBlank { originalSourceFileName ?: file.name },
                 sourcePathLabel = sourceLabel,
                 workingDir = null,
                 sourceFile = file,
-                isTemporaryStaging = false,
+                isTemporaryStaging = isTempStaging,
+                originalSourceFileName = originalSourceFileName,
                 platform = manifest.platform,
                 formatKind = SaveFormatKind.SAVE_ZIP_BACKUP,
                 isEncrypted = false,
@@ -4115,11 +5799,12 @@ class SaveToolsController(
             val psvBytes = readRegularFileBytesBounded(file, MAX_CONTAINER_FILE_BYTES)
             val psvInfo = PsvVmpVmeAndPortableEngine.inspectPsv(psvBytes)
             return OpenSaveInspectionUi(
-                displayName = psvInfo.mainName.ifBlank { file.name },
+                displayName = psvInfo.mainName.ifBlank { originalSourceFileName ?: file.name },
                 sourcePathLabel = sourceLabel,
                 workingDir = null,
                 sourceFile = file,
-                isTemporaryStaging = false,
+                isTemporaryStaging = isTempStaging,
+                originalSourceFileName = originalSourceFileName,
                 platform = if (psvInfo.saveType == 1) SavePlatform.CLASSIC_1 else SavePlatform.CLASSIC_2,
                 formatKind = psvInfo.formatKind,
                 isEncrypted = false,
@@ -4139,11 +5824,12 @@ class SaveToolsController(
             throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
         }
         return OpenSaveInspectionUi(
-            displayName = file.name,
+            displayName = originalSourceFileName ?: file.name,
             sourcePathLabel = sourceLabel,
             workingDir = null,
             sourceFile = file,
-            isTemporaryStaging = false,
+            isTemporaryStaging = isTempStaging,
+            originalSourceFileName = originalSourceFileName,
             platform = platformForKind(detection.kind),
             formatKind = detection.kind,
             isEncrypted = detection.isEncrypted,
@@ -4164,22 +5850,48 @@ class SaveToolsController(
         else -> null
     }
 
-    private fun applyInspectedSave(inspected: OpenSaveInspectionUi) {
+    private fun applyInspectedSave(
+        inspected: OpenSaveInspectionUi,
+        ownedTempDir: File? = null,
+        expectedGeneration: Long? = null,
+    ): Boolean {
+        val toDelete: File? = synchronized(inspectionTempLock) {
+            if (expectedGeneration != null && inspectGeneration.get() != expectedGeneration) {
+                return false
+            }
+            val prev = inspectionTempDir
+            inspectionTempDir = ownedTempDir
+            if (prev != null &&
+                (ownedTempDir == null || normalizeTrustedStoragePrefix(prev).path != normalizeTrustedStoragePrefix(ownedTempDir).path)
+            ) {
+                prev
+            } else {
+                null
+            }
+        }
+        if (toDelete != null) {
+            deleteTreeQuietly(toDelete.toPath())
+        }
         val defaultPayload = inspected.entries
             .firstOrNull { !it.isDirectory && it.relativePath !in UNPROTECTED_META_FILES }
             ?.relativePath
-        _session.update {
-            it.copy(
-                openSave = inspected,
-                selectedPayloadForExport = defaultPayload,
-            )
+        var applied = false
+        _session.update { state ->
+            if (expectedGeneration != null && inspectGeneration.get() != expectedGeneration) {
+                state
+            } else {
+                applied = true
+                state.copy(
+                    openSave = inspected,
+                    selectedPayloadForExport = defaultPayload,
+                )
+            }
         }
+        return applied
     }
 
     private fun reloadOpenDirectory(dir: File) {
-        if (dir.isDirectory) {
-            openLocalSaveFolder(dir, recordRecent = false, preserveManualKeyIfSameDir = true)
-        }
+        openLocalSaveFolder(dir, recordRecent = false, preserveManualKeyIfSameDir = true)
     }
 
     private fun routeCardOrContainerIfApplicable(file: File, kind: SaveFormatKind) {
@@ -4213,7 +5925,11 @@ class SaveToolsController(
         } finally {
             rawPsid?.fill(0)
         }
-        val uid = paramsUserId1?.takeIf { it != 0u }?.toString()?.padStart(8, '0')
+        val uid = paramsUserId1
+            ?.takeIf { it != 0u }
+            ?.toString()
+            ?.padStart(8, '0')
+            ?.let(SaveSecretMasker::maskHexOrNull)
         val specialKeys = listKeys().filter { formatOf(it) == SaveSfoDocument.FORMAT_UTF8_SPECIAL }
         return SaveSfoSummaryUi(
             title = title.orEmpty(),
@@ -4413,26 +6129,65 @@ class SaveToolsController(
         originalDir: File,
         verifyPfdCrypto: Boolean,
         requireProtectedKeysForVerify: Boolean,
+        explicitPfdKeys: PfdKeyMaterial? = null,
+        allowGlobalManualKey: Boolean = true,
     ) {
         if (!Files.isDirectory(preparedDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
             throw SaveKitException(SaveErrorCode.INVALID_INPUT)
         }
-        val sfoFile = File(preparedDir, SavePfdEngine.SFO_FILE_NAME)
-        if (sfoFile.isFile) {
+        val sfoFile = resolveCaseAwareSaveFile(preparedDir, null, SavePfdEngine.SFO_FILE_NAME)
+        val sfoDirHint = if (sfoFile != null && sfoFile.isFile) {
             SaveSfoDocument.parse(readRegularFileBytesBounded(sfoFile, MAX_SFO_BYTES))
+                .savedataDirectory
+                ?.takeIf { it.isNotBlank() }
+        } else {
+            null
         }
-        val pfdFile = File(preparedDir, SavePfdEngine.PFD_FILE_NAME)
-        if (pfdFile.isFile) {
+        val pfdFile = resolveCaseAwareSaveFile(preparedDir, null, SavePfdEngine.PFD_FILE_NAME)
+        if (pfdFile != null && pfdFile.isFile) {
             if (verifyPfdCrypto) {
-                withPfdKeys { keys, manualKey16 ->
+                if (explicitPfdKeys != null) {
                     val report = SavePfdEngine.verifyDirectory(
-                        preparedDir,
-                        keys,
-                        manualKey16,
+                        saveDir = preparedDir,
+                        keys = explicitPfdKeys,
+                        secureFileId16 = null,
                         requireProtectedFileKeys = requireProtectedKeysForVerify,
+                        savedataDirectory = sfoDirHint,
                     )
                     if (!report.isValid || report.suspectedUnlockSavedataMutation) {
                         throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                    }
+                } else if (!allowGlobalManualKey) {
+                    val snapshot = saveVault.loadSnapshot() ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    var batchKeys: PfdKeyMaterial? = null
+                    try {
+                        batchKeys = buildPfdKeyMaterialFromSnapshot(snapshot)
+                        val report = SavePfdEngine.verifyDirectory(
+                            saveDir = preparedDir,
+                            keys = batchKeys,
+                            secureFileId16 = null,
+                            requireProtectedFileKeys = requireProtectedKeysForVerify,
+                            savedataDirectory = sfoDirHint,
+                        )
+                        if (!report.isValid || report.suspectedUnlockSavedataMutation) {
+                            throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                        }
+                    } finally {
+                        batchKeys?.clear()
+                        snapshot.clear()
+                    }
+                } else {
+                    withPfdKeys { keys, manualKey16 ->
+                        val report = SavePfdEngine.verifyDirectory(
+                            saveDir = preparedDir,
+                            keys = keys,
+                            secureFileId16 = manualKey16,
+                            requireProtectedFileKeys = requireProtectedKeysForVerify,
+                            savedataDirectory = sfoDirHint,
+                        )
+                        if (!report.isValid || report.suspectedUnlockSavedataMutation) {
+                            throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                        }
                     }
                 }
             } else {
@@ -4445,11 +6200,23 @@ class SaveToolsController(
         saveDir: File,
         requireDiscHash: Boolean,
     ): Boolean {
-        val pfdFile = File(saveDir, SavePfdEngine.PFD_FILE_NAME)
+        val pfdFile = runCatchingCancellable {
+            resolveCaseAwareSaveFile(saveDir, null, SavePfdEngine.PFD_FILE_NAME)
+        }.getOrElse { return false } ?: return true
         if (!pfdFile.isFile) return true
         val pfdInfo = runCatchingCancellable {
             SavePfdEngine.inspect(readRegularFileBytesBounded(pfdFile, SavePfdEngine.PFD_FILE_BYTES.toLong()))
         }.getOrNull() ?: return false
+        val sfoDirHint = runCatchingCancellable {
+            val sfoFile = resolveCaseAwareSaveFile(saveDir, null, SavePfdEngine.SFO_FILE_NAME)
+            if (sfoFile != null && sfoFile.isFile) {
+                SaveSfoDocument.parse(readRegularFileBytesBounded(sfoFile, MAX_SFO_BYTES))
+                    .savedataDirectory
+                    ?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+        }.getOrNull()
 
         val snapshot = saveVault.loadSnapshot() ?: return false
         var keys: PfdKeyMaterial? = null
@@ -4472,7 +6239,11 @@ class SaveToolsController(
                     if (manualKey != null) {
                         true
                     } else {
-                        val resolved = keys.resolveSecureFileId(saveDir.name, entry.fileName)
+                        val resolved = keys.resolveSecureFileId(
+                            dirName = saveDir.name,
+                            fileName = entry.fileName,
+                            savedataDirectory = sfoDirHint,
+                        )
                         val ok = resolved != null
                         resolved?.fill(0)
                         ok
@@ -4507,7 +6278,12 @@ class SaveToolsController(
     }
 
     private fun requirePfdCapabilitiesForPatchOrEmitCta(saveDir: File): Boolean {
-        val pfdFile = File(saveDir, SavePfdEngine.PFD_FILE_NAME)
+        val pfdFile = runCatchingCancellable {
+            resolveCaseAwareSaveFile(saveDir, null, SavePfdEngine.PFD_FILE_NAME)
+        }.getOrElse { err ->
+            emitError(err)
+            return false
+        } ?: return true
         if (!pfdFile.isFile) return true
         val pfdInfo = runCatchingCancellable {
             SavePfdEngine.inspect(readRegularFileBytesBounded(pfdFile, SavePfdEngine.PFD_FILE_BYTES.toLong()))
@@ -4521,7 +6297,12 @@ class SaveToolsController(
     }
 
     private fun requirePfdCapabilitiesForEntryOrEmitCta(saveDir: File, relativeName: String): Boolean {
-        val pfdFile = File(saveDir, SavePfdEngine.PFD_FILE_NAME)
+        val pfdFile = runCatchingCancellable {
+            resolveCaseAwareSaveFile(saveDir, null, SavePfdEngine.PFD_FILE_NAME)
+        }.getOrElse { err ->
+            emitError(err)
+            return false
+        } ?: return true
         if (!pfdFile.isFile) return true
         val pfdInfo = runCatchingCancellable {
             SavePfdEngine.inspect(readRegularFileBytesBounded(pfdFile, SavePfdEngine.PFD_FILE_BYTES.toLong()))
@@ -4530,8 +6311,8 @@ class SaveToolsController(
             emitError(SaveKitException(SaveErrorCode.CORRUPT_HEADER))
             return false
         }
-        val isProtected = pfdInfo.activeEntries.any { it.fileName == relativeName && it.isProtected }
-        val needsDiscHash = !isProtected && relativeName != SavePfdEngine.SFO_FILE_NAME
+        val isProtected = pfdInfo.activeEntries.any { it.fileName.equals(relativeName, ignoreCase = true) && it.isProtected }
+        val needsDiscHash = !isProtected && !relativeName.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)
         return requirePfdCapabilitiesOrEmitCta(saveDir, requireDiscHash = needsDiscHash)
     }
 
@@ -4620,34 +6401,62 @@ class SaveToolsController(
         overwrite: Boolean = false,
     ): FtpTargetConfig = FtpTargetConfig(
         host = ConsoleWebmanClient.sanitizeHost(console.host),
-        port = ConsoleFtpClient.DEFAULT_FTP_PORT,
+        port = ftpPortOverride ?: ConsoleFtpClient.DEFAULT_FTP_PORT,
         username = ConsoleFtpClient.DEFAULT_ANONYMOUS_USER,
         password = console.adminPassword.ifBlank { ConsoleFtpClient.DEFAULT_ANONYMOUS_PASS },
         remoteDir = remoteDir,
         overwriteExisting = overwrite,
     )
 
-    private suspend fun downloadRemoteSaveDirectoryRecursive(
+    internal suspend fun downloadRemoteSaveDirectoryRecursive(
         cfg: FtpTargetConfig,
         remoteDirPath: String,
         localDestDir: File,
         cancel: SaveCancellationToken,
         segmentDepth: Int = 1,
+        entryBudget: AtomicInteger = AtomicInteger(MAX_SAVE_TREE_ENTRIES),
     ) {
         cancel.check()
         currentCoroutineContext().ensureActive()
-        localDestDir.mkdirs()
-        val entries = ftpClient.listDirectory(cfg, remoteDirPath)
-        if (entries.isNotEmpty() && segmentDepth > MAX_SAVE_TREE_DEPTH) {
+        if (entryBudget.get() < 0) {
             throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
         }
-        for (entry in entries) {
+        val rawEntries = try {
+            ftpClient.listDirectory(
+                config = cfg,
+                remotePath = remoteDirPath,
+                strict = true,
+                maxEntries = entryBudget.get().coerceAtLeast(0),
+            )
+        } catch (ftpErr: ConsoleFtpException) {
+            if (ftpErr.code == FtpErrorCode.TOO_LARGE) {
+                entryBudget.set(-1)
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED, ftpErr.message, ftpErr)
+            }
+            throw ftpErr
+        }
+        if (rawEntries.isNotEmpty() && segmentDepth > MAX_SAVE_TREE_DEPTH) {
+            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        }
+        val remainingBefore = entryBudget.get().coerceAtLeast(0)
+        val maxAccumulated = remainingBefore + 1
+        val entries = ArrayList<FtpRemoteEntry>(minOf(rawEntries.size, maxAccumulated))
+        for (raw in rawEntries) {
             cancel.check()
             currentCoroutineContext().ensureActive()
             if (segmentDepth > MAX_SAVE_TREE_DEPTH) {
                 throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
             }
-            SavePathSafety.validateRelative(entry.name)
+            entries += raw
+            if (entryBudget.decrementAndGet() < 0 || entries.size >= maxAccumulated) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            SavePathSafety.validateRelative(raw.name)
+        }
+        localDestDir.mkdirs()
+        for (entry in entries) {
+            cancel.check()
+            currentCoroutineContext().ensureActive()
             val localChild = SavePathSafety.resolve(localDestDir, entry.name)
             if (entry.isDirectory) {
                 downloadRemoteSaveDirectoryRecursive(
@@ -4656,6 +6465,7 @@ class SaveToolsController(
                     localDestDir = localChild,
                     cancel = cancel,
                     segmentDepth = segmentDepth + 1,
+                    entryBudget = entryBudget,
                 )
             } else {
                 Files.newOutputStream(
@@ -4809,30 +6619,35 @@ class SaveToolsController(
                     useCaches = false
                     setRequestProperty("Connection", "close")
                 }
+                val acc = ZeroingByteAccumulator(4096)
+                val buf = ByteArray(4096)
+                var rawBytes: ByteArray? = null
                 try {
                     val status = conn.responseCode
                     val stream = if (status in 200..399) conn.inputStream else conn.errorStream
-                    val bytes = ByteArrayOutputStream()
                     if (stream != null) {
                         stream.use { input ->
-                            val buf = ByteArray(4096)
                             var total = 0
                             while (total < 262_144) {
                                 currentCoroutineContext().ensureActive()
                                 val r = input.read(buf)
                                 if (r < 0) break
-                                bytes.write(buf, 0, r)
+                                acc.write(buf, 0, r)
                                 total += r
                             }
                         }
                     }
-                    status to bytes.toByteArray().toString(Charsets.UTF_8)
+                    rawBytes = acc.toByteArray()
+                    status to rawBytes.toString(Charsets.UTF_8)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Exception) {
                     currentCoroutineContext().ensureActive()
                     -1 to ""
                 } finally {
+                    rawBytes?.fill(0)
+                    buf.fill(0)
+                    acc.clear()
                     conn.disconnect()
                 }
             }
@@ -4983,11 +6798,19 @@ class SaveToolsController(
     }
 
     private data class UsbSafExportPlan(
+        val usbRootKey: String,
+        val expectedRootDocUri: Uri?,
+        val expectedSourceDirPath: String?,
+        val expectedSourceFilePath: String?,
         val parentSegments: List<String>,
         val targetName: String,
         val isDirectoryExport: Boolean,
         val hasCollision: Boolean,
+        val collidingTargetUri: Uri?,
+        val collidingTargetExactName: String?,
+        val collidingTargetWasDirectory: Boolean?,
         val displayPath: String,
+        val exactTargetIdentity: String,
     )
 
     internal fun resolveRestoreDestination(
@@ -5014,6 +6837,9 @@ class SaveToolsController(
     private fun isCardExtension(ext: String): Boolean =
         ext.lowercase(Locale.ROOT) in CARD_FILE_EXTENSIONS
 
+    private fun resolveSafTree(uri: Uri?, key: String = uri?.toString().orEmpty()): DocumentFile? =
+        safTreeResolver(context, uri, key)
+
     private fun copyUriToFileBounded(uri: Uri, dest: File, maxBytes: Long) {
         dest.parentFile?.mkdirs()
         context.contentResolver.openInputStream(uri)?.use { input ->
@@ -5036,6 +6862,40 @@ class SaveToolsController(
         } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
     }
 
+    private fun copySafDocToFileBounded(doc: DocumentFile, dest: File, maxBytes: Long) {
+        dest.parentFile?.mkdirs()
+        safDocInputOpener(context, doc)?.use { input ->
+            Files.newOutputStream(
+                dest.toPath(),
+                StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE,
+                LinkOption.NOFOLLOW_LINKS,
+            ).buffered().use { out ->
+                val buf = ByteArray(65_536)
+                var total = 0L
+                while (true) {
+                    val r = input.read(buf)
+                    if (r < 0) break
+                    total += r
+                    if (total > maxBytes) throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    out.write(buf, 0, r)
+                }
+            }
+        } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+    }
+
+    private fun streamSafChildrenStrict(
+        dir: DocumentFile,
+        treeUri: Uri? = null,
+        onEntry: (SafQueriedEntry) -> Boolean,
+    ) = streamSafChildrenStrictStatic(
+        dir = dir,
+        context = context,
+        treeUri = treeUri,
+        queryOpener = safChildrenQueryOpener,
+        onEntry = onEntry,
+    )
+
     private fun copyDocumentTreeToDirBounded(
         tree: DocumentFile,
         destDir: File,
@@ -5043,114 +6903,414 @@ class SaveToolsController(
         maxTotalBytes: Long,
         currentBytes: LongArray = LongArray(1),
         currentSegmentDepth: Int = 1,
+        maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        totalEntries: IntArray = IntArray(1),
+        treeUri: Uri? = null,
     ) {
         destDir.mkdirs()
-        val children = tree.listFiles()
-        if (children.isNotEmpty() && currentSegmentDepth > maxDepth) {
-            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-        }
-        for (child in children) {
-            val name = child.name ?: continue
+        val seenUpper = HashSet<String>()
+        val childEntries = ArrayList<Pair<String, SafQueriedEntry>>()
+        streamSafChildrenStrict(tree, treeUri = treeUri) { entry ->
             if (currentSegmentDepth > maxDepth) {
                 throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
             }
-            SavePathSafety.validateRelative(name)
+            if (++totalEntries[0] > maxEntries) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val name = validateSafQueriedEntryStrict(entry)
+            if (!seenUpper.add(name.uppercase(Locale.ROOT))) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            childEntries += name to entry
+            true
+        }
+        for ((name, child) in childEntries) {
             val target = SavePathSafety.resolve(destDir, name)
+            val (_, childDoc) = corroborateSafEntryAndBackingDocStrict(child)
             if (child.isDirectory) {
                 copyDocumentTreeToDirBounded(
-                    tree = child,
+                    tree = childDoc,
                     destDir = target,
                     maxDepth = maxDepth,
                     maxTotalBytes = maxTotalBytes,
                     currentBytes = currentBytes,
                     currentSegmentDepth = currentSegmentDepth + 1,
+                    maxEntries = maxEntries,
+                    totalEntries = totalEntries,
+                    treeUri = treeUri,
                 )
             } else if (child.isFile) {
                 val len = child.length().coerceAtLeast(0L)
                 if (currentBytes[0] + len > maxTotalBytes) {
                     throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
                 }
-                copyUriToFileBounded(child.uri, target, maxTotalBytes - currentBytes[0])
+                copySafDocToFileBounded(childDoc, target, maxTotalBytes - currentBytes[0])
                 currentBytes[0] += target.length()
+            } else {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
             }
         }
     }
 
-    private fun findSafSubpathOrNull(root: DocumentFile, segments: List<String>): DocumentFile? {
+    private fun validateSafSingleSegmentExact(segment: String): String {
+        if (segment.isBlank() || '/' in segment || '\\' in segment || segment == "." || segment == "..") {
+            throw SaveKitException(SaveErrorCode.PATH_TRAVERSAL)
+        }
+        SavePathSafety.validateRelative(segment)
+        return segment
+    }
+
+    private fun validateUsbExportSegmentExact(rawSegment: String): String {
+        if (rawSegment.isBlank()) {
+            throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+        }
+        val exact = validateSafSingleSegmentExact(rawSegment)
+        if (exact.toByteArray(Charsets.UTF_8).size > 255) {
+            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        }
+        return exact
+    }
+
+    private fun validateOriginalSourceSegmentOrNull(rawSegment: String?): String? {
+        val candidate = rawSegment?.takeIf { it.isNotBlank() } ?: return null
+        return runCatchingCancellable { validateUsbExportSegmentExact(candidate) }.getOrNull()
+    }
+
+    private fun safeStagingFolderName(rawFolderName: String): String {
+        val validated = runCatchingCancellable { validateSafSingleSegmentExact(rawFolderName) }.getOrNull()
+        return if (validated != null && validated.toByteArray(Charsets.UTF_8).size <= 240) {
+            validated
+        } else {
+            sanitizeFileStem(rawFolderName)
+        }
+    }
+
+    private fun findSafDirectChildWithRegularCountStrict(
+        parent: DocumentFile,
+        exactName: String,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+    ): Pair<SafQueriedEntry?, Int> {
+        val target = validateSafSingleSegmentExact(exactName)
+        val cleanOwnedStaging = if (ownedStagingNames.isEmpty()) {
+            emptySet()
+        } else {
+            ownedStagingNames.mapTo(HashSet(ownedStagingNames.size)) { validateSafSingleSegmentExact(it) }
+        }
+        val maxTotalEntries = MAX_SAVE_TREE_ENTRIES + cleanOwnedStaging.size
+        val seenNames = HashSet<String>()
+        val matches = ArrayList<SafQueriedEntry>(1)
+        var totalCount = 0
+        var nonStagingCount = 0
+        streamSafChildrenStrict(parent, treeUri = treeUri) { child ->
+            if (++totalCount > maxTotalEntries) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val cname = validateSafQueriedEntryStrict(child)
+            if (!seenNames.add(cname)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            if (cname !in cleanOwnedStaging) {
+                if (++nonStagingCount > MAX_SAVE_TREE_ENTRIES) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+            }
+            if (cname == target) {
+                matches += child
+            }
+            true
+        }
+        if (matches.size > 1) {
+            throw SaveKitException(SaveErrorCode.IO_ERROR)
+        }
+        val matched = matches.singleOrNull() ?: return null to nonStagingCount
+        corroborateSafEntryAndBackingDocStrict(matched)
+        return matched to nonStagingCount
+    }
+
+    private fun findSafDirectChildEntryStrictOrNull(
+        parent: DocumentFile,
+        exactName: String,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+    ): SafQueriedEntry? = findSafDirectChildWithRegularCountStrict(
+        parent = parent,
+        exactName = exactName,
+        treeUri = treeUri,
+        ownedStagingNames = ownedStagingNames,
+    ).first
+
+    private fun findSafDirectChildStrictOrNull(
+        parent: DocumentFile,
+        exactName: String,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+    ): DocumentFile? = findSafDirectChildEntryStrictOrNull(
+        parent = parent,
+        exactName = exactName,
+        treeUri = treeUri,
+        ownedStagingNames = ownedStagingNames,
+    )?.resolveDocumentFile()
+
+    private fun findExactOrCaseSafChildEntryValidated(
+        parent: DocumentFile,
+        targetName: String,
+        allowCaseInsensitiveMatch: Boolean,
+        treeUri: Uri? = null,
+    ): SafQueriedEntry? {
+        val exactTarget = validateSafSingleSegmentExact(targetName)
+        var exactHit: SafQueriedEntry? = null
+        val caseHits = ArrayList<SafQueriedEntry>(1)
+        val seenNames = HashSet<String>()
+        var count = 0
+        streamSafChildrenStrict(parent, treeUri = treeUri) { child ->
+            if (++count > MAX_SAVE_TREE_ENTRIES) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val (cname, _) = corroborateSafEntryAndBackingDocStrict(child)
+            if (!seenNames.add(cname)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            if (cname == exactTarget) {
+                exactHit = child
+            } else if (allowCaseInsensitiveMatch && cname.equals(exactTarget, ignoreCase = true)) {
+                caseHits += child
+            }
+            true
+        }
+        if (exactHit != null) {
+            if (allowCaseInsensitiveMatch && caseHits.isNotEmpty()) {
+                throw SaveKitException(SaveErrorCode.INVALID_FORMAT)
+            }
+            return exactHit
+        }
+        if (caseHits.size > 1) {
+            throw SaveKitException(SaveErrorCode.INVALID_FORMAT)
+        }
+        return caseHits.singleOrNull()
+    }
+
+    private fun findSafSubpathStrictSingleOrNull(
+        root: DocumentFile,
+        segments: List<String>,
+        treeUri: Uri? = null,
+    ): DocumentFile? {
         var cur: DocumentFile = root
         for (seg in segments) {
-            val clean = sanitizeFileStem(seg)
-            val next = cur.findFile(clean)?.takeIf { it.isDirectory } ?: return null
-            cur = next
+            val exact = validateSafSingleSegmentExact(seg)
+            val hits = ArrayList<SafQueriedEntry>(1)
+            var count = 0
+            streamSafChildrenStrict(cur, treeUri = treeUri) { child ->
+                if (++count > MAX_SAVE_TREE_ENTRIES) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                val cname = validateSafQueriedEntryStrict(child)
+                if (cname == exact) {
+                    hits += child
+                }
+                true
+            }
+            if (hits.isEmpty()) return null
+            if (hits.size > 1) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val matched = hits.single()
+            val (_, resolvedDir) = corroborateSafEntryAndBackingDocStrict(matched)
+            if (!matched.isDirectory || matched.isFile) return null
+            cur = resolvedDir
         }
         return cur
     }
 
-    private fun ensureSafSubpath(root: DocumentFile, segments: List<String>): DocumentFile {
+    private fun findSafSubpathOrNull(
+        root: DocumentFile,
+        segments: List<String>,
+        treeUri: Uri? = null,
+    ): DocumentFile? = findSafSubpathStrictSingleOrNull(root, segments, treeUri = treeUri)
+
+    private fun ensureSafSubpath(
+        root: DocumentFile,
+        segments: List<String>,
+        treeUri: Uri? = null,
+    ): DocumentFile {
         var cur = root
         for (seg in segments) {
-            val clean = sanitizeFileStem(seg)
-            val existing = cur.findFile(clean)?.takeIf { it.isDirectory }
-            cur = existing ?: cur.createDirectory(clean)
-                ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+            val exact = validateUsbExportSegmentExact(seg)
+            val existingEntry = findExactOrCaseSafChildEntryValidated(cur, exact, allowCaseInsensitiveMatch = false, treeUri = treeUri)
+            if (existingEntry != null) {
+                if (!existingEntry.isDirectory || existingEntry.isFile) {
+                    throw SaveKitException(SaveErrorCode.FILE_EXISTS)
+                }
+                val (_, existingDir) = corroborateSafEntryAndBackingDocStrict(existingEntry)
+                cur = existingDir
+            } else {
+                val created = cur.createDirectory(exact)
+                    ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+                val createdName = validateSafChildDocumentStrict(created)
+                if (!created.isDirectory || created.isFile || createdName != exact) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                cur = created
+            }
         }
         return cur
     }
 
-    private fun prepareUsbSafExportPlan(current: OpenSaveInspectionUi, rootTree: DocumentFile): UsbSafExportPlan {
+    private fun resolveExportFolderNameExact(current: OpenSaveInspectionUi, normWorkingDir: File): String {
+        val sfoDirCandidate = current.sfoSummary?.savedataDirectory
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { raw -> runCatchingCancellable { validateUsbExportSegmentExact(raw) }.getOrNull() }
+        val origFolderCandidate = current.originalSourceFolderName
+            ?.takeIf { it.isNotEmpty() }
+            ?.let(::validateUsbExportSegmentExact)
+        return sfoDirCandidate
+            ?: origFolderCandidate
+            ?: validateUsbExportSegmentExact(normWorkingDir.name)
+    }
+
+    private fun resolveExportFileNameExact(current: OpenSaveInspectionUi, normSourceFile: File): String {
+        val origFileCandidate = current.originalSourceFileName
+            ?.takeIf { it.isNotEmpty() }
+            ?.let(::validateUsbExportSegmentExact)
+            ?: current.originalSourceFolderName
+                ?.takeIf { it.isNotEmpty() }
+                ?.let(::validateUsbExportSegmentExact)
+        return origFileCandidate ?: validateUsbExportSegmentExact(normSourceFile.name)
+    }
+
+    private fun hasAnySafChildrenStrict(dir: DocumentFile, treeUri: Uri? = null): Boolean {
+        var hasAny = false
+        var count = 0
+        streamSafChildrenStrict(dir, treeUri = treeUri) { child ->
+            if (++count > MAX_SAVE_TREE_ENTRIES) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            validateSafQueriedEntryStrict(child)
+            hasAny = true
+            true
+        }
+        return hasAny
+    }
+
+    private fun prepareUsbSafExportPlan(
+        current: OpenSaveInspectionUi,
+        usbRootKey: String,
+        rootTree: DocumentFile,
+    ): UsbSafExportPlan {
+        val rootTreeUri = runCatching { rootTree.uri }.getOrNull()
         val normSourceFile = current.sourceFile?.let(::normalizeTrustedStoragePrefix)
         val normWorkingDir = current.workingDir?.let(::normalizeTrustedStoragePrefix)
         val (parentSegments, targetName, isDir) = when {
             normSourceFile != null &&
                 (current.formatKind == SaveFormatKind.PSV_TYPE1 || current.formatKind == SaveFormatKind.PSV_TYPE2) -> {
                 enforceRegularFileMaxSize(normSourceFile, MAX_CONTAINER_FILE_BYTES)
-                Triple(listOf(USB_CONSOLE_ROOT, "EXPORT", "PSV"), sanitizeFileName(normSourceFile.name), false)
+                val exactFileName = resolveExportFileNameExact(current, normSourceFile)
+                Triple(listOf(USB_CONSOLE_ROOT, "EXPORT", "PSV"), exactFileName, false)
             }
             normWorkingDir != null && current.formatKind == SaveFormatKind.PORTABLE_FOLDER -> {
                 computeDirectoryInventory(normWorkingDir, maxDepth = MAX_SAVE_TREE_DEPTH)
-                val folderName = sanitizeFileStem(current.sfoSummary?.savedataDirectory ?: normWorkingDir.name)
+                val folderName = resolveExportFolderNameExact(current, normWorkingDir)
                 Triple(listOf(USB_PORTABLE_ROOT, "SAVEDATA"), folderName, true)
             }
             normWorkingDir != null -> {
                 computeDirectoryInventory(normWorkingDir, maxDepth = MAX_SAVE_TREE_DEPTH)
-                val folderName = sanitizeFileStem(current.sfoSummary?.savedataDirectory ?: normWorkingDir.name)
+                val folderName = resolveExportFolderNameExact(current, normWorkingDir)
                 Triple(listOf(USB_CONSOLE_ROOT, "SAVEDATA"), folderName, true)
             }
             normSourceFile != null -> {
                 enforceRegularFileMaxSize(normSourceFile, MAX_PAYLOAD_EXPORT_BYTES)
-                Triple(emptyList(), sanitizeFileName(normSourceFile.name), false)
+                val exactFileName = resolveExportFileNameExact(current, normSourceFile)
+                Triple(emptyList(), exactFileName, false)
             }
             else -> throw SaveKitException(SaveErrorCode.INVALID_INPUT)
         }
 
-        val existingParent = findSafSubpathOrNull(rootTree, parentSegments)
-        val collidingDoc = existingParent?.findFile(targetName)
+        val existingParent = findSafSubpathOrNull(rootTree, parentSegments, treeUri = rootTreeUri)
+        val collidingEntry = if (existingParent != null) {
+            findExactOrCaseSafChildEntryValidated(
+                parent = existingParent,
+                targetName = targetName,
+                allowCaseInsensitiveMatch = true,
+                treeUri = rootTreeUri,
+            )
+        } else {
+            null
+        }
+        val collidingDoc = collidingEntry?.let { corroborateSafEntryAndBackingDocStrict(it).second }
         val hasCollision = when {
-            collidingDoc == null -> false
-            collidingDoc.isDirectory -> collidingDoc.listFiles().isNotEmpty() || !isDir
+            collidingEntry == null -> false
+            collidingEntry.isDirectory -> hasAnySafChildrenStrict(collidingDoc!!, treeUri = rootTreeUri) || !isDir
             else -> true
         }
         val displayPath = (parentSegments + targetName).joinToString("/")
+        val collidingUri = collidingEntry?.effectiveUri ?: runCatching { collidingDoc?.uri }.getOrNull()
+        val exactTargetIdentity = buildString {
+            if (usbRootKey.isNotEmpty()) append(usbRootKey.trimEnd('/')).append('/')
+            append(displayPath)
+            if (collidingUri != null) append("#").append(collidingUri)
+        }
         return UsbSafExportPlan(
+            usbRootKey = usbRootKey,
+            expectedRootDocUri = rootTreeUri,
+            expectedSourceDirPath = normWorkingDir?.path,
+            expectedSourceFilePath = normSourceFile?.path,
             parentSegments = parentSegments,
             targetName = targetName,
             isDirectoryExport = isDir,
             hasCollision = hasCollision,
+            collidingTargetUri = collidingUri,
+            collidingTargetExactName = collidingEntry?.name,
+            collidingTargetWasDirectory = collidingEntry?.isDirectory,
             displayPath = displayPath,
+            exactTargetIdentity = exactTargetIdentity,
         )
     }
 
     private fun executeUsbSafExportPlan(
         current: OpenSaveInspectionUi,
+        usbRootKey: String,
         rootTree: DocumentFile,
         plan: UsbSafExportPlan,
         backupExistingFirst: Boolean,
     ): Int {
-        val parentDoc = ensureSafSubpath(rootTree, plan.parentSegments)
-        val existingDoc = parentDoc.findFile(plan.targetName)
-        if (existingDoc != null) {
-            val isNonEmptyCollision = if (existingDoc.isDirectory) {
-                existingDoc.listFiles().isNotEmpty() || !plan.isDirectoryExport
+        val rootTreeUri = runCatching { rootTree.uri }.getOrNull()
+        if (usbRootKey != plan.usbRootKey ||
+            rootTreeUri != plan.expectedRootDocUri
+        ) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val parentDoc = ensureSafSubpath(rootTree, plan.parentSegments, treeUri = rootTreeUri)
+        val existingEntry = findExactOrCaseSafChildEntryValidated(
+            parent = parentDoc,
+            targetName = plan.targetName,
+            allowCaseInsensitiveMatch = true,
+            treeUri = rootTreeUri,
+        )
+        val existingDoc = existingEntry?.let { corroborateSafEntryAndBackingDocStrict(it).second }
+        if (plan.hasCollision) {
+            val actualExistingUri = existingEntry?.effectiveUri ?: runCatching { existingDoc?.uri }.getOrNull()
+            if (existingEntry == null ||
+                existingDoc == null ||
+                existingEntry.name != plan.collidingTargetExactName ||
+                existingEntry.isDirectory != plan.collidingTargetWasDirectory ||
+                actualExistingUri != plan.collidingTargetUri
+            ) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+        }
+        if (existingEntry != null && existingDoc != null) {
+            if (existingEntry.isDirectory) {
+                prevalidateSafSubtreeBeforePrune(
+                    safDir = existingDoc,
+                    depth = 1,
+                    context = context,
+                    treeUri = rootTreeUri,
+                    queryOpener = safChildrenQueryOpener,
+                )
+            }
+            val isNonEmptyCollision = if (existingEntry.isDirectory) {
+                hasAnySafChildrenStrict(existingDoc, treeUri = rootTreeUri) || !plan.isDirectoryExport
             } else {
                 true
             }
@@ -5159,9 +7319,10 @@ class SaveToolsController(
             }
             if (isNonEmptyCollision) {
                 backupExistingSafNodeAsVerifiedZip(
-                    safNode = existingDoc,
+                    safEntry = existingEntry,
                     fallbackName = plan.targetName,
                     platform = current.platform,
+                    treeUri = rootTreeUri,
                 )
             }
         }
@@ -5169,72 +7330,264 @@ class SaveToolsController(
         return if (plan.isDirectoryExport) {
             val localDir = current.workingDir?.let(::normalizeTrustedStoragePrefix)
                 ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
-            if (existingDoc != null && !existingDoc.isDirectory) {
-                if (!existingDoc.delete()) throw SaveKitException(SaveErrorCode.IO_ERROR)
+            if (localDir.path != plan.expectedSourceDirPath) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
             }
-            val saveDest = parentDoc.findFile(plan.targetName)?.takeIf { it.isDirectory }
-                ?: parentDoc.createDirectory(plan.targetName)
-                ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-            copyLocalDirToSafDir(localDir, saveDest)
+            if (existingEntry != null && !existingEntry.isDirectory) {
+                if (!deleteSafConfirmedFileStrict(existingEntry)) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+            }
+            if (existingEntry != null && existingDoc != null && existingEntry.isDirectory && existingEntry.name != plan.targetName) {
+                if (!safDocRenamer(existingDoc, plan.targetName)) {
+                    if (!deleteSafTreeRecursive(existingDoc, expectedDirEntry = existingEntry, treeUri = rootTreeUri)) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR)
+                    }
+                }
+            }
+            val saveDestEntry = findExactOrCaseSafChildEntryValidated(
+                parent = parentDoc,
+                targetName = plan.targetName,
+                allowCaseInsensitiveMatch = false,
+                treeUri = rootTreeUri,
+            )
+            val saveDest = if (saveDestEntry != null) {
+                if (!saveDestEntry.isDirectory || saveDestEntry.isFile || saveDestEntry.name != plan.targetName) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                corroborateSafEntryAndBackingDocStrict(saveDestEntry).second
+            } else {
+                val created = parentDoc.createDirectory(plan.targetName)
+                    ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+                val createdName = validateSafChildDocumentStrict(created)
+                if (!created.isDirectory || created.isFile || createdName != plan.targetName) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                created
+            }
+            copyLocalDirToSafDir(localDir, saveDest, treeUri = rootTreeUri)
         } else {
             val localFile = current.sourceFile?.let(::normalizeTrustedStoragePrefix)
                 ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
-            if (existingDoc != null && existingDoc.isDirectory) {
-                if (!deleteSafTreeRecursive(existingDoc)) throw SaveKitException(SaveErrorCode.IO_ERROR)
+            if (localFile.path != plan.expectedSourceFilePath) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
             }
-            writeLocalFileToSafDir(localFile, parentDoc, plan.targetName)
+            if (existingEntry != null && existingDoc != null && existingEntry.isDirectory) {
+                if (!deleteSafTreeRecursive(existingDoc, expectedDirEntry = existingEntry, treeUri = rootTreeUri)) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+            } else if (existingEntry != null && existingEntry.name != plan.targetName) {
+                if (!deleteSafConfirmedFileStrict(existingEntry)) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+            }
+            writeLocalFileToSafDir(localFile, parentDoc, plan.targetName, treeUri = rootTreeUri)
             1
         }
     }
 
     private fun backupExistingSafNodeAsVerifiedZip(
-        safNode: DocumentFile,
+        safEntry: SafQueriedEntry,
         fallbackName: String,
         platform: SavePlatform,
+        treeUri: Uri? = null,
     ): File {
+        val (validatedName, safNode) = corroborateSafEntryAndBackingDocStrict(safEntry)
         val tempRoot = Files.createTempDirectory(workStagingRoot("saf_prior").toPath(), "usb_prior_")
         return try {
-            if (safNode.isDirectory) {
-                val cleanFolder = sanitizeFileStem(safNode.name ?: fallbackName)
+            if (safEntry.isDirectory) {
+                val sourceSafInventory = computeSafDirectoryInventory(
+                    safDir = safNode,
+                    maxDepth = MAX_SAVE_TREE_DEPTH,
+                    treeUri = treeUri,
+                )
+                val sourceSafDirs = collectSafDirectoryRelPaths(
+                    safDir = safNode,
+                    maxDepth = MAX_SAVE_TREE_DEPTH,
+                    treeUri = treeUri,
+                )
+                val cleanFolder = sanitizeFileStem(validatedName.ifBlank { fallbackName })
                 val localMirror = File(tempRoot.toFile(), cleanFolder).apply { mkdirs() }
                 copyDocumentTreeToDirBounded(
                     tree = safNode,
                     destDir = localMirror,
                     maxDepth = MAX_SAVE_TREE_DEPTH,
                     maxTotalBytes = 128L * 1024L * 1024L,
+                    treeUri = treeUri,
                 )
+                val mirrorInventory = computeDirectoryInventory(localMirror, maxDepth = MAX_SAVE_TREE_DEPTH)
+                val mirrorDirs = collectDirectoryRelPathsOnDisk(localMirror, maxDepth = MAX_SAVE_TREE_DEPTH)
+                verifyExactSafInventory(sourceSafInventory, mirrorInventory)
+                if (sourceSafDirs != mirrorDirs) {
+                    throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                }
                 createSafetyAutoBackupZip(localMirror, labelOverride = "UsbPrior_$cleanFolder")
-            } else {
-                val cleanFile = sanitizeFileName(safNode.name ?: fallbackName)
+            } else if (safEntry.isFile) {
+                val safDigest = computeSafDocDigest(safNode, maxBytes = 128L * 1024L * 1024L)
+                val cleanFile = sanitizeFileName(validatedName.ifBlank { fallbackName })
                 val localFile = File(tempRoot.toFile(), cleanFile)
-                copyUriToFileBounded(safNode.uri, localFile, maxBytes = 128L * 1024L * 1024L)
+                copySafDocToFileBounded(safNode, localFile, maxBytes = 128L * 1024L * 1024L)
+                if (computeFileDigest(localFile) != safDigest) {
+                    throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                }
                 backupSingleFileAsVerifiedZip(localFile, platform, labelPrefix = "UsbPrior")
+            } else {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
             }
         } finally {
             deleteTreeQuietly(tempRoot)
         }
     }
 
-    private fun deleteSafTreeRecursive(node: DocumentFile, depth: Int = 1): Boolean =
-        deleteSafTreeRecursiveOnSaf(node, depth)
+    private fun deleteSafTreeRecursive(
+        node: DocumentFile,
+        depth: Int = 1,
+        expectedDirEntry: SafQueriedEntry? = null,
+        treeUri: Uri? = null,
+    ): Boolean = deleteSafTreeRecursiveOnSaf(
+        node = node,
+        depth = depth,
+        context = context,
+        treeUri = treeUri,
+        expectedDirEntry = expectedDirEntry,
+        queryOpener = safChildrenQueryOpener,
+    )
 
-    private fun copyLocalDirToSafDir(localDir: File, safDir: DocumentFile): Int {
+    private fun copyLocalDirToSafDir(
+        localDir: File,
+        safDir: DocumentFile,
+        priorSnapshotDir: File? = null,
+        txId: String? = null,
+        treeUri: Uri? = null,
+    ): Int {
         val expectedInventory = computeDirectoryInventory(localDir, maxDepth = MAX_SAVE_TREE_DEPTH)
-        val writtenInventory = LinkedHashMap<String, FileDigestEntry>(expectedInventory.size)
-        copyLocalDirToSafDirRecursive(
-            localDir = localDir,
-            safDir = safDir,
-            prefix = "",
-            currentSegmentDepth = 1,
-            writtenInventory = writtenInventory,
-        )
-        if (writtenInventory != expectedInventory) {
-            throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+        val expectedDirs = collectDirectoryRelPathsOnDisk(localDir, maxDepth = MAX_SAVE_TREE_DEPTH)
+        var ownedRollbackRoot: Path? = null
+        val (rollbackDir, rollbackInventory, rollbackDirs) = try {
+            prevalidateSafSubtreeBeforePrune(
+                safDir = safDir,
+                depth = 1,
+                context = context,
+                treeUri = treeUri,
+                queryOpener = safChildrenQueryOpener,
+            )
+            val safHasInitialEntries = hasAnySafChildrenStrict(safDir, treeUri = treeUri)
+            when {
+                priorSnapshotDir != null -> {
+                    val inv = computeDirectoryInventory(priorSnapshotDir, maxDepth = MAX_SAVE_TREE_DEPTH)
+                    val dirs = collectDirectoryRelPathsOnDisk(priorSnapshotDir, maxDepth = MAX_SAVE_TREE_DEPTH)
+                    val safCurrentInv = computeSafDirectoryInventory(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    val safCurrentDirs = collectSafDirectoryRelPaths(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    verifyExactSafInventory(inv, safCurrentInv)
+                    if (dirs != safCurrentDirs) {
+                        throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                    }
+                    Triple(priorSnapshotDir, inv, dirs)
+                }
+                safHasInitialEntries -> {
+                    val safSourceInv = computeSafDirectoryInventory(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    val safSourceDirs = collectSafDirectoryRelPaths(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    val rbRoot = Files.createTempDirectory(workStagingRoot("saf_rollback").toPath(), "saf_rb_")
+                    ownedRollbackRoot = rbRoot
+                    val snapDir = File(rbRoot.toFile(), "orig").apply { mkdirs() }
+                    copyDocumentTreeToDirBounded(
+                        tree = safDir,
+                        destDir = snapDir,
+                        maxDepth = MAX_SAVE_TREE_DEPTH,
+                        maxTotalBytes = 128L * 1024L * 1024L,
+                        treeUri = treeUri,
+                    )
+                    val snapInv = computeDirectoryInventory(snapDir, maxDepth = MAX_SAVE_TREE_DEPTH)
+                    val snapDirs = collectDirectoryRelPathsOnDisk(snapDir, maxDepth = MAX_SAVE_TREE_DEPTH)
+                    verifyExactSafInventory(safSourceInv, snapInv)
+                    if (safSourceDirs != snapDirs) {
+                        throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                    }
+                    Triple(snapDir, snapInv, snapDirs)
+                }
+                else -> Triple(null, emptyMap(), emptySet())
+            }
+        } catch (prepErr: Throwable) {
+            deleteTreeQuietly(ownedRollbackRoot)
+            throw prepErr
         }
-        pruneUnexpectedSafEntriesFromInventory(safDir, expectedInventory, prefix = "", depth = 1)
-        val remoteSafInventory = computeSafDirectoryInventory(safDir, maxDepth = MAX_SAVE_TREE_DEPTH)
-        verifyExactSafInventory(expectedInventory, remoteSafInventory)
-        return expectedInventory.size
+
+        try {
+            val writtenInventory = LinkedHashMap<String, FileDigestEntry>(expectedInventory.size)
+            copyLocalDirToSafDirRecursive(
+                localDir = localDir,
+                safDir = safDir,
+                prefix = "",
+                currentSegmentDepth = 1,
+                writtenInventory = writtenInventory,
+                totalEntries = IntArray(1),
+                treeUri = treeUri,
+            )
+            if (writtenInventory != expectedInventory) {
+                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            }
+            pruneUnexpectedSafEntriesFromInventory(
+                safDir = safDir,
+                expectedInventory = expectedInventory,
+                prefix = "",
+                depth = 1,
+                expectedDirRelPaths = expectedDirs,
+                context = context,
+                treeUri = treeUri,
+                queryOpener = safChildrenQueryOpener,
+            )
+            val remoteSafInventory = computeSafDirectoryInventory(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+            val remoteSafDirs = collectSafDirectoryRelPaths(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+            verifyExactSafInventory(expectedInventory, remoteSafInventory)
+            if (expectedDirs != remoteSafDirs) {
+                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            }
+            return expectedInventory.size
+        } catch (writeFailure: Throwable) {
+            if (rollbackDir != null) {
+                val rolledBackOk = runCatching {
+                    val restoredInventory = LinkedHashMap<String, FileDigestEntry>(rollbackInventory.size)
+                    copyLocalDirToSafDirRecursive(
+                        localDir = rollbackDir,
+                        safDir = safDir,
+                        prefix = "",
+                        currentSegmentDepth = 1,
+                        writtenInventory = restoredInventory,
+                        totalEntries = IntArray(1),
+                        treeUri = treeUri,
+                    )
+                    pruneUnexpectedSafEntriesFromInventory(
+                        safDir = safDir,
+                        expectedInventory = rollbackInventory,
+                        prefix = "",
+                        depth = 1,
+                        expectedDirRelPaths = rollbackDirs,
+                        context = context,
+                        treeUri = treeUri,
+                        queryOpener = safChildrenQueryOpener,
+                    )
+                    val verifiedRestored = computeSafDirectoryInventory(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    val verifiedDirs = collectSafDirectoryRelPaths(safDir, maxDepth = MAX_SAVE_TREE_DEPTH, treeUri = treeUri)
+                    verifiedRestored == rollbackInventory && verifiedDirs == rollbackDirs
+                }.getOrDefault(false)
+                if (txId != null) {
+                    runCatching {
+                        journal.markPhase(
+                            txId,
+                            if (rolledBackOk) "ROLLED_BACK" else "ROLLBACK_FAILED",
+                            SaveErrorCode.IO_ERROR,
+                        )
+                    }
+                }
+            } else if (txId != null) {
+                runCatching {
+                    journal.markPhase(txId, "SWAP_ABORTED", SaveErrorCode.IO_ERROR)
+                }
+            }
+            throw writeFailure
+        } finally {
+            deleteTreeQuietly(ownedRollbackRoot)
+        }
     }
 
     private fun copyLocalDirToSafDirRecursive(
@@ -5243,42 +7596,113 @@ class SaveToolsController(
         prefix: String,
         currentSegmentDepth: Int,
         writtenInventory: MutableMap<String, FileDigestEntry>,
+        totalEntries: IntArray = IntArray(1),
+        treeUri: Uri? = null,
     ) {
         val localDirPath = SavePathSafety.requireSafePath(localDir)
         if (!Files.isDirectory(localDirPath, LinkOption.NOFOLLOW_LINKS)) {
             throw SaveKitException(SaveErrorCode.INVALID_INPUT)
         }
-        val children = (localDirPath.toFile().listFiles() ?: throw SaveKitException(SaveErrorCode.IO_ERROR))
-            .sortedBy { it.name }
-        if (children.isNotEmpty() && currentSegmentDepth > MAX_SAVE_TREE_DEPTH) {
-            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        val children = ArrayList<File>()
+        Files.newDirectoryStream(localDirPath).use { stream ->
+            for (p in stream) {
+                if (currentSegmentDepth > MAX_SAVE_TREE_DEPTH) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                if (++totalEntries[0] > MAX_SAVE_TREE_ENTRIES) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                if (Files.isSymbolicLink(p)) {
+                    throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                }
+                val cname = p.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                SavePathSafety.validateRelative(cname)
+                children += p.toFile()
+            }
         }
+        children.sortBy { it.name }
         for (child in children) {
             val childPath = SavePathSafety.requireSafePath(child)
-            if (currentSegmentDepth > MAX_SAVE_TREE_DEPTH) {
-                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-            }
-            SavePathSafety.validateRelative(child.name)
             val relPath = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
             if (Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)) {
-                val existingSub = safDir.findFile(child.name)
-                if (existingSub != null && !existingSub.isDirectory) {
-                    if (!existingSub.delete()) throw SaveKitException(SaveErrorCode.IO_ERROR)
+                val exactDirName = validateUsbExportSegmentExact(child.name)
+                val existingSubEntry = findSafDirectChildEntryStrictOrNull(safDir, exactDirName, treeUri = treeUri)
+                val safSub = if (existingSubEntry != null && existingSubEntry.isDirectory && !existingSubEntry.isFile) {
+                    corroborateSafEntryAndBackingDocStrict(existingSubEntry).second
+                } else {
+                    if (existingSubEntry != null) {
+                        if (!deleteSafConfirmedFileStrict(existingSubEntry)) {
+                            throw SaveKitException(SaveErrorCode.IO_ERROR)
+                        }
+                    }
+                    val created = safDir.createDirectory(exactDirName)
+                        ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+                    val createdName = validateSafChildDocumentStrict(created)
+                    if (!created.isDirectory || created.isFile || createdName != exactDirName) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR)
+                    }
+                    created
                 }
-                val safSub = safDir.findFile(child.name)?.takeIf { it.isDirectory }
-                    ?: safDir.createDirectory(child.name)
-                    ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
                 copyLocalDirToSafDirRecursive(
                     localDir = child,
                     safDir = safSub,
                     prefix = relPath,
                     currentSegmentDepth = currentSegmentDepth + 1,
                     writtenInventory = writtenInventory,
+                    totalEntries = totalEntries,
+                    treeUri = treeUri,
                 )
             } else if (Files.isRegularFile(childPath, LinkOption.NOFOLLOW_LINKS)) {
-                writtenInventory[relPath] = writeLocalFileToSafDir(child, safDir, child.name)
+                writtenInventory[relPath] = writeLocalFileToSafDir(child, safDir, child.name, treeUri = treeUri)
             }
         }
+    }
+
+    private fun collectSafDirectoryRelPaths(
+        safDir: DocumentFile,
+        maxDepth: Int,
+        prefix: String = "",
+        currentSegmentDepth: Int = 1,
+        out: LinkedHashSet<String> = LinkedHashSet(),
+        maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        totalEntries: IntArray = IntArray(1),
+        treeUri: Uri? = null,
+    ): Set<String> {
+        val named = ArrayList<Pair<String, SafQueriedEntry>>()
+        val seenNames = HashSet<String>()
+        streamSafChildrenStrict(safDir, treeUri = treeUri) { child ->
+            if (currentSegmentDepth > maxDepth) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            if (++totalEntries[0] > maxEntries) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val name = validateSafQueriedEntryStrict(child)
+            if (!seenNames.add(name)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            named += name to child
+            true
+        }
+        named.sortBy { it.first }
+        for ((name, child) in named) {
+            val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+            val (_, childDoc) = corroborateSafEntryAndBackingDocStrict(child)
+            if (child.isDirectory) {
+                out += rel
+                collectSafDirectoryRelPaths(
+                    safDir = childDoc,
+                    maxDepth = maxDepth,
+                    prefix = rel,
+                    currentSegmentDepth = currentSegmentDepth + 1,
+                    out = out,
+                    maxEntries = maxEntries,
+                    totalEntries = totalEntries,
+                    treeUri = treeUri,
+                )
+            }
+        }
+        return out
     }
 
     private fun computeSafDirectoryInventory(
@@ -5287,106 +7711,494 @@ class SaveToolsController(
         prefix: String = "",
         currentSegmentDepth: Int = 1,
         out: LinkedHashMap<String, FileDigestEntry> = LinkedHashMap(),
+        maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        totalEntries: IntArray = IntArray(1),
+        treeUri: Uri? = null,
     ): Map<String, FileDigestEntry> {
-        val children = safDir.listFiles().sortedBy { it.name.orEmpty() }
-        if (children.isNotEmpty() && currentSegmentDepth > maxDepth) {
-            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        val named = ArrayList<Pair<String, SafQueriedEntry>>()
+        val seenNames = HashSet<String>()
+        streamSafChildrenStrict(safDir, treeUri = treeUri) { child ->
+            if (currentSegmentDepth > maxDepth) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            if (++totalEntries[0] > maxEntries) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val name = validateSafQueriedEntryStrict(child)
+            if (!seenNames.add(name)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            named += name to child
+            true
         }
-        for (child in children) {
-            val name = child.name ?: continue
-            SavePathSafety.validateRelative(name)
+        named.sortBy { it.first }
+        for ((name, child) in named) {
             val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+            val (_, childDoc) = corroborateSafEntryAndBackingDocStrict(child)
             if (child.isDirectory) {
                 computeSafDirectoryInventory(
-                    safDir = child,
+                    safDir = childDoc,
                     maxDepth = maxDepth,
                     prefix = rel,
                     currentSegmentDepth = currentSegmentDepth + 1,
                     out = out,
+                    maxEntries = maxEntries,
+                    totalEntries = totalEntries,
+                    treeUri = treeUri,
                 )
             } else if (child.isFile) {
-                out[rel] = computeUriDigest(child.uri, maxBytes = MAX_PAYLOAD_EXPORT_BYTES)
+                out[rel] = computeSafDocDigest(childDoc, maxBytes = MAX_PAYLOAD_EXPORT_BYTES)
+            } else {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
             }
         }
         return out
     }
 
-    private fun writeLocalFileToSafDir(localFile: File, safDir: DocumentFile, fileName: String): FileDigestEntry {
-        SavePathSafety.validateRelative(fileName)
+    internal fun writeLocalFileToSafDir(
+        localFile: File,
+        safDir: DocumentFile,
+        fileName: String,
+        treeUri: Uri? = null,
+    ): FileDigestEntry {
+        val exactFileName = validateUsbExportSegmentExact(fileName)
         val expectedDigest = computeFileDigest(localFile)
-        val token = UUID.randomUUID().toString().replace("-", "").take(10)
-        val tmpName = ".cdk_tmp_${token}_$fileName"
-        val bakName = ".cdk_bak_${token}_$fileName"
-        safDir.findFile(tmpName)?.delete()
+        val tmpName = newFixedSafStagingFileName(isBackup = false)
+        val bakName = newFixedSafStagingFileName(isBackup = true)
+        val ownedStagingNames = setOf(tmpName, bakName)
+        val (preTargetEntry, preRegularCount) = findSafDirectChildWithRegularCountStrict(
+            parent = safDir,
+            exactName = exactFileName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        )
+        if (preTargetEntry == null && preRegularCount >= MAX_SAVE_TREE_ENTRIES) {
+            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        }
+        findSafDirectChildEntryStrictOrNull(
+            parent = safDir,
+            exactName = tmpName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        )?.let { staleTmp ->
+            if (!deleteSafConfirmedFileStrict(staleTmp)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+        }
 
-        val tmpDoc = safDir.createFile("application/octet-stream", tmpName)
+        val tmpDoc = createSafBinaryFileExact(safDir, tmpName)
             ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
         var promoted = false
+        var promotedDoc: DocumentFile? = null
+        var localOrigBackupRoot: Path? = null
         try {
-            writeLocalFileToSafUriVerified(localFile, tmpDoc.uri, expectedDigest)
-            val existingOld = safDir.findFile(fileName)
-            if (existingOld != null) {
-                if (existingOld.isDirectory) {
-                    if (!deleteSafTreeRecursive(existingOld)) throw SaveKitException(SaveErrorCode.IO_ERROR)
-                } else {
-                    val movedToBak = existingOld.renameTo(bakName)
-                    val bakDoc = if (movedToBak) safDir.findFile(bakName) else null
-                    if (movedToBak && bakDoc != null) {
-                        if (tmpDoc.renameTo(fileName) && safDir.findFile(fileName) != null) {
-                            promoted = true
-                            bakDoc.delete()
+            writeLocalFileToSafDocVerified(localFile, tmpDoc, expectedDigest)
+            val (existingOldEntry, currentRegularCount) = findSafDirectChildWithRegularCountStrict(
+                parent = safDir,
+                exactName = exactFileName,
+                treeUri = treeUri,
+                ownedStagingNames = ownedStagingNames,
+            )
+            val isReplacingExisting = existingOldEntry != null
+            if (!isReplacingExisting && currentRegularCount >= MAX_SAVE_TREE_ENTRIES) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            if (existingOldEntry != null) {
+                val (_, existingOldDoc) = corroborateSafEntryAndBackingDocStrict(existingOldEntry)
+                if (existingOldEntry.isDirectory) {
+                    if (!deleteSafTreeRecursive(existingOldDoc, expectedDirEntry = existingOldEntry, treeUri = treeUri)) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR)
+                    }
+                } else if (existingOldEntry.isFile) {
+                    val backupRoot = Files.createTempDirectory(workStagingRoot("saf_file_bak").toPath(), "fbak_")
+                    localOrigBackupRoot = backupRoot
+                    val localOrigFile = File(backupRoot.toFile(), "orig.bin")
+                    copySafDocToFileBounded(existingOldDoc, localOrigFile, maxBytes = MAX_PAYLOAD_EXPORT_BYTES)
+                    val origDigest = computeFileDigest(localOrigFile)
+
+                    val movedToBak = safDocRenamer(existingOldDoc, bakName)
+                    val bakEntry = if (movedToBak) {
+                        findSafDirectChildEntryStrictOrNull(
+                            parent = safDir,
+                            exactName = bakName,
+                            treeUri = treeUri,
+                            ownedStagingNames = ownedStagingNames,
+                        )?.takeIf { it.isFile && !it.isDirectory }
+                    } else {
+                        null
+                    }
+                    if (movedToBak && bakEntry != null) {
+                        val (_, bakDoc) = corroborateSafEntryAndBackingDocStrict(bakEntry)
+                        val renamedOk = safDocRenamer(tmpDoc, exactFileName)
+                        val promotedEntry = if (renamedOk) {
+                            findSafDirectChildEntryStrictOrNull(
+                                parent = safDir,
+                                exactName = exactFileName,
+                                treeUri = treeUri,
+                                ownedStagingNames = ownedStagingNames,
+                            )?.takeIf { it.isFile && !it.isDirectory }
                         } else {
-                            bakDoc.renameTo(fileName)
+                            null
+                        }
+                        val verifiedOk = promotedEntry != null && runCatchingCancellable {
+                            val (_, promotedDoc) = corroborateSafEntryAndBackingDocStrict(promotedEntry)
+                            computeSafDocDigest(promotedDoc, maxBytes = expectedDigest.sizeBytes + 1L) == expectedDigest
+                        }.getOrDefault(false)
+                        if (verifiedOk) {
+                            promoted = true
+                            deleteSafAuxiliaryStrictOrThrow(
+                                safDir = safDir,
+                                auxEntry = bakEntry,
+                                auxName = bakName,
+                                treeUri = treeUri,
+                                ownedStagingNames = ownedStagingNames,
+                                auxDoc = bakDoc,
+                            )
+                        } else {
+                            runCatchingCancellable {
+                                findSafDirectChildEntryStrictOrNull(
+                                    parent = safDir,
+                                    exactName = exactFileName,
+                                    treeUri = treeUri,
+                                    ownedStagingNames = ownedStagingNames,
+                                )?.let { partial ->
+                                    if (partial.isDirectory) {
+                                        val (_, partialDir) = corroborateSafEntryAndBackingDocStrict(partial)
+                                        deleteSafTreeRecursive(partialDir, expectedDirEntry = partial, treeUri = treeUri)
+                                    } else {
+                                        deleteSafConfirmedFileStrict(partial)
+                                    }
+                                }
+                            }
+                            val movedBack = safDocRenamer(bakDoc, exactFileName)
+                            val restoredEntry = if (movedBack) {
+                                findSafDirectChildEntryStrictOrNull(
+                                    parent = safDir,
+                                    exactName = exactFileName,
+                                    treeUri = treeUri,
+                                    ownedStagingNames = ownedStagingNames,
+                                )?.takeIf { it.isFile && !it.isDirectory }
+                            } else {
+                                null
+                            }
+                            val restoredByRename = restoredEntry != null && runCatchingCancellable {
+                                val (_, restoredDoc) = corroborateSafEntryAndBackingDocStrict(restoredEntry)
+                                computeSafDocDigest(restoredDoc, maxBytes = origDigest.sizeBytes + 1L) == origDigest
+                            }.getOrDefault(false)
+                            if (!restoredByRename) {
+                                val restoredFromLocal = restoreSafFileFromLocalBackupQuietly(
+                                    safDir = safDir,
+                                    fileName = exactFileName,
+                                    localOrigFile = localOrigFile,
+                                    origDigest = origDigest,
+                                    treeUri = treeUri,
+                                    ownedStagingNames = ownedStagingNames,
+                                )
+                                if (restoredFromLocal) {
+                                    runCatchingCancellable {
+                                        findSafDirectChildEntryStrictOrNull(
+                                            parent = safDir,
+                                            exactName = bakName,
+                                            treeUri = treeUri,
+                                            ownedStagingNames = ownedStagingNames,
+                                        )?.let { deleteSafConfirmedFileStrict(it) }
+                                    }
+                                }
+                            }
                             throw SaveKitException(SaveErrorCode.IO_ERROR)
                         }
+                    } else if (movedToBak) {
+                        restoreSafFileFromLocalBackupQuietly(
+                            safDir = safDir,
+                            fileName = exactFileName,
+                            localOrigFile = localOrigFile,
+                            origDigest = origDigest,
+                            treeUri = treeUri,
+                            ownedStagingNames = ownedStagingNames,
+                        )
+                        throw SaveKitException(SaveErrorCode.IO_ERROR)
                     } else {
-                        // Fallback para provedores SAF sem suporte a renameTo: tmpDoc já foi gravado e verificado.
-                        if (!existingOld.delete()) throw SaveKitException(SaveErrorCode.IO_ERROR)
-                        promoted = promoteSafTempOrCopyFallback(localFile, safDir, tmpDoc, fileName, expectedDigest)
+                        // Provedor SAF sem suporte a renameTo: backup local verificado antes de remover o original.
+                        if (!deleteSafConfirmedFileStrict(existingOldEntry)) {
+                            throw SaveKitException(SaveErrorCode.IO_ERROR)
+                        }
+                        try {
+                            promotedDoc = promoteSafTempOrCopyFallback(
+                                localFile = localFile,
+                                safDir = safDir,
+                                tmpDoc = tmpDoc,
+                                tmpName = tmpName,
+                                fileName = exactFileName,
+                                expectedDigest = expectedDigest,
+                                isReplacingExisting = true,
+                                treeUri = treeUri,
+                                ownedStagingNames = ownedStagingNames,
+                            )
+                            promoted = promotedDoc != null
+                        } catch (promoteErr: Throwable) {
+                            restoreSafFileFromLocalBackupQuietly(
+                                safDir = safDir,
+                                fileName = exactFileName,
+                                localOrigFile = localOrigFile,
+                                origDigest = origDigest,
+                                treeUri = treeUri,
+                                ownedStagingNames = ownedStagingNames,
+                            )
+                            throw promoteErr
+                        }
                     }
+                } else {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
                 }
             }
             if (!promoted) {
-                promoted = promoteSafTempOrCopyFallback(localFile, safDir, tmpDoc, fileName, expectedDigest)
+                promotedDoc = promoteSafTempOrCopyFallback(
+                    localFile = localFile,
+                    safDir = safDir,
+                    tmpDoc = tmpDoc,
+                    tmpName = tmpName,
+                    fileName = exactFileName,
+                    expectedDigest = expectedDigest,
+                    isReplacingExisting = isReplacingExisting,
+                    treeUri = treeUri,
+                    ownedStagingNames = ownedStagingNames,
+                )
+                promoted = promotedDoc != null
             }
-            val finalDoc = safDir.findFile(fileName)?.takeIf { it.isFile }
-                ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-            val finalDigest = computeUriDigest(finalDoc.uri, maxBytes = expectedDigest.sizeBytes + 1L)
-            if (finalDigest != expectedDigest) {
-                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            try {
+                val finalEntry = findSafDirectChildEntryStrictOrNull(
+                    parent = safDir,
+                    exactName = exactFileName,
+                    treeUri = treeUri,
+                    ownedStagingNames = ownedStagingNames,
+                )?.takeIf { it.isFile && !it.isDirectory }
+                    ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+                val (_, finalDoc) = corroborateSafEntryAndBackingDocStrict(finalEntry)
+                val finalDigest = computeSafDocDigest(finalDoc, maxBytes = expectedDigest.sizeBytes + 1L)
+                if (finalDigest != expectedDigest) {
+                    throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                }
+                return expectedDigest
+            } catch (err: SaveKitException) {
+                if (!isReplacingExisting && err.code == SaveErrorCode.SIZE_LIMIT_EXCEEDED) {
+                    val docsToCleanup = buildList {
+                        promotedDoc?.let { add(it) }
+                        if (tmpDoc !== promotedDoc) add(tmpDoc)
+                    }
+                    for (doc in docsToCleanup) {
+                        if (runCatchingCancellable {
+                                doc.exists() && doc.isFile && !doc.isDirectory && doc.name == exactFileName
+                            }.getOrDefault(false)
+                        ) {
+                            runCatchingCancellable { safDocDeleter(doc) }
+                        }
+                    }
+                }
+                throw err
             }
-            return expectedDigest
         } finally {
-            if (!promoted) {
-                runCatchingCancellable { tmpDoc.delete() }
-                runCatchingCancellable { safDir.findFile(tmpName)?.delete() }
+            try {
+                if (!promoted) {
+                    try {
+                        runCatchingCancellable {
+                            findSafDirectChildEntryStrictOrNull(
+                                parent = safDir,
+                                exactName = tmpName,
+                                treeUri = treeUri,
+                                ownedStagingNames = ownedStagingNames,
+                            )?.let { deleteSafConfirmedFileStrict(it) }
+                        }
+                    } finally {
+                        if (runCatchingCancellable {
+                                tmpDoc.exists() && tmpDoc.isFile && !tmpDoc.isDirectory && tmpDoc.name == tmpName
+                            }.getOrDefault(false)
+                        ) {
+                            runCatchingCancellable { safDocDeleter(tmpDoc) }
+                        }
+                    }
+                }
+            } finally {
+                deleteTreeQuietly(localOrigBackupRoot)
             }
         }
     }
+
+    private fun restoreSafFileFromLocalBackupQuietly(
+        safDir: DocumentFile,
+        fileName: String,
+        localOrigFile: File,
+        origDigest: FileDigestEntry,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+    ): Boolean = runCatchingCancellable {
+        val exactFileName = validateUsbExportSegmentExact(fileName)
+        findSafDirectChildEntryStrictOrNull(
+            parent = safDir,
+            exactName = exactFileName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        )?.let { existing ->
+            if (!deleteSafConfirmedFileStrict(existing)) return@runCatchingCancellable false
+        }
+        val restoredDoc = createSafBinaryFileExact(safDir, exactFileName) ?: return@runCatchingCancellable false
+        writeLocalFileToSafDocVerified(localOrigFile, restoredDoc, origDigest)
+        val verifiedEntry = findSafDirectChildEntryStrictOrNull(
+            parent = safDir,
+            exactName = exactFileName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        )?.takeIf { it.isFile && !it.isDirectory }
+            ?: return@runCatchingCancellable false
+        val (_, verifiedDoc) = corroborateSafEntryAndBackingDocStrict(verifiedEntry)
+        computeSafDocDigest(verifiedDoc, maxBytes = origDigest.sizeBytes + 1L) == origDigest
+    }.getOrDefault(false)
 
     private fun promoteSafTempOrCopyFallback(
         localFile: File,
         safDir: DocumentFile,
         tmpDoc: DocumentFile,
+        tmpName: String,
         fileName: String,
         expectedDigest: FileDigestEntry,
-    ): Boolean {
-        if (tmpDoc.renameTo(fileName) && safDir.findFile(fileName) != null) {
-            return true
+        isReplacingExisting: Boolean,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+    ): DocumentFile? {
+        val exactFileName = validateUsbExportSegmentExact(fileName)
+        if (safDocRenamer(tmpDoc, exactFileName)) {
+            val postRenameEntry = if (!isReplacingExisting) {
+                try {
+                    findSafDirectChildWithRegularCountStrict(
+                        parent = safDir,
+                        exactName = exactFileName,
+                        treeUri = treeUri,
+                        ownedStagingNames = ownedStagingNames,
+                    ).first
+                } catch (err: SaveKitException) {
+                    if (err.code == SaveErrorCode.SIZE_LIMIT_EXCEEDED) {
+                        if (runCatchingCancellable {
+                                tmpDoc.exists() && tmpDoc.isFile && !tmpDoc.isDirectory && tmpDoc.name == exactFileName
+                            }.getOrDefault(false)
+                        ) {
+                            runCatchingCancellable { safDocDeleter(tmpDoc) }
+                        }
+                    }
+                    throw err
+                }
+            } else {
+                findSafDirectChildEntryStrictOrNull(
+                    parent = safDir,
+                    exactName = exactFileName,
+                    treeUri = treeUri,
+                    ownedStagingNames = ownedStagingNames,
+                )
+            }
+            if (postRenameEntry?.let { it.isFile && !it.isDirectory } == true) {
+                return runCatchingCancellable { postRenameEntry.resolveDocumentFile() }.getOrNull() ?: tmpDoc
+            }
         }
-        val finalDoc = safDir.createFile("application/octet-stream", fileName)
+        val (fallbackTarget, fallbackRegularCount) = findSafDirectChildWithRegularCountStrict(
+            parent = safDir,
+            exactName = exactFileName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        )
+        if (fallbackTarget == null && fallbackRegularCount >= MAX_SAVE_TREE_ENTRIES) {
+            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        }
+        val finalDoc = createSafBinaryFileExact(safDir, exactFileName)
             ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
-        writeLocalFileToSafUriVerified(localFile, finalDoc.uri, expectedDigest)
-        runCatchingCancellable { tmpDoc.delete() }
-        return true
+        try {
+            writeLocalFileToSafDocVerified(localFile, finalDoc, expectedDigest)
+            if (!isReplacingExisting) {
+                findSafDirectChildWithRegularCountStrict(
+                    parent = safDir,
+                    exactName = exactFileName,
+                    treeUri = treeUri,
+                    ownedStagingNames = ownedStagingNames,
+                )
+            }
+            deleteSafAuxiliaryStrictOrThrow(
+                safDir = safDir,
+                auxEntry = null,
+                auxName = tmpName,
+                treeUri = treeUri,
+                ownedStagingNames = ownedStagingNames,
+                auxDoc = tmpDoc,
+            )
+        } catch (err: Throwable) {
+            if (!isReplacingExisting &&
+                runCatchingCancellable {
+                    finalDoc.exists() && finalDoc.isFile && !finalDoc.isDirectory && finalDoc.name == exactFileName
+                }.getOrDefault(false)
+            ) {
+                runCatchingCancellable { safDocDeleter(finalDoc) }
+            }
+            throw err
+        }
+        return finalDoc
     }
 
-    private fun writeLocalFileToSafUriVerified(
+    private fun deleteSafConfirmedFileStrict(entry: SafQueriedEntry): Boolean =
+        Companion.deleteSafConfirmedFileStrict(entry, safDocDeleter)
+
+    private fun deleteSafAuxiliaryStrictOrThrow(
+        safDir: DocumentFile,
+        auxEntry: SafQueriedEntry?,
+        auxName: String,
+        treeUri: Uri? = null,
+        ownedStagingNames: Set<String> = emptySet(),
+        auxDoc: DocumentFile? = null,
+    ) {
+        val entry = auxEntry
+            ?: findSafDirectChildEntryStrictOrNull(
+                parent = safDir,
+                exactName = auxName,
+                treeUri = treeUri,
+                ownedStagingNames = ownedStagingNames,
+            )
+        if (entry == null) {
+            if (auxDoc != null && runCatchingCancellable { auxDoc.exists() }.getOrDefault(false)) {
+                val deletedDoc = runCatchingCancellable { safDocDeleter(auxDoc) }.getOrDefault(false)
+                if (!deletedDoc || runCatchingCancellable { auxDoc.exists() }.getOrDefault(true)) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+            }
+            return
+        }
+        val entryDoc = runCatchingCancellable { entry.resolveDocumentFile() }.getOrNull()
+        val deleted = deleteSafConfirmedFileStrict(entry)
+        val stillPresent = findSafDirectChildEntryStrictOrNull(
+            parent = safDir,
+            exactName = auxName,
+            treeUri = treeUri,
+            ownedStagingNames = ownedStagingNames,
+        ) != null
+        val stillExists =
+            (auxDoc != null && runCatchingCancellable { auxDoc.exists() }.getOrDefault(true)) ||
+                (entryDoc != null && runCatchingCancellable { entryDoc.exists() }.getOrDefault(true))
+        if (!deleted || stillPresent || stillExists) {
+            throw SaveKitException(SaveErrorCode.IO_ERROR)
+        }
+    }
+
+    private fun createSafBinaryFileExact(safDir: DocumentFile, exactName: String): DocumentFile? {
+        validateSafSingleSegmentExact(exactName)
+        val created = safFileCreator(safDir, "application/octet-stream", exactName) ?: return null
+        val actualName = runCatchingCancellable { created.name }.getOrNull()
+        if (actualName != exactName) {
+            runCatchingCancellable { safDocDeleter(created) }
+            throw SaveKitException(SaveErrorCode.IO_ERROR)
+        }
+        return created
+    }
+
+    private fun writeLocalFileToSafDocVerified(
         localFile: File,
-        destUri: Uri,
+        destDoc: DocumentFile,
         expectedDigest: FileDigestEntry,
     ) {
-        context.contentResolver.openOutputStream(destUri, "wt")?.use { out ->
+        safDocOutputOpener(context, destDoc)?.use { out ->
             Files.newInputStream(localFile.toPath(), LinkOption.NOFOLLOW_LINKS).buffered().use { input ->
                 input.copyTo(out, 65_536)
             }
@@ -5396,16 +8208,16 @@ class SaveToolsController(
             }
         } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
 
-        val actual = computeUriDigest(destUri, maxBytes = expectedDigest.sizeBytes + 1L)
+        val actual = computeSafDocDigest(destDoc, maxBytes = expectedDigest.sizeBytes + 1L)
         if (actual != expectedDigest) {
             throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
         }
     }
 
-    private fun computeUriDigest(uri: Uri, maxBytes: Long): FileDigestEntry {
+    private fun computeSafDocDigest(doc: DocumentFile, maxBytes: Long): FileDigestEntry {
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
-        context.contentResolver.openInputStream(uri)?.use { input ->
+        safDocInputOpener(context, doc)?.use { input ->
             val buf = ByteArray(65_536)
             while (true) {
                 val r = input.read(buf)
@@ -5541,7 +8353,7 @@ class SaveToolsController(
         val targetPath = SavePathSafety.requireSafePath(targetFile)
         val parent = targetPath.parent?.toFile() ?: workStagingRoot("atomic")
         parent.mkdirs()
-        val tmp = File(parent, ".${sanitizeFileName(targetFile.name)}.${UUID.randomUUID()}.tmp")
+        val tmp = File(parent, newFixedSafStagingFileName(isBackup = false))
         try {
             Files.newOutputStream(
                 tmp.toPath(),
@@ -5688,6 +8500,7 @@ class SaveToolsController(
         stage: TaskStage = TaskStage.PREPARING,
         totalBytes: Long = 0L,
         outputPath: String = "",
+        requiresConsoleSession: Boolean = false,
         block: PkgTaskBlock<T>,
     ): T = taskCoordinator.run(
         source = "Save Tools",
@@ -5696,6 +8509,7 @@ class SaveToolsController(
         stage = stage,
         totalBytes = totalBytes,
         outputPath = sanitizeInternalStoragePaths(outputPath),
+        requiresConsoleSession = requiresConsoleSession,
     ) { listener, cancel ->
         try {
             block(listener, cancel)
@@ -5740,6 +8554,20 @@ class SaveToolsController(
         } catch (t: Throwable) {
             Result.failure(t)
         }
+
+    private suspend fun persistPreferencesSafely(action: suspend () -> Unit): Boolean =
+        runCatchingCancellable {
+            action()
+        }.fold(
+            onSuccess = { true },
+            onFailure = {
+                emitSnackbar(str(R.string.preferences_save_failed))
+                false
+            },
+        )
+
+    internal suspend fun persistPreferencesSafelyForTest(action: suspend () -> Unit): Boolean =
+        persistPreferencesSafely(action)
 
     private fun emitSnackbar(message: String, suggestOpenKeys: Boolean = false) {
         _events.tryEmit(
@@ -5829,7 +8657,2002 @@ class SaveToolsController(
     }
 
     private fun str(resId: Int, vararg args: Any): String =
-        if (args.isEmpty()) context.getString(resId) else context.getString(resId, *args)
+        stringResolver(resId, args)
+
+    // -------------------------------------------------------------------------
+    // Helpers Internos da Biblioteca de Dados Salvos (Seção 5.12)
+    // -------------------------------------------------------------------------
+
+    private enum class BatchItemVerifyOutcome {
+        VERIFIED_OK,
+        INCOMPLETE_MISSING_KEY,
+        FAILED,
+    }
+
+    private fun localLibraryRootKey(cleanDir: File): String =
+        "$PREF_LIBRARY_DIR_PREFIX${normalizeTrustedStoragePrefix(cleanDir).absolutePath}"
+
+    private fun safLibraryRootKey(safKey: String): String =
+        "$PREF_LIBRARY_SAF_PREFIX${safKey.trim()}"
+
+    private fun currentCommittedLibraryRootKey(lib: SaveLibraryStateUi): String? =
+        lib.committedRootKey?.takeIf { it.isNotEmpty() } ?: when {
+            lib.localRootDir != null -> localLibraryRootKey(lib.localRootDir)
+            !lib.safRootKey.isNullOrBlank() -> safLibraryRootKey(lib.safRootKey)
+            lib.safRootTreeUri != null -> safLibraryRootKey(lib.safRootTreeUri.toString())
+            else -> null
+        }
+
+    private fun matchesCommittedLibraryItemIdentity(
+        committed: SaveLibraryItemUi,
+        candidate: SaveLibraryItemUi,
+    ): Boolean {
+        val committedPath = committed.localDir?.let(::normalizeTrustedStoragePrefix)?.path
+        val candidatePath = candidate.localDir?.let(::normalizeTrustedStoragePrefix)?.path
+        return committed.id == candidate.id &&
+            committed.folderName == candidate.folderName &&
+            committed.sourceRootKey == candidate.sourceRootKey &&
+            committed.scanGeneration == candidate.scanGeneration &&
+            committedPath == candidatePath &&
+            committed.safSaveDirUri == candidate.safSaveDirUri &&
+            committed.documentUriString == candidate.documentUriString &&
+            committed.safRelativeSegments == candidate.safRelativeSegments &&
+            committed.sfoFileName == candidate.sfoFileName &&
+            committed.pfdFileName == candidate.pfdFileName &&
+            committed.hasPfd == candidate.hasPfd
+    }
+
+    private fun requireMatchingCommittedLibraryRoot(item: SaveLibraryItemUi): SaveLibraryStateUi {
+        val lib = _session.value.library
+        val activeRootKey = currentCommittedLibraryRootKey(lib)
+        if (!lib.isLoaded ||
+            lib.isScanning ||
+            activeRootKey.isNullOrEmpty() ||
+            item.sourceRootKey.isEmpty() ||
+            item.sourceRootKey != activeRootKey ||
+            lib.committedScanGeneration <= 0L ||
+            item.scanGeneration != lib.committedScanGeneration
+        ) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val committedItem = lib.items.firstOrNull { it.id == item.id }
+            ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        if (!matchesCommittedLibraryItemIdentity(committedItem, item)) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        return lib
+    }
+
+    private fun resolveVerifiedLocalLibraryItemDir(
+        lib: SaveLibraryStateUi,
+        item: SaveLibraryItemUi,
+    ): File {
+        if (currentCommittedLibraryRootKey(lib) != item.sourceRootKey ||
+            lib.committedScanGeneration <= 0L ||
+            lib.committedScanGeneration != item.scanGeneration
+        ) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val rootDir = lib.localRootDir?.let(::normalizeTrustedStoragePrefix)
+            ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        val rootPath = SavePathSafety.requireSafePath(rootDir)
+        val target = item.localDir?.let(::normalizeTrustedStoragePrefix)
+            ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+        val targetPath = SavePathSafety.requireSafePath(target)
+        if (!Files.isDirectory(targetPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (targetPath != rootPath && !targetPath.startsWith(rootPath)) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (target.name != item.folderName) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val sfoNow = resolveCaseAwareSaveFile(target, item.sfoFileName, SavePfdEngine.SFO_FILE_NAME)
+            ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        if (sfoNow.name != item.sfoFileName) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val pfdNow = resolveCaseAwareSaveFile(target, item.pfdFileName, SavePfdEngine.PFD_FILE_NAME)
+        if (item.hasPfd) {
+            if (pfdNow == null || (item.pfdFileName != null && pfdNow.name != item.pfdFileName)) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+        } else if (pfdNow != null) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        return target
+    }
+
+    private fun resolveVerifiedSafLibraryItemDoc(
+        lib: SaveLibraryStateUi,
+        item: SaveLibraryItemUi,
+    ): Pair<DocumentFile, String> {
+        if (lib.localRootDir != null ||
+            currentCommittedLibraryRootKey(lib) != item.sourceRootKey ||
+            lib.committedScanGeneration <= 0L ||
+            lib.committedScanGeneration != item.scanGeneration
+        ) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val rootUri = lib.safRootTreeUri
+        val rootKey = lib.safRootKey ?: rootUri?.toString()
+            ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        if (safLibraryRootKey(rootKey) != item.sourceRootKey) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val rootDoc = resolveSafTree(rootUri, rootKey)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val expectedUriStr = item.documentUriString?.trim()?.takeIf { it.isNotEmpty() }
+            ?: item.safSaveDirUri?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        if (ANDROID_URI_RUNTIME_ACTIVE && expectedUriStr == null) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+
+        val (saveDoc, matchedEntryUriStr) = if (item.safRelativeSegments.isNotEmpty()) {
+            val leafName = validateSafSingleSegmentExact(item.safRelativeSegments.last())
+            if (leafName != item.folderName) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val parentSegments = item.safRelativeSegments.dropLast(1)
+            val parentDoc = if (parentSegments.isEmpty()) {
+                rootDoc
+            } else {
+                findSafSubpathStrictSingleOrNull(rootDoc, parentSegments, treeUri = rootUri)
+                    ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val matchesByName = ArrayList<SafQueriedEntry>(2)
+            var parentChildCount = 0
+            streamSafChildrenStrict(parentDoc, treeUri = rootUri) { child ->
+                if (++parentChildCount > MAX_SAVE_TREE_ENTRIES) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                val cname = validateSafQueriedEntryStrict(child)
+                if (cname == leafName) {
+                    if (!child.isDirectory) {
+                        throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                    }
+                    matchesByName += child
+                }
+                true
+            }
+            if (matchesByName.isEmpty()) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val chosenEntry = if (expectedUriStr != null) {
+                if (matchesByName.any { it.effectiveUriString.isNullOrBlank() }) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                val uriHits = matchesByName.filter { it.effectiveUriString == expectedUriStr }
+                if (uriHits.size != 1) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                uriHits.single()
+            } else {
+                if (matchesByName.size != 1 || matchesByName.any { !it.effectiveUriString.isNullOrBlank() }) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                matchesByName.single()
+            }
+            val resolvedDoc = chosenEntry.resolveDocumentFile()
+                ?: throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            resolvedDoc to chosenEntry.effectiveUriString
+        } else {
+            val rootUriActualStr = runCatching { rootDoc.uri?.toString() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedUriStr != rootUriActualStr) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            rootDoc to rootUriActualStr
+        }
+
+        if (!saveDoc.isDirectory) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (item.safRelativeSegments.isNotEmpty() && saveDoc.name != item.folderName) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val actualUri = runCatching { saveDoc.uri }.getOrNull()
+        if (item.safSaveDirUri != null && actualUri != null && actualUri != item.safSaveDirUri) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (expectedUriStr != matchedEntryUriStr) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+
+        val sfoCandidates = ArrayList<SafQueriedEntry>(2)
+        val pfdCandidates = ArrayList<SafQueriedEntry>(2)
+        var saveChildCount = 0
+        streamSafChildrenStrict(saveDoc, treeUri = rootUri) { child ->
+            if (++saveChildCount > MAX_SAVE_TREE_ENTRIES) {
+                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            }
+            val cname = validateSafQueriedEntryStrict(child)
+            if (cname.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)) {
+                sfoCandidates += child
+            }
+            if (cname.equals(SavePfdEngine.PFD_FILE_NAME, ignoreCase = true)) {
+                pfdCandidates += child
+            }
+            true
+        }
+        if (sfoCandidates.size != 1) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        val sfoEntry = sfoCandidates.single()
+        if (!sfoEntry.isFile || sfoEntry.name != item.sfoFileName) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (item.hasPfd) {
+            val expectedPfdName = item.pfdFileName ?: SavePfdEngine.PFD_FILE_NAME
+            if (pfdCandidates.size != 1) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val pfdEntry = pfdCandidates.single()
+            if (!pfdEntry.isFile || pfdEntry.name != expectedPfdName) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+        } else if (pfdCandidates.isNotEmpty()) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        return saveDoc to rootKey
+    }
+
+    private fun formatSafTargetIdentity(
+        rootKey: String,
+        saveDoc: DocumentFile,
+        item: SaveLibraryItemUi,
+    ): String {
+        val docUri = item.documentUriString?.trim()?.takeIf { it.isNotEmpty() }
+            ?: runCatching { saveDoc.uri?.toString() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val rel = item.safRelativeSegments.joinToString("/").ifBlank { item.folderName }
+        val raw = when {
+            docUri != null && docUri != rootKey -> docUri
+            docUri != null && rel.isNotEmpty() -> "${docUri.trimEnd('/')}/$rel"
+            docUri != null -> docUri
+            rel.isNotEmpty() -> "${rootKey.trimEnd('/')}/$rel"
+            else -> rootKey
+        }
+        return sanitizeInternalStoragePaths(raw)
+    }
+
+    private fun resolveCaseAwareSaveFile(
+        dir: File,
+        preferredExactName: String?,
+        canonicalName: String,
+    ): File? = resolveCaseAwareSaveFileOnDisk(
+        dir = dir,
+        preferredExactName = preferredExactName,
+        canonicalName = canonicalName,
+    )
+
+    private fun clearLibraryThumbnailCache() {
+        synchronized(libraryThumbLock) {
+            libraryThumbnailCache.clear()
+        }
+    }
+
+    private fun restorePersistedSaveLibraryOnInit() {
+        val raw = preferencesStore.preferences.value.lastSaveLibraryUriOrPath?.trim().orEmpty()
+        if (raw.isEmpty()) return
+        when {
+            raw.startsWith(PREF_LIBRARY_DIR_PREFIX) -> {
+                val pathPart = raw.removePrefix(PREF_LIBRARY_DIR_PREFIX).trim()
+                if (pathPart.isNotEmpty()) {
+                    val candidate = normalizeTrustedStoragePrefix(File(pathPart))
+                    launchLocalSaveLibraryScan(
+                        dir = candidate,
+                        persistPreference = false,
+                        preserveControls = false,
+                        silentIfMissing = true,
+                    )
+                }
+            }
+            raw.startsWith(PREF_LIBRARY_SAF_PREFIX) -> {
+                val uriPart = raw.removePrefix(PREF_LIBRARY_SAF_PREFIX).trim()
+                if (uriPart.isNotEmpty()) {
+                    val parsed = runCatchingCancellable { Uri.parse(uriPart) }.getOrNull()
+                    launchSafSaveLibraryScan(
+                        treeUri = parsed,
+                        safKey = uriPart,
+                        persistPreference = false,
+                        preserveControls = false,
+                        silentIfMissing = true,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun launchLocalSaveLibraryScan(
+        dir: File,
+        persistPreference: Boolean,
+        preserveControls: Boolean,
+        silentIfMissing: Boolean = false,
+    ) {
+        val cleanDir = normalizeTrustedStoragePrefix(dir)
+        val targetRootKey = localLibraryRootKey(cleanDir)
+        cancelJobWithSafHooks(libraryScanJob)
+        val gen = libraryScanGeneration.incrementAndGet()
+        _session.update { state ->
+            state.copy(library = state.library.copy(isScanning = true))
+        }
+        val scanJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val scanned = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
+                    if (silentIfMissing) {
+                        val safeExists = runCatchingCancellable {
+                            val safe = SavePathSafety.requireSafePath(cleanDir)
+                            Files.isDirectory(safe, LinkOption.NOFOLLOW_LINKS)
+                        }.getOrDefault(false)
+                        if (!safeExists) return@withContext null
+                    }
+                    scanLocalSaveLibraryInternal(cleanDir, targetRootKey, gen)
+                }
+                if (libraryScanGeneration.get() == gen && scanned != null) {
+                    if (persistPreference) {
+                        persistPreferencesSafely {
+                            preferencesStore.updatePreferences {
+                                it.copy(lastSaveLibraryUriOrPath = targetRootKey)
+                            }
+                        }
+                    }
+                    if (libraryScanGeneration.get() == gen) {
+                        applyScannedLibraryResult(
+                            localRootDir = cleanDir,
+                            safRootTreeUri = null,
+                            safRootKey = null,
+                            committedRootKey = targetRootKey,
+                            scanGeneration = gen,
+                            sourceLabel = scanned.displayLabel,
+                            items = scanned.items,
+                            truncated = scanned.truncatedAtLimit,
+                            preserveSelection = preserveControls,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (libraryScanGeneration.get() == gen && !silentIfMissing) {
+                    emitError(t)
+                }
+            } finally {
+                if (libraryScanGeneration.get() == gen) {
+                    _session.update { state ->
+                        state.copy(library = state.library.copy(isScanning = false))
+                    }
+                }
+            }
+        }
+        libraryScanJob = scanJob
+        scanJob.start()
+    }
+
+    private fun launchSafSaveLibraryScan(
+        treeUri: Uri?,
+        safKey: String,
+        persistPreference: Boolean,
+        preserveControls: Boolean,
+        silentIfMissing: Boolean = false,
+    ) {
+        val cleanSafKey = safKey.trim()
+        val targetRootKey = safLibraryRootKey(cleanSafKey)
+        cancelJobWithSafHooks(libraryScanJob)
+        val gen = libraryScanGeneration.incrementAndGet()
+        _session.update { state ->
+            state.copy(library = state.library.copy(isScanning = true))
+        }
+        val scanJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val scanned = withContext(ioDispatcher) {
+                    currentCoroutineContext().ensureActive()
+                    if (silentIfMissing) {
+                        val exists = runCatchingCancellable { resolveSafTree(treeUri, cleanSafKey) }.getOrNull() != null
+                        if (!exists) return@withContext null
+                    }
+                    scanSafSaveLibraryInternal(treeUri, cleanSafKey, targetRootKey, gen)
+                }
+                if (libraryScanGeneration.get() == gen && scanned != null) {
+                    if (persistPreference) {
+                        persistPreferencesSafely {
+                            preferencesStore.updatePreferences {
+                                it.copy(lastSaveLibraryUriOrPath = targetRootKey)
+                            }
+                        }
+                    }
+                    if (libraryScanGeneration.get() == gen) {
+                        applyScannedLibraryResult(
+                            localRootDir = null,
+                            safRootTreeUri = treeUri,
+                            safRootKey = cleanSafKey,
+                            committedRootKey = targetRootKey,
+                            scanGeneration = gen,
+                            sourceLabel = scanned.displayLabel,
+                            items = scanned.items,
+                            truncated = scanned.truncatedAtLimit,
+                            preserveSelection = preserveControls,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (libraryScanGeneration.get() == gen && !silentIfMissing) {
+                    emitError(t)
+                }
+            } finally {
+                if (libraryScanGeneration.get() == gen) {
+                    _session.update { state ->
+                        state.copy(library = state.library.copy(isScanning = false))
+                    }
+                }
+            }
+        }
+        libraryScanJob = scanJob
+        scanJob.start()
+    }
+
+    private suspend fun refreshSaveLibrarySuspend(
+        expectedSessionGeneration: Long = sessionGeneration.get(),
+    ) {
+        if (sessionGeneration.get() != expectedSessionGeneration) return
+        val currentLib = _session.value.library
+        val localDir = currentLib.localRootDir?.let(::normalizeTrustedStoragePrefix)
+        val safUri = currentLib.safRootTreeUri
+        val safKey = (currentLib.safRootKey ?: safUri?.toString().orEmpty()).trim()
+        if (localDir == null && safUri == null && safKey.isEmpty()) return
+        if (sessionGeneration.get() != expectedSessionGeneration) return
+
+        cancelJobWithSafHooks(libraryScanJob)
+        val gen = libraryScanGeneration.incrementAndGet()
+        var markedScanning = false
+        _session.update { state ->
+            if (sessionGeneration.get() != expectedSessionGeneration) {
+                state
+            } else {
+                markedScanning = true
+                state.copy(library = state.library.copy(isScanning = true))
+            }
+        }
+        if (!markedScanning || sessionGeneration.get() != expectedSessionGeneration) {
+            if (libraryScanGeneration.get() == gen) {
+                _session.update { state ->
+                    state.copy(library = state.library.copy(isScanning = false))
+                }
+            }
+            return
+        }
+        val refreshJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (sessionGeneration.get() != expectedSessionGeneration) return@launch
+                if (localDir != null) {
+                    val rootKey = localLibraryRootKey(localDir)
+                    val scanned = withContext(ioDispatcher) {
+                        currentCoroutineContext().ensureActive()
+                        if (sessionGeneration.get() != expectedSessionGeneration) return@withContext null
+                        scanLocalSaveLibraryInternal(localDir, rootKey, gen)
+                    }
+                    if (scanned != null &&
+                        libraryScanGeneration.get() == gen &&
+                        sessionGeneration.get() == expectedSessionGeneration
+                    ) {
+                        applyScannedLibraryResult(
+                            localRootDir = localDir,
+                            safRootTreeUri = null,
+                            safRootKey = null,
+                            committedRootKey = rootKey,
+                            scanGeneration = gen,
+                            sourceLabel = scanned.displayLabel,
+                            items = scanned.items,
+                            truncated = scanned.truncatedAtLimit,
+                            preserveSelection = true,
+                            expectedSessionGeneration = expectedSessionGeneration,
+                        )
+                    }
+                } else {
+                    val rootKey = safLibraryRootKey(safKey)
+                    val scanned = withContext(ioDispatcher) {
+                        currentCoroutineContext().ensureActive()
+                        if (sessionGeneration.get() != expectedSessionGeneration) return@withContext null
+                        scanSafSaveLibraryInternal(safUri, safKey, rootKey, gen)
+                    }
+                    if (scanned != null &&
+                        libraryScanGeneration.get() == gen &&
+                        sessionGeneration.get() == expectedSessionGeneration
+                    ) {
+                        applyScannedLibraryResult(
+                            localRootDir = null,
+                            safRootTreeUri = safUri,
+                            safRootKey = safKey,
+                            committedRootKey = rootKey,
+                            scanGeneration = gen,
+                            sourceLabel = scanned.displayLabel,
+                            items = scanned.items,
+                            truncated = scanned.truncatedAtLimit,
+                            preserveSelection = true,
+                            expectedSessionGeneration = expectedSessionGeneration,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (libraryScanGeneration.get() == gen && sessionGeneration.get() == expectedSessionGeneration) {
+                    emitError(t)
+                }
+            } finally {
+                if (libraryScanGeneration.get() == gen) {
+                    _session.update { state ->
+                        state.copy(library = state.library.copy(isScanning = false))
+                    }
+                }
+            }
+        }
+        libraryScanJob = refreshJob
+        if (sessionGeneration.get() != expectedSessionGeneration) {
+            if (libraryScanJob === refreshJob) libraryScanJob = null
+            refreshJob.cancel()
+            if (libraryScanGeneration.get() == gen) {
+                _session.update { state ->
+                    state.copy(library = state.library.copy(isScanning = false))
+                }
+            }
+            return
+        }
+        refreshJob.start()
+        try {
+            refreshJob.join()
+        } catch (ce: CancellationException) {
+            cancelJobWithSafHooks(refreshJob)
+            throw ce
+        } finally {
+            if (libraryScanJob === refreshJob && !refreshJob.isActive) {
+                libraryScanJob = null
+            }
+        }
+    }
+
+    private fun applyScannedLibraryResult(
+        localRootDir: File?,
+        safRootTreeUri: Uri?,
+        safRootKey: String?,
+        committedRootKey: String,
+        scanGeneration: Long,
+        sourceLabel: String,
+        items: List<SaveLibraryItemUi>,
+        truncated: Boolean,
+        preserveSelection: Boolean,
+        expectedSessionGeneration: Long? = null,
+    ) {
+        if (expectedSessionGeneration != null && sessionGeneration.get() != expectedSessionGeneration) return
+        val validIds = items.mapTo(HashSet(items.size)) { it.id }
+        val summary = computeLibrarySummary(items)
+        _session.update { state ->
+            if (expectedSessionGeneration != null && sessionGeneration.get() != expectedSessionGeneration) {
+                return@update state
+            }
+            val prev = state.library
+            val sameRoot = prev.isLoaded && currentCommittedLibraryRootKey(prev) == committedRootKey
+            val nextSelection = if (preserveSelection && sameRoot) {
+                prev.selectedIds.intersect(validIds)
+            } else {
+                emptySet()
+            }
+            val nextVerifyResult = if (sameRoot && prev.committedScanGeneration == scanGeneration) {
+                prev.lastBatchVerifyResult
+            } else {
+                null
+            }
+            state.copy(
+                library = prev.copy(
+                    isLoaded = true,
+                    isScanning = false,
+                    sourceDisplayLabel = sanitizeInternalStoragePaths(sourceLabel),
+                    localRootDir = localRootDir,
+                    safRootTreeUri = safRootTreeUri,
+                    safRootKey = safRootKey,
+                    committedRootKey = committedRootKey,
+                    committedScanGeneration = scanGeneration,
+                    items = items,
+                    selectedIds = nextSelection,
+                    summary = summary,
+                    truncatedAtLimit = truncated,
+                    lastBatchVerifyResult = nextVerifyResult,
+                ),
+            )
+        }
+    }
+
+    private suspend fun recomputeLibraryKeyStatuses() {
+        val currentItems = _session.value.library.items
+        if (currentItems.isEmpty()) return
+        val recomputedById = withContext(ioDispatcher) {
+            val snapshot = saveVault.loadSnapshot()
+            try {
+                val map = HashMap<String, SaveLibraryKeyStatus>(currentItems.size)
+                for (item in currentItems) {
+                    currentCoroutineContext().ensureActive()
+                    map["${item.sourceRootKey}|${item.id}"] = computeItemKeyStatus(
+                        hasPfd = item.hasPfd,
+                        isPfdCorrupt = item.isPfdCorrupt,
+                        formatKind = item.formatKind,
+                        folderName = item.folderName,
+                        savedataDirectory = item.savedataDirectory,
+                        titleId = item.titleId,
+                        protectedFileNames = item.protectedFileNames,
+                        snapshot = snapshot,
+                    )
+                }
+                map
+            } finally {
+                snapshot?.clear()
+            }
+        }
+        _session.update { state ->
+            val liveItems = state.library.items
+            if (liveItems.isEmpty()) return@update state
+            val updatedItems = liveItems.map { item ->
+                val updatedStatus = recomputedById["${item.sourceRootKey}|${item.id}"] ?: item.keyStatus
+                if (updatedStatus == item.keyStatus) item else item.copy(keyStatus = updatedStatus)
+            }
+            state.copy(
+                library = state.library.copy(
+                    items = updatedItems,
+                    summary = computeLibrarySummary(updatedItems),
+                ),
+            )
+        }
+    }
+
+    private fun selectedLibraryItemsOrdered(): List<SaveLibraryItemUi> {
+        val lib = _session.value.library
+        if (!lib.isLoaded || lib.isScanning || lib.selectedIds.isEmpty()) return emptyList()
+        val activeRootKey = currentCommittedLibraryRootKey(lib) ?: return emptyList()
+        val activeScanGen = lib.committedScanGeneration
+        if (activeScanGen <= 0L) return emptyList()
+        return lib.items.filter { item ->
+            item.id in lib.selectedIds &&
+                item.sourceRootKey.isNotEmpty() &&
+                item.sourceRootKey == activeRootKey &&
+                item.scanGeneration == activeScanGen
+        }
+    }
+
+    private suspend fun <T> withStagedOrLocalLibraryItemDir(
+        item: SaveLibraryItemUi,
+        block: suspend (File) -> T,
+    ): T {
+        val activeLib = requireMatchingCommittedLibraryRoot(item)
+        if (item.localDir != null) {
+            val verifiedLocal = resolveVerifiedLocalLibraryItemDir(activeLib, item)
+            return block(verifiedLocal)
+        }
+        val stageRoot = Files.createTempDirectory(workStagingRoot("saf_batch").toPath(), "batch_in_")
+        return try {
+            val (saveDoc, _) = resolveVerifiedSafLibraryItemDoc(activeLib, item)
+            val sourceSafInv = computeSafDirectoryInventory(
+                safDir = saveDoc,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            val sourceSafDirs = collectSafDirectoryRelPaths(
+                safDir = saveDoc,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            val stagedDir = File(stageRoot.toFile(), safeStagingFolderName(item.folderName)).apply { mkdirs() }
+            copyDocumentTreeToDirBounded(
+                tree = saveDoc,
+                destDir = stagedDir,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                maxTotalBytes = 128L * 1024L * 1024L,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            verifyExactSafInventory(sourceSafInv, computeDirectoryInventory(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH))
+            if (sourceSafDirs != collectDirectoryRelPathsOnDisk(stagedDir, maxDepth = MAX_SAVE_TREE_DEPTH)) {
+                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            }
+            block(stagedDir)
+        } finally {
+            deleteTreeQuietly(stageRoot)
+        }
+    }
+
+    private suspend fun mutateSingleLibraryItem(
+        item: SaveLibraryItemUi,
+        txKind: String,
+        cancel: SaveCancellationToken,
+        expectedRootKey: String,
+        expectedScanGeneration: Long,
+        pfdKeysProvider: () -> PfdKeyMaterial? = { null },
+        produceIntoFreshDir: suspend (sourceDir: File, freshStagingDir: File) -> Unit,
+    ) {
+        cancel.check()
+        currentCoroutineContext().ensureActive()
+        val activeLib = requireMatchingCommittedLibraryRoot(item)
+        if (currentCommittedLibraryRootKey(activeLib) != expectedRootKey ||
+            activeLib.committedScanGeneration != expectedScanGeneration
+        ) {
+            throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+        }
+        if (item.localDir != null) {
+            val localTarget = resolveVerifiedLocalLibraryItemDir(activeLib, item)
+            val sourceInventoryBefore = computeDirectoryInventory(localTarget, maxDepth = MAX_SAVE_TREE_DEPTH)
+            val sourceDirsBefore = collectDirectoryRelPathsOnDisk(localTarget, maxDepth = MAX_SAVE_TREE_DEPTH)
+            var safetyZip: File? = null
+            if (hasAnyDirectEntryLocal(localTarget)) {
+                safetyZip = createSafetyAutoBackupZip(localTarget)
+            }
+            val tx = journal.create(
+                SaveTransaction(
+                    kind = txKind,
+                    targetIdentifier = displayPathForUi(localTarget),
+                    backupZipPath = safetyZip?.let(::displayPathForUi),
+                ),
+            )
+            val stageParent = Files.createTempDirectory(workStagingRoot("tx_stage").toPath(), "lib_tx_")
+            val freshStaging = File(stageParent.toFile(), localTarget.name)
+            try {
+                produceIntoFreshDir(localTarget, freshStaging)
+                val preparedHasPfd = resolveCaseAwareSaveFile(freshStaging, null, SavePfdEngine.PFD_FILE_NAME) != null
+                validatePreparedSaveDirectory(
+                    preparedDir = freshStaging,
+                    originalDir = localTarget,
+                    verifyPfdCrypto = preparedHasPfd,
+                    requireProtectedKeysForVerify = false,
+                    explicitPfdKeys = pfdKeysProvider(),
+                    allowGlobalManualKey = false,
+                )
+                cancel.check()
+                currentCoroutineContext().ensureActive()
+                val reconfirmedLib = requireMatchingCommittedLibraryRoot(item)
+                if (currentCommittedLibraryRootKey(reconfirmedLib) != expectedRootKey ||
+                    reconfirmedLib.committedScanGeneration != expectedScanGeneration
+                ) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                val reconfirmedTarget = resolveVerifiedLocalLibraryItemDir(reconfirmedLib, item)
+                if (reconfirmedTarget.path != localTarget.path ||
+                    computeDirectoryInventory(reconfirmedTarget, maxDepth = MAX_SAVE_TREE_DEPTH) != sourceInventoryBefore ||
+                    collectDirectoryRelPathsOnDisk(reconfirmedTarget, maxDepth = MAX_SAVE_TREE_DEPTH) != sourceDirsBefore
+                ) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                journal.markPhase(tx.id, "STAGED")
+                replaceDirectoryContentsAtomically(freshStaging, localTarget, txId = tx.id)
+                journal.complete(tx.id)
+                journal.discard(tx.id)
+            } finally {
+                deleteTreeQuietly(stageParent)
+            }
+            return
+        }
+
+        // Item em árvore SAF: valida identidade exata e inventário fonte x espelho antes de criar auto-backup .zip ou gravar.
+        val stageRoot = Files.createTempDirectory(workStagingRoot("saf_batch").toPath(), "saf_mut_")
+        try {
+            val (saveDoc, rootKey) = resolveVerifiedSafLibraryItemDoc(activeLib, item)
+            val sourceSafInventory = computeSafDirectoryInventory(
+                safDir = saveDoc,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            val sourceSafDirs = collectSafDirectoryRelPaths(
+                safDir = saveDoc,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            val stageFolder = safeStagingFolderName(item.folderName)
+            val srcMirror = File(File(stageRoot.toFile(), "src").apply { mkdirs() }, stageFolder).apply { mkdirs() }
+            copyDocumentTreeToDirBounded(
+                tree = saveDoc,
+                destDir = srcMirror,
+                maxDepth = MAX_SAVE_TREE_DEPTH,
+                maxTotalBytes = 128L * 1024L * 1024L,
+                treeUri = activeLib.safRootTreeUri,
+            )
+            val mirrorInventory = computeDirectoryInventory(srcMirror, maxDepth = MAX_SAVE_TREE_DEPTH)
+            val mirrorDirs = collectDirectoryRelPathsOnDisk(srcMirror, maxDepth = MAX_SAVE_TREE_DEPTH)
+            verifyExactSafInventory(sourceSafInventory, mirrorInventory)
+            if (sourceSafDirs != mirrorDirs) {
+                throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            }
+            val safetyZip = createSafetyAutoBackupZip(srcMirror, labelOverride = "SafBatch_${item.folderName}")
+            val safTargetId = formatSafTargetIdentity(rootKey, saveDoc, item)
+            val tx = journal.create(
+                SaveTransaction(
+                    kind = txKind,
+                    targetIdentifier = safTargetId,
+                    backupZipPath = displayPathForUi(safetyZip),
+                ),
+            )
+            val freshOut = File(File(stageRoot.toFile(), "out").apply { mkdirs() }, stageFolder)
+            produceIntoFreshDir(srcMirror, freshOut)
+            val preparedHasPfd = resolveCaseAwareSaveFile(freshOut, null, SavePfdEngine.PFD_FILE_NAME) != null
+            validatePreparedSaveDirectory(
+                preparedDir = freshOut,
+                originalDir = srcMirror,
+                verifyPfdCrypto = preparedHasPfd,
+                requireProtectedKeysForVerify = false,
+                explicitPfdKeys = pfdKeysProvider(),
+                allowGlobalManualKey = false,
+            )
+            cancel.check()
+            currentCoroutineContext().ensureActive()
+            val reconfirmedLib = requireMatchingCommittedLibraryRoot(item)
+            if (currentCommittedLibraryRootKey(reconfirmedLib) != expectedRootKey ||
+                reconfirmedLib.committedScanGeneration != expectedScanGeneration
+            ) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+            val (verifiedDestDoc, _) = resolveVerifiedSafLibraryItemDoc(reconfirmedLib, item)
+            journal.markPhase(tx.id, "STAGED")
+            copyLocalDirToSafDir(
+                localDir = freshOut,
+                safDir = verifiedDestDoc,
+                priorSnapshotDir = srcMirror,
+                txId = tx.id,
+                treeUri = reconfirmedLib.safRootTreeUri,
+            )
+            journal.complete(tx.id)
+            journal.discard(tx.id)
+        } finally {
+            deleteTreeQuietly(stageRoot)
+        }
+    }
+
+    private data class ScannedLibraryBatch(
+        val displayLabel: String,
+        val items: List<SaveLibraryItemUi>,
+        val truncatedAtLimit: Boolean,
+    )
+
+    private fun hasAnyDirectEntryLocal(dir: File): Boolean {
+        val safePath = SavePathSafety.requireSafePath(dir)
+        if (!Files.isDirectory(safePath, LinkOption.NOFOLLOW_LINKS)) return false
+        Files.newDirectoryStream(safePath).use { stream ->
+            return stream.iterator().hasNext()
+        }
+    }
+
+    private suspend fun listLocalDirBounded(
+        dirPath: Path,
+        maxEntries: Int = MAX_LIBRARY_DIR_ENTRIES,
+        rejectSymlinks: Boolean = true,
+        sortByName: Boolean = true,
+        checkGeneration: (() -> Unit)? = null,
+    ): List<Path> {
+        currentCoroutineContext().ensureActive()
+        checkGeneration?.invoke()
+        val entries = ArrayList<Path>(minOf(maxEntries, 64))
+        var count = 0
+        Files.newDirectoryStream(dirPath).use { stream ->
+            for (entry in stream) {
+                currentCoroutineContext().ensureActive()
+                checkGeneration?.invoke()
+                count++
+                if (count > maxEntries) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                if (Files.isSymbolicLink(entry)) {
+                    if (rejectSymlinks) {
+                        throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                    }
+                    continue
+                }
+                entries.add(entry)
+            }
+        }
+        if (sortByName) {
+            entries.sortBy { it.fileName?.toString().orEmpty() }
+        }
+        return entries
+    }
+
+    private suspend fun enumerateSafChildrenBounded(
+        dir: DocumentFile,
+        treeUri: Uri? = null,
+        maxEntries: Int = MAX_LIBRARY_DIR_ENTRIES,
+        failOnOverflow: Boolean = true,
+        validateNames: Boolean = true,
+        checkGeneration: (() -> Unit)? = null,
+        onEntry: (SafQueriedEntry) -> Boolean = { true },
+    ): List<SafQueriedEntry> {
+        currentCoroutineContext().ensureActive()
+        checkGeneration?.invoke()
+        val job = currentCoroutineContext()[Job]
+        val cancelSignal = runCatching { CancellationSignal() }.getOrNull()
+        val cancelledFlag = AtomicBoolean(false)
+        val finishedNormally = AtomicBoolean(false)
+        val cancelCallbacks = CopyOnWriteArrayList<() -> Unit>()
+        fun triggerCancel() {
+            cancelledFlag.set(true)
+            runCatching { cancelSignal?.cancel() }
+            for (cb in cancelCallbacks) {
+                runCatching { cb() }
+            }
+        }
+        val cancelHook: () -> Unit = { triggerCancel() }
+        val registeredJobs = LinkedHashSet<Job>(2)
+        if (job != null) {
+            registeredJobs += job
+        }
+        libraryScanJob?.let { scanRootJob ->
+            if (scanRootJob !== job && (job == null || isJobInSubtree(scanRootJob, job))) {
+                registeredJobs += scanRootJob
+            }
+        }
+        val watcherParent = SupervisorJob(job)
+        var watcherJob: Job? = null
+        try {
+            for (targetJob in registeredJobs) {
+                activeSafCancelHooksByJob.compute(targetJob) { _, existing ->
+                    (existing ?: CopyOnWriteArrayList()).apply { add(cancelHook) }
+                }
+            }
+            watcherJob = CoroutineScope(watcherParent + Dispatchers.Unconfined).launch(
+                start = CoroutineStart.UNDISPATCHED,
+            ) {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (!finishedNormally.get()) {
+                        triggerCancel()
+                    }
+                }
+            }
+            if (job?.isCancelled == true) {
+                triggerCancel()
+            }
+            val registerCancel: ((() -> Unit) -> Unit) = { cb ->
+                val invoked = AtomicBoolean(false)
+                val onceCb: () -> Unit = {
+                    if (invoked.compareAndSet(false, true)) {
+                        runCatching { cb() }
+                    }
+                }
+                cancelCallbacks += onceCb
+                if (cancelledFlag.get()) {
+                    onceCb()
+                }
+            }
+            val queryPair = try {
+                safChildrenQueryOpener(context, treeUri, dir, cancelSignal, registerCancel)
+            } catch (oce: OperationCanceledException) {
+                throw CancellationException(oce.message).apply { initCause(oce) }
+            }
+            if (queryPair != null) {
+                val (iter, closeable) = queryPair
+                closeable.use {
+                    val bounded = ArrayList<SafQueriedEntry>(minOf(maxEntries, 64))
+                    var count = 0
+                    while (true) {
+                        if (cancelledFlag.get()) throw CancellationException()
+                        try {
+                            currentCoroutineContext().ensureActive()
+                            checkGeneration?.invoke()
+                        } catch (ce: CancellationException) {
+                            triggerCancel()
+                            throw ce
+                        }
+                        val hasMore = try {
+                            iter.hasNext()
+                        } catch (oce: OperationCanceledException) {
+                            throw CancellationException(oce.message).apply { initCause(oce) }
+                        }
+                        if (!hasMore) break
+                        count++
+                        if (count > maxEntries) {
+                            if (failOnOverflow) {
+                                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                            }
+                            break
+                        }
+                        val entry = try {
+                            iter.next()
+                        } catch (oce: OperationCanceledException) {
+                            throw CancellationException(oce.message).apply { initCause(oce) }
+                        }
+                        if (validateNames) {
+                            entry.name?.let { SavePathSafety.validateRelative(it) }
+                        }
+                        bounded += entry
+                        if (!onEntry(entry)) break
+                    }
+                    return bounded
+                }
+            }
+
+            if (!canUseLocalRawDocumentFallback(dir) || !dir.isDirectory || !dir.canRead()) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            val raw = dir.listFiles()
+            val bounded = ArrayList<SafQueriedEntry>(minOf(raw.size, maxEntries))
+            var count = 0
+            for (rawDoc in raw) {
+                if (cancelledFlag.get()) throw CancellationException()
+                try {
+                    currentCoroutineContext().ensureActive()
+                    checkGeneration?.invoke()
+                } catch (ce: CancellationException) {
+                    triggerCancel()
+                    throw ce
+                }
+                count++
+                if (count > maxEntries) {
+                    if (failOnOverflow) {
+                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    }
+                    break
+                }
+                val entry = SafQueriedEntry.fromDocumentFile(rawDoc, context)
+                if (validateNames) {
+                    entry.name?.let { SavePathSafety.validateRelative(it) }
+                }
+                bounded += entry
+                if (!onEntry(entry)) break
+            }
+            return bounded
+        } finally {
+            finishedNormally.set(true)
+            watcherJob?.cancel()
+            watcherParent.cancel()
+            for (targetJob in registeredJobs) {
+                activeSafCancelHooksByJob.compute(targetJob) { _, existing ->
+                    existing?.apply { remove(cancelHook) }?.takeIf { it.isNotEmpty() }
+                }
+            }
+        }
+    }
+
+    private suspend fun listSafDirBounded(
+        dir: DocumentFile,
+        treeUri: Uri? = null,
+        maxEntries: Int = MAX_LIBRARY_DIR_ENTRIES,
+        sortByName: Boolean = false,
+        checkGeneration: (() -> Unit)? = null,
+    ): List<SafQueriedEntry> {
+        val bounded = enumerateSafChildrenBounded(
+            dir = dir,
+            treeUri = treeUri,
+            maxEntries = maxEntries,
+            failOnOverflow = true,
+            validateNames = true,
+            checkGeneration = checkGeneration,
+        )
+        return if (sortByName) {
+            bounded.sortedWith(
+                compareBy<SafQueriedEntry> { it.name.orEmpty() }
+                    .thenBy { it.effectiveUriString.orEmpty() },
+            )
+        } else {
+            bounded
+        }
+    }
+
+    private suspend fun hasDirectParamSfoLocal(dir: File): Boolean {
+        currentCoroutineContext().ensureActive()
+        val safeDir = SavePathSafety.requireSafePath(dir)
+        if (!Files.isDirectory(safeDir, LinkOption.NOFOLLOW_LINKS)) return false
+        var count = 0
+        Files.newDirectoryStream(safeDir).use { stream ->
+            for (p in stream) {
+                currentCoroutineContext().ensureActive()
+                count++
+                if (count > MAX_LIBRARY_DIR_ENTRIES) return false
+                val name = p.fileName?.toString() ?: continue
+                if (name.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)) {
+                    if (Files.isSymbolicLink(p)) throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                    return Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
+                }
+            }
+        }
+        return false
+    }
+
+    private suspend fun isLocalSaveLibraryCandidate(dir: File): Boolean {
+        currentCoroutineContext().ensureActive()
+        val safeDir = SavePathSafety.requireSafePath(dir)
+        if (!Files.isDirectory(safeDir, LinkOption.NOFOLLOW_LINKS)) return false
+        if (dir.name.equals(SAVEDATA_DIR_NAME, ignoreCase = true)) return true
+        val directChildren = ArrayList<Path>(64)
+        Files.newDirectoryStream(safeDir).use { stream ->
+            var seen = 0
+            for (entry in stream) {
+                currentCoroutineContext().ensureActive()
+                seen++
+                if (seen > MAX_LIBRARY_DIR_ENTRIES) break
+                if (Files.isSymbolicLink(entry)) continue
+                if (!Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
+                directChildren.add(entry)
+            }
+        }
+        directChildren.sortBy { it.fileName?.toString().orEmpty() }
+        for (cp in directChildren) {
+            currentCoroutineContext().ensureActive()
+            val cname = cp.fileName?.toString() ?: continue
+            if (cname.equals(SAVEDATA_DIR_NAME, ignoreCase = true)) return true
+            if (cname.equals(USB_CONSOLE_ROOT, ignoreCase = true) ||
+                cname.equals(USB_PORTABLE_ROOT, ignoreCase = true)
+            ) {
+                val foundSaveData = Files.newDirectoryStream(cp).use { subStream ->
+                    var count = 0
+                    var hit = false
+                    for (gc in subStream) {
+                        currentCoroutineContext().ensureActive()
+                        if (++count > 64) break
+                        if (!Files.isSymbolicLink(gc) &&
+                            Files.isDirectory(gc, LinkOption.NOFOLLOW_LINKS) &&
+                            gc.fileName?.toString()?.equals(SAVEDATA_DIR_NAME, ignoreCase = true) == true
+                        ) {
+                            hit = true
+                            break
+                        }
+                    }
+                    hit
+                }
+                if (foundSaveData) return true
+            }
+            val foundSubSfo = Files.newDirectoryStream(cp).use { subStream ->
+                var count = 0
+                var hit = false
+                for (sf in subStream) {
+                    currentCoroutineContext().ensureActive()
+                    if (++count > 64) break
+                    if (!Files.isSymbolicLink(sf) &&
+                        Files.isRegularFile(sf, LinkOption.NOFOLLOW_LINKS) &&
+                        sf.fileName?.toString()?.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true) == true
+                    ) {
+                        hit = true
+                        break
+                    }
+                }
+                hit
+            }
+            if (foundSubSfo) return true
+        }
+        return false
+    }
+
+    private suspend fun resolveLocalLibraryScanRoot(
+        selectedDir: File,
+        checkGeneration: () -> Unit,
+    ): File {
+        val safeRoot = SavePathSafety.requireSafePath(selectedDir)
+        if (!Files.isDirectory(safeRoot, LinkOption.NOFOLLOW_LINKS)) {
+            throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+        }
+        val directChildren = listLocalDirBounded(
+            dirPath = safeRoot,
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            rejectSymlinks = true,
+            sortByName = true,
+            checkGeneration = checkGeneration,
+        )
+
+        fun findDirectChildDirIgnoreCase(parentChildren: List<Path>, targetName: String): Path? =
+            parentChildren.firstOrNull { c ->
+                Files.isDirectory(c, LinkOption.NOFOLLOW_LINKS) &&
+                    c.fileName?.toString()?.equals(targetName, ignoreCase = true) == true
+            }
+
+        for (platformRootName in listOf(USB_CONSOLE_ROOT, USB_PORTABLE_ROOT)) {
+            val platformPath = findDirectChildDirIgnoreCase(directChildren, platformRootName) ?: continue
+            val platformChildren = listLocalDirBounded(
+                dirPath = platformPath,
+                maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+                rejectSymlinks = true,
+                sortByName = true,
+                checkGeneration = checkGeneration,
+            )
+            val nestedSaveData = findDirectChildDirIgnoreCase(platformChildren, SAVEDATA_DIR_NAME)
+            if (nestedSaveData != null) {
+                val safeNested = SavePathSafety.requireSafePath(nestedSaveData.toFile())
+                return safeNested.toFile()
+            }
+        }
+
+        val directSaveData = findDirectChildDirIgnoreCase(directChildren, SAVEDATA_DIR_NAME)
+        if (directSaveData != null) {
+            val safeDirect = SavePathSafety.requireSafePath(directSaveData.toFile())
+            return safeDirect.toFile()
+        }
+        return safeRoot.toFile()
+    }
+
+    private suspend fun scanLocalSaveLibraryInternal(
+        selectedDir: File,
+        sourceRootKey: String,
+        generation: Long,
+    ): ScannedLibraryBatch {
+        fun checkActive() {
+            if (libraryScanGeneration.get() != generation) throw CancellationException()
+        }
+        currentCoroutineContext().ensureActive()
+        checkActive()
+
+        val scanRoot = resolveLocalLibraryScanRoot(selectedDir, ::checkActive)
+        val rawChildren = listLocalDirBounded(
+            dirPath = scanRoot.toPath(),
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            rejectSymlinks = true,
+            sortByName = true,
+            checkGeneration = ::checkActive,
+        )
+
+        val candidateDirs = ArrayList<File>()
+        for (childPath in rawChildren) {
+            currentCoroutineContext().ensureActive()
+            checkActive()
+            if (!Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)) continue
+            val childName = childPath.fileName?.toString() ?: continue
+            if (childName.startsWith('.')) continue
+            SavePathSafety.validateRelative(childName)
+            candidateDirs += childPath.toFile()
+        }
+        if (candidateDirs.isEmpty() && hasDirectParamSfoLocal(scanRoot)) {
+            candidateDirs += scanRoot
+        }
+
+        val snapshot = saveVault.loadSnapshot()
+        try {
+            val items = ArrayList<SaveLibraryItemUi>(minOf(candidateDirs.size, MAX_LIBRARY_SAVES))
+            var truncated = false
+
+            for (saveDir in candidateDirs) {
+                currentCoroutineContext().ensureActive()
+                checkActive()
+                val safeSaveDirPath = SavePathSafety.requireSafePath(saveDir)
+                val safeSaveDir = safeSaveDirPath.toFile()
+                val entries = listLocalDirBounded(
+                    dirPath = safeSaveDirPath,
+                    maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+                    rejectSymlinks = true,
+                    sortByName = false,
+                    checkGeneration = ::checkActive,
+                )
+                var sfoFile: File? = null
+                var pfdFile: File? = null
+                var icon0File: File? = null
+                var sfoMatches = 0
+                var pfdMatches = 0
+                for (ep in entries) {
+                    val ename = ep.fileName?.toString() ?: continue
+                    SavePathSafety.validateRelative(ename)
+                    if (!Files.isRegularFile(ep, LinkOption.NOFOLLOW_LINKS)) continue
+                    val entryFile = ep.toFile()
+                    when {
+                        ename.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true) -> {
+                            sfoMatches++
+                            if (sfoFile == null || ename == SavePfdEngine.SFO_FILE_NAME) sfoFile = entryFile
+                        }
+                        ename.equals(SavePfdEngine.PFD_FILE_NAME, ignoreCase = true) -> {
+                            pfdMatches++
+                            if (pfdFile == null || ename == SavePfdEngine.PFD_FILE_NAME) pfdFile = entryFile
+                        }
+                        ename.equals(ICON0_FILE_NAME, ignoreCase = true) -> {
+                            if (icon0File == null || ename == ICON0_FILE_NAME) icon0File = entryFile
+                        }
+                    }
+                }
+                val realSfo = sfoFile ?: continue
+                if (sfoMatches > 1) continue
+                if (items.size >= MAX_LIBRARY_SAVES) {
+                    truncated = true
+                    break
+                }
+
+                val sfoBytes = try {
+                    readRegularFileBytesBounded(realSfo, MAX_LIBRARY_SFO_BYTES)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (sk: SaveKitException) {
+                    if (sk.code == SaveErrorCode.SYMLINK_REJECTED || sk.code == SaveErrorCode.PATH_TRAVERSAL) throw sk
+                    continue
+                }
+                val sfoDoc = try {
+                    SaveSfoDocument.parse(sfoBytes)
+                } catch (_: SaveKitException) {
+                    continue
+                }
+
+                var pfdVersion: Int? = null
+                var isPfdCorrupt = false
+                var protectedNames: List<String> = emptyList()
+                val hasPfd = pfdFile != null
+                if (pfdFile != null) {
+                    if (pfdMatches > 1) {
+                        isPfdCorrupt = true
+                    } else {
+                        val pfdSummary = try {
+                            SavePfdEngine.inspectHeaderSummary(pfdFile)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (sk: SaveKitException) {
+                            if (sk.code == SaveErrorCode.SYMLINK_REJECTED || sk.code == SaveErrorCode.PATH_TRAVERSAL) {
+                                throw sk
+                            }
+                            isPfdCorrupt = true
+                            null
+                        }
+                        if (pfdSummary != null) {
+                            pfdVersion = pfdSummary.version
+                            protectedNames = pfdSummary.protectedFileNames
+                        }
+                    }
+                }
+
+                val mtime = maxOf(
+                    safeSaveDir.lastModified(),
+                    realSfo.lastModified(),
+                    pfdFile?.lastModified() ?: 0L,
+                )
+                items += buildLibraryItemFromParsedMetadata(
+                    id = "dir:${safeSaveDir.name}",
+                    folderName = safeSaveDir.name,
+                    sfoDoc = sfoDoc,
+                    hasPfd = hasPfd,
+                    pfdVersion = pfdVersion,
+                    isPfdCorrupt = isPfdCorrupt,
+                    protectedFileNames = protectedNames,
+                    modifiedEpochMs = mtime,
+                    localDir = safeSaveDir,
+                    safSaveDirUri = null,
+                    safRelativeSegments = emptyList(),
+                    icon0LocalFile = icon0File,
+                    icon0SafUri = null,
+                    icon0SafSegments = emptyList(),
+                    sourceRootKey = sourceRootKey,
+                    scanGeneration = generation,
+                    sfoFileName = realSfo.name,
+                    pfdFileName = pfdFile?.name,
+                    snapshot = snapshot,
+                )
+            }
+
+            return ScannedLibraryBatch(
+                displayLabel = displayPathForUi(scanRoot),
+                items = items,
+                truncatedAtLimit = truncated,
+            )
+        } finally {
+            snapshot?.clear()
+        }
+    }
+
+    private suspend fun hasDirectParamSfoSaf(
+        tree: DocumentFile,
+        treeUri: Uri? = null,
+        checkGeneration: (() -> Unit)? = null,
+    ): Boolean {
+        var found = false
+        enumerateSafChildrenBounded(
+            dir = tree,
+            treeUri = treeUri,
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            failOnOverflow = false,
+            validateNames = false,
+            checkGeneration = checkGeneration,
+        ) { entry ->
+            if (entry.isFile && entry.name.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)) {
+                found = true
+                false
+            } else {
+                true
+            }
+        }
+        return found
+    }
+
+    private suspend fun isSafSaveLibraryCandidate(
+        rootDoc: DocumentFile,
+        treeUri: Uri? = null,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        val rootName = rootDoc.name.orEmpty()
+        if (rootName.equals(SAVEDATA_DIR_NAME, ignoreCase = true)) return true
+        val directDirs = ArrayList<SafQueriedEntry>(64)
+        var foundAtRoot = false
+        enumerateSafChildrenBounded(
+            dir = rootDoc,
+            treeUri = treeUri,
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            failOnOverflow = false,
+            validateNames = false,
+        ) { child ->
+            if (child.isDirectory) {
+                val cname = child.name
+                if (cname != null) {
+                    if (cname.equals(SAVEDATA_DIR_NAME, ignoreCase = true)) {
+                        foundAtRoot = true
+                        return@enumerateSafChildrenBounded false
+                    }
+                    directDirs += child
+                }
+            }
+            true
+        }
+        if (foundAtRoot) return true
+
+        for (child in directDirs) {
+            currentCoroutineContext().ensureActive()
+            val cname = child.name ?: continue
+            val childDoc = child.resolveDocumentFile() ?: continue
+            if (cname.equals(USB_CONSOLE_ROOT, ignoreCase = true) ||
+                cname.equals(USB_PORTABLE_ROOT, ignoreCase = true)
+            ) {
+                var hitSaveData = false
+                enumerateSafChildrenBounded(
+                    dir = childDoc,
+                    treeUri = treeUri,
+                    maxEntries = 64,
+                    failOnOverflow = false,
+                    validateNames = false,
+                ) { gc ->
+                    if (gc.isDirectory && gc.name.equals(SAVEDATA_DIR_NAME, ignoreCase = true)) {
+                        hitSaveData = true
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (hitSaveData) return true
+            }
+            var hitSubSfo = false
+            enumerateSafChildrenBounded(
+                dir = childDoc,
+                treeUri = treeUri,
+                maxEntries = 64,
+                failOnOverflow = false,
+                validateNames = false,
+            ) { sf ->
+                if (sf.isFile && sf.name.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true)) {
+                    hitSubSfo = true
+                    false
+                } else {
+                    true
+                }
+            }
+            if (hitSubSfo) return true
+        }
+        return false
+    }
+
+    private data class ResolvedSafScanRoot(
+        val scanDoc: DocumentFile,
+        val scanEntry: SafQueriedEntry,
+        val prefixSegments: List<String>,
+        val displayLabel: String,
+    )
+
+    private suspend fun resolveSafLibraryScanRoot(
+        rootDoc: DocumentFile,
+        treeUri: Uri?,
+        checkGeneration: () -> Unit,
+    ): ResolvedSafScanRoot {
+        val rootChildren = listSafDirBounded(
+            dir = rootDoc,
+            treeUri = treeUri,
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            sortByName = false,
+            checkGeneration = checkGeneration,
+        )
+
+        fun findDirIgnoreCase(entries: List<SafQueriedEntry>, target: String): SafQueriedEntry? =
+            entries.firstOrNull { it.isDirectory && it.name.equals(target, ignoreCase = true) }
+
+        for (platformName in listOf(USB_CONSOLE_ROOT, USB_PORTABLE_ROOT)) {
+            val platformEntry = findDirIgnoreCase(rootChildren, platformName) ?: continue
+            val platformDoc = platformEntry.resolveDocumentFile() ?: continue
+            val pNameActual = validateSafSingleSegmentExact(platformEntry.name ?: platformName)
+            val platformChildren = listSafDirBounded(
+                dir = platformDoc,
+                treeUri = treeUri,
+                maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+                sortByName = false,
+                checkGeneration = checkGeneration,
+            )
+            val nestedSaveData = findDirIgnoreCase(platformChildren, SAVEDATA_DIR_NAME)
+            val nestedDoc = nestedSaveData?.resolveDocumentFile()
+            if (nestedSaveData != null && nestedDoc != null) {
+                val sNameActual = validateSafSingleSegmentExact(nestedSaveData.name ?: SAVEDATA_DIR_NAME)
+                val segs = listOf(pNameActual, sNameActual)
+                return ResolvedSafScanRoot(
+                    scanDoc = nestedDoc,
+                    scanEntry = nestedSaveData,
+                    prefixSegments = segs,
+                    displayLabel = segs.joinToString("/"),
+                )
+            }
+        }
+
+        val directSaveData = findDirIgnoreCase(rootChildren, SAVEDATA_DIR_NAME)
+        val directDoc = directSaveData?.resolveDocumentFile()
+        if (directSaveData != null && directDoc != null) {
+            val sNameActual = validateSafSingleSegmentExact(directSaveData.name ?: SAVEDATA_DIR_NAME)
+            val baseLabel = rootDoc.name?.takeIf { it.isNotBlank() }?.let { "$it/$sNameActual" } ?: sNameActual
+            return ResolvedSafScanRoot(
+                scanDoc = directDoc,
+                scanEntry = directSaveData,
+                prefixSegments = listOf(sNameActual),
+                displayLabel = baseLabel,
+            )
+        }
+
+        return ResolvedSafScanRoot(
+            scanDoc = rootDoc,
+            scanEntry = SafQueriedEntry.fromDocumentFile(rootDoc, context),
+            prefixSegments = emptyList(),
+            displayLabel = rootDoc.name?.takeIf { it.isNotBlank() } ?: SAVEDATA_DIR_NAME,
+        )
+    }
+
+    private suspend fun scanSafSaveLibraryInternal(
+        treeUri: Uri?,
+        safKey: String,
+        sourceRootKey: String,
+        generation: Long,
+    ): ScannedLibraryBatch {
+        fun checkActive() {
+            if (libraryScanGeneration.get() != generation) throw CancellationException()
+        }
+        currentCoroutineContext().ensureActive()
+        checkActive()
+
+        val rootDoc = resolveSafTree(treeUri, safKey)
+            ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        val resolved = resolveSafLibraryScanRoot(rootDoc, treeUri, ::checkActive)
+        if (resolved.prefixSegments.size > MAX_LIBRARY_SCAN_DEPTH) {
+            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+        }
+
+        val rawChildren = listSafDirBounded(
+            dir = resolved.scanDoc,
+            treeUri = treeUri,
+            maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+            sortByName = true,
+            checkGeneration = ::checkActive,
+        )
+
+        val candidateDocs = ArrayList<Pair<SafQueriedEntry, List<String>>>()
+        for (child in rawChildren) {
+            currentCoroutineContext().ensureActive()
+            checkActive()
+            val name = child.name ?: continue
+            if (name.startsWith('.')) continue
+            validateSafSingleSegmentExact(name)
+            if (child.isDirectory) {
+                val relSegments = resolved.prefixSegments + name
+                if (relSegments.size > MAX_LIBRARY_SCAN_DEPTH) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                candidateDocs += child to relSegments
+            }
+        }
+        if (candidateDocs.isEmpty() && hasDirectParamSfoSaf(resolved.scanDoc, treeUri, ::checkActive)) {
+            candidateDocs += resolved.scanEntry to resolved.prefixSegments
+        }
+
+        val relCounts = HashMap<String, Int>(candidateDocs.size)
+        val seenCandidateUris = HashSet<String>(candidateDocs.size)
+        for ((candEntry, candRel) in candidateDocs) {
+            val rk = candRel.joinToString("/").ifBlank { candEntry.name.orEmpty() }
+            relCounts[rk] = (relCounts[rk] ?: 0) + 1
+            val candUriStr = candEntry.effectiveUriString
+            if (candUriStr != null && !seenCandidateUris.add(candUriStr)) {
+                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+            }
+        }
+
+        val snapshot = saveVault.loadSnapshot()
+        try {
+            val items = ArrayList<SaveLibraryItemUi>(minOf(candidateDocs.size, MAX_LIBRARY_SAVES))
+            val seenItemIds = HashSet<String>(minOf(candidateDocs.size, MAX_LIBRARY_SAVES))
+            var truncated = false
+
+            for ((saveEntry, relSegments) in candidateDocs) {
+                currentCoroutineContext().ensureActive()
+                checkActive()
+                val folderName = saveEntry.name?.takeIf { it.isNotBlank() } ?: continue
+                validateSafSingleSegmentExact(folderName)
+                val relKey = relSegments.joinToString("/").ifBlank { folderName }
+                val saveDocUriStr = saveEntry.effectiveUriString
+                if (((relCounts[relKey] ?: 0) > 1 || ANDROID_URI_RUNTIME_ACTIVE) && saveDocUriStr.isNullOrBlank()) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                val saveDoc = saveEntry.resolveDocumentFile() ?: continue
+
+                val saveFiles = listSafDirBounded(
+                    dir = saveDoc,
+                    treeUri = treeUri,
+                    maxEntries = MAX_LIBRARY_DIR_ENTRIES,
+                    sortByName = false,
+                    checkGeneration = ::checkActive,
+                )
+                var sfoDocFile: SafQueriedEntry? = null
+                var pfdDocFile: SafQueriedEntry? = null
+                var icon0DocFile: SafQueriedEntry? = null
+                var sfoMatches = 0
+                var pfdMatches = 0
+                for (entry in saveFiles) {
+                    val ename = entry.name ?: continue
+                    validateSafSingleSegmentExact(ename)
+                    if (!entry.isFile) continue
+                    when {
+                        ename.equals(SavePfdEngine.SFO_FILE_NAME, ignoreCase = true) -> {
+                            sfoMatches++
+                            if (sfoDocFile == null || ename == SavePfdEngine.SFO_FILE_NAME) sfoDocFile = entry
+                        }
+                        ename.equals(SavePfdEngine.PFD_FILE_NAME, ignoreCase = true) -> {
+                            pfdMatches++
+                            if (pfdDocFile == null || ename == SavePfdEngine.PFD_FILE_NAME) pfdDocFile = entry
+                        }
+                        ename.equals(ICON0_FILE_NAME, ignoreCase = true) -> {
+                            if (icon0DocFile == null || ename == ICON0_FILE_NAME) icon0DocFile = entry
+                        }
+                    }
+                }
+                val realSfoDoc = sfoDocFile ?: continue
+                if (sfoMatches > 1) continue
+                if (items.size >= MAX_LIBRARY_SAVES) {
+                    truncated = true
+                    break
+                }
+
+                val sfoBytes = try {
+                    readSafEntryBytesBounded(realSfoDoc, MAX_LIBRARY_SFO_BYTES)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (sk: SaveKitException) {
+                    if (sk.code == SaveErrorCode.PATH_TRAVERSAL || sk.code == SaveErrorCode.SYMLINK_REJECTED) throw sk
+                    continue
+                }
+                if (sfoBytes.size < 20) continue
+                val sfoDoc = try {
+                    SaveSfoDocument.parse(sfoBytes)
+                } catch (_: SaveKitException) {
+                    continue
+                }
+
+                var pfdVersion: Int? = null
+                var isPfdCorrupt = false
+                var protectedNames: List<String> = emptyList()
+                val hasPfd = pfdDocFile != null
+                if (pfdDocFile != null) {
+                    if (pfdMatches > 1) {
+                        isPfdCorrupt = true
+                    } else {
+                        val docLen = pfdDocFile.length()
+                        if (docLen > 0L && docLen != SavePfdEngine.PFD_FILE_BYTES.toLong()) {
+                            isPfdCorrupt = true
+                        } else {
+                            val pfdSummary = try {
+                                openSafEntryInputStream(pfdDocFile)?.use { pfdStream ->
+                                    SavePfdEngine.inspectHeaderSummary(
+                                        input = pfdStream,
+                                        knownFileSize = docLen.takeIf { it > 0L },
+                                    )
+                                } ?: run {
+                                    isPfdCorrupt = true
+                                    null
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: SaveKitException) {
+                                isPfdCorrupt = true
+                                null
+                            }
+                            if (pfdSummary != null) {
+                                pfdVersion = pfdSummary.version
+                                protectedNames = pfdSummary.protectedFileNames
+                            }
+                        }
+                    }
+                }
+
+                val mtime = maxOf(
+                    saveEntry.lastModified(),
+                    realSfoDoc.lastModified(),
+                    pfdDocFile?.lastModified() ?: 0L,
+                )
+                val itemId = buildSafLibraryItemId(
+                    relSegments = relSegments,
+                    folderName = folderName,
+                    documentUriString = saveDocUriStr,
+                )
+                if (!seenItemIds.add(itemId)) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                val iconSegments = if (icon0DocFile != null) {
+                    relSegments + (icon0DocFile.name ?: ICON0_FILE_NAME)
+                } else {
+                    emptyList()
+                }
+                items += buildLibraryItemFromParsedMetadata(
+                    id = itemId,
+                    folderName = folderName,
+                    sfoDoc = sfoDoc,
+                    hasPfd = hasPfd,
+                    pfdVersion = pfdVersion,
+                    isPfdCorrupt = isPfdCorrupt,
+                    protectedFileNames = protectedNames,
+                    modifiedEpochMs = mtime,
+                    localDir = null,
+                    safSaveDirUri = saveEntry.effectiveUri,
+                    documentUriString = saveDocUriStr,
+                    safRelativeSegments = relSegments,
+                    icon0LocalFile = null,
+                    icon0SafUri = icon0DocFile?.effectiveUri,
+                    icon0SafSegments = iconSegments,
+                    sourceRootKey = sourceRootKey,
+                    scanGeneration = generation,
+                    sfoFileName = realSfoDoc.name ?: SavePfdEngine.SFO_FILE_NAME,
+                    pfdFileName = pfdDocFile?.name,
+                    snapshot = snapshot,
+                )
+            }
+
+            return ScannedLibraryBatch(
+                displayLabel = resolved.displayLabel,
+                items = items,
+                truncatedAtLimit = truncated,
+            )
+        } finally {
+            snapshot?.clear()
+        }
+    }
+
+    private fun openSafEntryInputStream(entry: SafQueriedEntry): InputStream? {
+        val backingDoc = entry.resolveDocumentFile()
+        if (backingDoc != null) {
+            return safDocInputOpener(context, backingDoc)
+        }
+        val uri = entry.effectiveUri ?: return null
+        return context.contentResolver.openInputStream(uri)
+    }
+
+    private fun readSafEntryBytesBounded(entry: SafQueriedEntry, maxBytes: Long): ByteArray {
+        val backingDoc = entry.resolveDocumentFile()
+        if (backingDoc != null) {
+            return readSafDocBytesBounded(backingDoc, maxBytes)
+        }
+        val uri = entry.effectiveUri ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+        return readContentUriBytesBounded(uri, maxBytes)
+    }
+
+    private fun findSafFileBySegmentsOrNull(
+        root: DocumentFile,
+        segments: List<String>,
+        treeUri: Uri? = null,
+    ): DocumentFile? {
+        if (segments.isEmpty()) return null
+        val parentDirs = segments.dropLast(1)
+        val dir = if (parentDirs.isEmpty()) root else findSafSubpathOrNull(root, parentDirs, treeUri = treeUri) ?: return null
+        val leafName = validateSafSingleSegmentExact(segments.last())
+        return findSafDirectChildStrictOrNull(dir, leafName, treeUri = treeUri)?.takeIf { it.isFile && it.name == leafName }
+    }
+
+    private fun readSafDocBytesBounded(doc: DocumentFile, maxBytes: Long): ByteArray {
+        val out = ZeroingByteAccumulator(minOf(maxBytes, 8_192L).toInt().coerceAtLeast(64))
+        val buf = ByteArray(16_384)
+        var total = 0L
+        try {
+            safDocInputOpener(context, doc)?.use { input ->
+                while (true) {
+                    val r = input.read(buf)
+                    if (r < 0) break
+                    total += r
+                    if (total > maxBytes) {
+                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    }
+                    out.write(buf, 0, r)
+                }
+            } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+            return out.toByteArray()
+        } finally {
+            buf.fill(0)
+            out.clear()
+        }
+    }
+
+    private fun readContentUriBytesBounded(uri: Uri, maxBytes: Long): ByteArray {
+        val out = ZeroingByteAccumulator(minOf(maxBytes, 8_192L).toInt().coerceAtLeast(64))
+        val buf = ByteArray(16_384)
+        var total = 0L
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                while (true) {
+                    val r = input.read(buf)
+                    if (r < 0) break
+                    total += r
+                    if (total > maxBytes) {
+                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    }
+                    out.write(buf, 0, r)
+                }
+            } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+            return out.toByteArray()
+        } finally {
+            buf.fill(0)
+            out.clear()
+        }
+    }
+
+    private fun buildLibraryItemFromParsedMetadata(
+        id: String,
+        folderName: String,
+        sfoDoc: SaveSfoDocument,
+        hasPfd: Boolean,
+        pfdVersion: Int?,
+        isPfdCorrupt: Boolean,
+        protectedFileNames: List<String>,
+        modifiedEpochMs: Long,
+        localDir: File?,
+        safSaveDirUri: Uri?,
+        documentUriString: String? = null,
+        safRelativeSegments: List<String>,
+        icon0LocalFile: File?,
+        icon0SafUri: Uri?,
+        icon0SafSegments: List<String>,
+        sourceRootKey: String,
+        scanGeneration: Long,
+        sfoFileName: String,
+        pfdFileName: String?,
+        snapshot: SaveVaultSnapshot?,
+    ): SaveLibraryItemUi {
+        val sfoSummary = sfoDoc.toSummaryUi()
+        val formatKind = when (sfoSummary.category) {
+            "MS" -> SaveFormatKind.PORTABLE_FOLDER
+            else -> SaveFormatKind.CONSOLE_FOLDER
+        }
+        val platform = platformForKind(formatKind)
+        val dirRef = sfoSummary.savedataDirectory.ifBlank { folderName }
+        val titleId = extractLibraryTitleId(dirRef)
+        val regionCode = inferRegionCodeFromTitleId(titleId.ifBlank { dirRef })
+        val keyStatus = computeItemKeyStatus(
+            hasPfd = hasPfd,
+            isPfdCorrupt = isPfdCorrupt,
+            formatKind = formatKind,
+            folderName = folderName,
+            savedataDirectory = sfoSummary.savedataDirectory,
+            titleId = titleId,
+            protectedFileNames = protectedFileNames,
+            snapshot = snapshot,
+        )
+        return SaveLibraryItemUi(
+            id = id,
+            folderName = folderName,
+            title = sfoSummary.title.ifBlank { folderName },
+            subTitle = sfoSummary.subTitle,
+            detail = sfoSummary.detail,
+            savedataDirectory = sfoSummary.savedataDirectory,
+            titleId = titleId,
+            regionCode = regionCode,
+            platform = platform,
+            formatKind = formatKind,
+            hasPfd = hasPfd,
+            pfdVersion = pfdVersion,
+            isPfdCorrupt = isPfdCorrupt,
+            protectedFileNames = protectedFileNames,
+            isCopyProtected = sfoSummary.isCopyProtected,
+            isAccountBound = sfoSummary.isAccountBound,
+            maskedUserId = sfoSummary.maskedUserId,
+            maskedAccountId = sfoSummary.maskedAccountId,
+            maskedPsid = sfoSummary.maskedPsid,
+            keyStatus = keyStatus,
+            modifiedEpochMs = modifiedEpochMs,
+            localDir = localDir,
+            safSaveDirUri = safSaveDirUri,
+            documentUriString = documentUriString ?: safSaveDirUri?.toString()?.takeIf { it.isNotBlank() },
+            safRelativeSegments = safRelativeSegments,
+            icon0LocalFile = icon0LocalFile,
+            icon0SafUri = icon0SafUri,
+            icon0SafSegments = iconSegmentsOrEmpty(icon0SafSegments),
+            hasIcon0 = icon0LocalFile != null || icon0SafUri != null || icon0SafSegments.isNotEmpty(),
+            sourceRootKey = sourceRootKey,
+            scanGeneration = scanGeneration,
+            sfoFileName = sfoFileName,
+            pfdFileName = pfdFileName,
+        )
+    }
+
+    private fun iconSegmentsOrEmpty(segments: List<String>): List<String> = segments
+
+    private fun computeItemKeyStatus(
+        hasPfd: Boolean,
+        isPfdCorrupt: Boolean,
+        formatKind: SaveFormatKind,
+        folderName: String,
+        savedataDirectory: String,
+        titleId: String,
+        protectedFileNames: List<String>,
+        snapshot: SaveVaultSnapshot?,
+    ): SaveLibraryKeyStatus {
+        if (!hasPfd) return SaveLibraryKeyStatus.UNPROTECTED
+        if (isPfdCorrupt || snapshot == null) return SaveLibraryKeyStatus.MISSING_KEY
+        if (formatKind == SaveFormatKind.PORTABLE_FOLDER) {
+            val gk = snapshot.portableGameKey(folderName)
+                ?: savedataDirectory.takeIf { it.isNotBlank() }?.let(snapshot::portableGameKey)
+                ?: titleId.takeIf { it.isNotBlank() }?.let(snapshot::portableGameKey)
+            val ok = gk != null
+            gk?.fill(0)
+            return if (ok) SaveLibraryKeyStatus.KEY_AVAILABLE else SaveLibraryKeyStatus.MISSING_KEY
+        }
+        val secureIds = snapshot.secureFileIdsByPrefix
+        try {
+            if (protectedFileNames.isEmpty()) {
+                val fallbackTitleKey = resolveCanonicalTitleKeyPresent(
+                    secureIds = secureIds,
+                    folderName = folderName,
+                    savedataDirectory = savedataDirectory,
+                    titleId = titleId,
+                    entryFileName = null,
+                )
+                return if (snapshot.toStatus().hasCorePfdKeys || fallbackTitleKey) {
+                    SaveLibraryKeyStatus.KEY_AVAILABLE
+                } else {
+                    SaveLibraryKeyStatus.MISSING_KEY
+                }
+            }
+            val allResolved = protectedFileNames.all { entryFile ->
+                resolveCanonicalTitleKeyPresent(
+                    secureIds = secureIds,
+                    folderName = folderName,
+                    savedataDirectory = savedataDirectory,
+                    titleId = titleId,
+                    entryFileName = entryFile,
+                )
+            }
+            return if (allResolved) SaveLibraryKeyStatus.KEY_AVAILABLE else SaveLibraryKeyStatus.MISSING_KEY
+        } finally {
+            secureIds.values.forEach { it.fill(0) }
+        }
+    }
+
+    private fun resolveCanonicalTitleKeyPresent(
+        secureIds: Map<String, ByteArray>,
+        folderName: String,
+        savedataDirectory: String,
+        titleId: String,
+        entryFileName: String?,
+    ): Boolean {
+        val resolved = SavePfdEngine.resolveSecureFileId(
+            folderName = folderName,
+            savedataDirectory = savedataDirectory.takeIf { it.isNotBlank() },
+            titleId = titleId.takeIf { it.isNotBlank() },
+            fileName = entryFileName,
+            map = secureIds,
+        )
+        val ok = resolved != null
+        resolved?.fill(0)
+        return ok
+    }
+
+    private fun computeLibrarySummary(items: List<SaveLibraryItemUi>): SaveLibrarySummaryUi {
+        var keyAvail = 0
+        var missingKey = 0
+        var unprot = 0
+        var copyProt = 0
+        var acctBound = 0
+        for (item in items) {
+            when (item.keyStatus) {
+                SaveLibraryKeyStatus.KEY_AVAILABLE -> keyAvail++
+                SaveLibraryKeyStatus.MISSING_KEY -> missingKey++
+                SaveLibraryKeyStatus.UNPROTECTED -> unprot++
+            }
+            if (item.isCopyProtected) copyProt++
+            if (item.isAccountBound) acctBound++
+        }
+        return SaveLibrarySummaryUi(
+            totalSaves = items.size,
+            keyAvailableCount = keyAvail,
+            missingKeyCount = missingKey,
+            unprotectedCount = unprot,
+            copyProtectedCount = copyProt,
+            accountBoundCount = acctBound,
+        )
+    }
 
     private class CooperativeScanCancel(
         private val generation: Long,
@@ -5859,11 +10682,136 @@ class SaveToolsController(
         UNKNOWN,
     }
 
+    data class SafQueriedEntry(
+        val docUri: Uri?,
+        val displayName: String?,
+        val mimeType: String?,
+        val sizeBytes: Long = 0L,
+        val lastModifiedMs: Long = 0L,
+        val docFlags: Int = 0,
+        private val context: Context? = null,
+        internal val explicitDocumentFile: DocumentFile? = null,
+        val documentUriString: String? = docUri?.toString()?.takeIf { it.isNotBlank() },
+        val cursorConfirmed: Boolean = false,
+    ) {
+        private val resolvedBackingDoc: DocumentFile? by lazy(LazyThreadSafetyMode.NONE) {
+            explicitDocumentFile ?: if (context != null && docUri != null) {
+                DocumentFile.fromTreeUri(context, docUri)
+            } else {
+                null
+            }
+        }
+
+        val effectiveUri: Uri?
+            get() = docUri ?: explicitDocumentFile?.let { runCatching { it.uri }.getOrNull() }
+
+        val effectiveUriString: String?
+            get() = documentUriString?.trim()?.takeIf { it.isNotEmpty() }
+                ?: docUri?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: explicitDocumentFile?.let { doc ->
+                    runCatching { doc.uri?.toString() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                }
+
+        val name: String?
+            get() = if (displayName != null) {
+                displayName
+            } else {
+                explicitDocumentFile?.name
+            }
+
+        val type: String?
+            get() = if (!mimeType.isNullOrEmpty()) {
+                if (mimeType == DocumentsContract.Document.MIME_TYPE_DIR) null else mimeType
+            } else {
+                explicitDocumentFile?.type
+            }
+
+        val isDirectory: Boolean
+            get() = if (cursorConfirmed) {
+                !mimeType.isNullOrBlank() && mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+            } else if (!mimeType.isNullOrBlank()) {
+                mimeType == DocumentsContract.Document.MIME_TYPE_DIR
+            } else {
+                explicitDocumentFile?.isDirectory == true
+            }
+
+        val isFile: Boolean
+            get() = if (cursorConfirmed) {
+                !mimeType.isNullOrBlank() && mimeType != DocumentsContract.Document.MIME_TYPE_DIR
+            } else if (!mimeType.isNullOrBlank()) {
+                mimeType != DocumentsContract.Document.MIME_TYPE_DIR
+            } else {
+                explicitDocumentFile?.isFile == true
+            }
+
+        val isVirtual: Boolean
+            get() = if (explicitDocumentFile != null && mimeType.isNullOrEmpty()) {
+                explicitDocumentFile.isVirtual
+            } else {
+                (docFlags and DocumentsContract.Document.FLAG_VIRTUAL_DOCUMENT) != 0
+            }
+
+        fun lastModified(): Long = explicitDocumentFile?.lastModified() ?: lastModifiedMs
+
+        fun length(): Long = explicitDocumentFile?.length() ?: sizeBytes
+
+        fun canRead(): Boolean = explicitDocumentFile?.canRead() ?: (docUri != null || !documentUriString.isNullOrBlank())
+
+        fun canWrite(): Boolean = resolveDocumentFile()?.canWrite() ?: false
+
+        fun exists(): Boolean = resolveDocumentFile()?.exists() ?: (docUri != null || !documentUriString.isNullOrBlank())
+
+        fun resolveDocumentFile(): DocumentFile? = resolvedBackingDoc
+
+        fun createFile(mimeType: String, displayName: String): DocumentFile? =
+            resolveDocumentFile()?.createFile(mimeType, displayName)
+
+        fun createDirectory(displayName: String): DocumentFile? =
+            resolveDocumentFile()?.createDirectory(displayName)
+
+        fun renameTo(newDisplayName: String): Boolean =
+            resolveDocumentFile()?.renameTo(newDisplayName) ?: false
+
+        companion object {
+            fun fromDocumentFile(
+                doc: DocumentFile,
+                context: Context? = null,
+                documentUriString: String? = null,
+                displayNameOverride: String? = null,
+            ): SafQueriedEntry {
+                val resolvedUri = runCatching { doc.uri }.getOrNull()
+                return SafQueriedEntry(
+                    docUri = resolvedUri,
+                    displayName = displayNameOverride,
+                    mimeType = null,
+                    sizeBytes = 0L,
+                    lastModifiedMs = 0L,
+                    docFlags = 0,
+                    context = context,
+                    explicitDocumentFile = doc,
+                    documentUriString = documentUriString ?: resolvedUri?.toString()?.takeIf { it.isNotBlank() },
+                )
+            }
+        }
+    }
+
     companion object {
         private const val HEX_UPPER = "0123456789ABCDEF"
         const val HEX_WINDOW_ROWS = 256L
 
         val MAX_SAVE_TREE_DEPTH: Int = SaveZipLimits().maxDepth
+        const val MAX_SAVE_TREE_ENTRIES: Int = 4096
+        const val MAX_LIBRARY_SAVES: Int = 1024
+        const val MAX_LIBRARY_SFO_BYTES: Long = 256L * 1024L
+        const val MAX_LIBRARY_SCAN_DEPTH: Int = 4
+        const val MAX_LIBRARY_THUMBNAIL_CACHE_ENTRIES: Int = 48
+        const val MAX_LIBRARY_THUMBNAIL_PX: Int = 192
+        private const val MAX_LIBRARY_DIR_ENTRIES: Int = 4096
+        private const val MAX_LIBRARY_ICON_BYTES: Long = 4L * 1024L * 1024L
+        private const val SAVEDATA_DIR_NAME = "SAVEDATA"
+        private const val ICON0_FILE_NAME = "ICON0.PNG"
+        private const val PREF_LIBRARY_DIR_PREFIX = "dir:"
+        private const val PREF_LIBRARY_SAF_PREFIX = "saf:"
         const val MAX_SFO_BYTES: Long = 1L * 1024L * 1024L
         const val MAX_PATCH_FILE_BYTES: Long = 1L * 1024L * 1024L
         const val MAX_CLASSIC1_BYTES: Long = 512L * 1024L
@@ -5928,6 +10876,94 @@ class SaveToolsController(
             }
         }
 
+        internal fun computeThumbnailSampleSize(
+            width: Int,
+            height: Int,
+            maxDimPx: Int = MAX_LIBRARY_THUMBNAIL_PX,
+        ): Int {
+            if (width <= 0 || height <= 0 || maxDimPx <= 0) return 1
+            var sample = 1
+            while (width / sample > maxDimPx || height / sample > maxDimPx) {
+                sample *= 2
+            }
+            return sample
+        }
+
+        internal fun decodeLibraryThumbnailFromBytesDefault(bytes: ByteArray, maxDimPx: Int): Bitmap? =
+            try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    null
+                } else {
+                    val sample = computeThumbnailSampleSize(bounds.outWidth, bounds.outHeight, maxDimPx)
+                    val decoded = BitmapFactory.decodeByteArray(
+                        bytes,
+                        0,
+                        bytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample },
+                    )
+                    if (decoded == null || (decoded.width <= maxDimPx && decoded.height <= maxDimPx)) {
+                        decoded
+                    } else {
+                        val ratio = minOf(
+                            maxDimPx.toFloat() / decoded.width.toFloat(),
+                            maxDimPx.toFloat() / decoded.height.toFloat(),
+                        )
+                        val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+                        val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+                        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                        if (scaled !== decoded) decoded.recycle()
+                        scaled
+                    }
+                }
+            } catch (_: Throwable) {
+                null
+            }
+
+        internal fun deterministicRemoteProfileId(consoleId: String, userId8: String): String {
+            val cleanUser = ConsoleFtpClient.validateUserId8(userId8)
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest("${consoleId.trim()}:$cleanUser".toByteArray(Charsets.UTF_8))
+                .take(6)
+                .joinToString("") { "%02x".format(it) }
+            return "net-$digest"
+        }
+
+        internal fun extractLibraryTitleId(dirOrTitle: String): String {
+            val clean = dirOrTitle.trim().uppercase(Locale.ROOT)
+            if (clean.length >= 9 &&
+                (0 until 4).all { clean[it] in 'A'..'Z' } &&
+                (4 until 9).all { clean[it] in '0'..'9' }
+            ) {
+                return clean.substring(0, 9)
+            }
+            if (clean.length >= 10 &&
+                (0 until 4).all { clean[it] in 'A'..'Z' } &&
+                clean[4] == '-' &&
+                (5 until 10).all { clean[it] in '0'..'9' }
+            ) {
+                return clean.substring(0, 4) + clean.substring(5, 10)
+            }
+            return extractVaultTitlePrefix(clean)
+        }
+
+        internal fun inferRegionCodeFromTitleId(titleIdOrDir: String): String {
+            val clean = titleIdOrDir.trim().uppercase(Locale.ROOT)
+            if (clean.length < 4 || !(0 until 4).all { clean[it] in 'A'..'Z' }) return ""
+            val first = clean[0]
+            if (first != 'B' && first != 'N' && first != 'U' && first != 'S' && first != 'P') return ""
+            return when (clean[2]) {
+                'U' -> "US"
+                'E' -> "EU"
+                'J', 'P' -> "JP"
+                'A', 'H' -> "AS"
+                'K' -> "KR"
+                'I' -> "INT"
+                else -> ""
+            }
+        }
+
         internal fun extractVaultTitlePrefix(dirOrTitle: String): String {
             val clean = dirOrTitle.trim().uppercase(Locale.ROOT)
             if (
@@ -5962,9 +10998,68 @@ class SaveToolsController(
             return SaveGameConfigParser.normalizeGamePrefix(candidate)
         }
 
+        internal fun resolveAndroidStringSafe(
+            context: Context,
+            resId: Int,
+            args: Array<out Any>,
+        ): String {
+            runCatching {
+                return if (args.isEmpty()) context.getString(resId) else context.getString(resId, *args)
+            }
+            runCatching {
+                return context.getString(R.string.save_err_generic)
+            }
+            return when (Locale.getDefault().language.lowercase(Locale.ROOT)) {
+                "pt" -> "Não foi possível concluir a operação."
+                "es" -> "No se pudo completar la operación."
+                else -> "Could not complete the operation."
+            }
+        }
+
+        internal fun resolveCaseAwareSaveFileOnDisk(
+            dir: File,
+            preferredExactName: String?,
+            canonicalName: String,
+        ): File? {
+            val dirPath = SavePathSafety.requireSafePath(dir)
+            if (!Files.isDirectory(dirPath, LinkOption.NOFOLLOW_LINKS)) return null
+            SavePathSafety.validateRelative(canonicalName)
+            val matches = ArrayList<File>(2)
+            Files.newDirectoryStream(dirPath).use { stream ->
+                var count = 0
+                for (p in stream) {
+                    if (++count > MAX_LIBRARY_DIR_ENTRIES) {
+                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    }
+                    if (Files.isSymbolicLink(p)) {
+                        throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                    }
+                    val fname = p.fileName?.toString() ?: continue
+                    if (fname.equals(canonicalName, ignoreCase = true) &&
+                        Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)
+                    ) {
+                        matches += p.toFile()
+                    }
+                }
+            }
+            if (matches.size > 1) {
+                throw SaveKitException(SaveErrorCode.INVALID_FORMAT)
+            }
+            if (!preferredExactName.isNullOrEmpty() &&
+                preferredExactName.equals(canonicalName, ignoreCase = true)
+            ) {
+                SavePathSafety.validateRelative(preferredExactName)
+                matches.firstOrNull { it.name == preferredExactName }?.let { return it }
+            }
+            matches.firstOrNull { it.name == canonicalName }?.let { return it }
+            return matches.singleOrNull()
+        }
+
         internal fun verifyKeylessUnprotectedMediaStage(originalDir: File, preparedDir: File) {
-            val origPfdFile = File(originalDir, SavePfdEngine.PFD_FILE_NAME)
-            val prepPfdFile = File(preparedDir, SavePfdEngine.PFD_FILE_NAME)
+            val origPfdFile = resolveCaseAwareSaveFileOnDisk(originalDir, null, SavePfdEngine.PFD_FILE_NAME)
+                ?: throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+            val prepPfdFile = resolveCaseAwareSaveFileOnDisk(preparedDir, null, SavePfdEngine.PFD_FILE_NAME)
+                ?: throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
             if (!Files.isRegularFile(origPfdFile.toPath(), LinkOption.NOFOLLOW_LINKS) ||
                 !Files.isRegularFile(prepPfdFile.toPath(), LinkOption.NOFOLLOW_LINKS)
             ) {
@@ -5977,8 +11072,10 @@ class SaveToolsController(
             }
             val pfdInfo = SavePfdEngine.inspect(prepPfdBytes)
             for (entry in pfdInfo.activeEntries) {
-                val origEntry = SavePathSafety.resolve(originalDir, entry.fileName)
-                val prepEntry = SavePathSafety.resolve(preparedDir, entry.fileName)
+                val origEntry = resolveCaseAwareSaveFileOnDisk(originalDir, entry.fileName, entry.fileName)
+                    ?: throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
+                val prepEntry = resolveCaseAwareSaveFileOnDisk(preparedDir, entry.fileName, entry.fileName)
+                    ?: throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
                 if (!Files.isRegularFile(origEntry.toPath(), LinkOption.NOFOLLOW_LINKS) ||
                     !Files.isRegularFile(prepEntry.toPath(), LinkOption.NOFOLLOW_LINKS)
                 ) {
@@ -6215,25 +11312,30 @@ class SaveToolsController(
             val safePath = SavePathSafety.requireSafePath(file)
             val safeFile = safePath.toFile()
             val beforeId = enforceRegularFileMaxSizeOnDisk(safeFile, maxBytes)
-            val out = ByteArrayOutputStream(beforeId.sizeBytes.toInt().coerceAtLeast(32))
+            val out = ZeroingByteAccumulator(beforeId.sizeBytes.toInt().coerceAtLeast(32))
+            val buf = ByteArray(minOf(65_536L, maxBytes.coerceAtLeast(256L)).toInt())
             var total = 0L
-            Files.newInputStream(safePath, LinkOption.NOFOLLOW_LINKS).use { input ->
-                val buf = ByteArray(minOf(65_536L, maxBytes.coerceAtLeast(256L)).toInt())
-                while (true) {
-                    val r = input.read(buf)
-                    if (r < 0) break
-                    total += r
-                    if (total > maxBytes || total > beforeId.sizeBytes) {
-                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+            try {
+                Files.newInputStream(safePath, LinkOption.NOFOLLOW_LINKS).use { input ->
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r < 0) break
+                        total += r
+                        if (total > maxBytes || total > beforeId.sizeBytes) {
+                            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                        }
+                        out.write(buf, 0, r)
                     }
-                    out.write(buf, 0, r)
                 }
+                val afterId = SaveFileIdentity.read(safeFile)
+                if (total != beforeId.sizeBytes || afterId != beforeId) {
+                    throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
+                }
+                return out.toByteArray()
+            } finally {
+                buf.fill(0)
+                out.clear()
             }
-            val afterId = SaveFileIdentity.read(safeFile)
-            if (total != beforeId.sizeBytes || afterId != beforeId) {
-                throw SaveKitException(SaveErrorCode.FILE_IDENTITY_MISMATCH)
-            }
-            return out.toByteArray()
         }
 
         internal fun computeFileDigestOnDisk(file: File): FileDigestEntry {
@@ -6272,37 +11374,73 @@ class SaveToolsController(
             return FileDigestEntry(sizeBytes = total, sha256Lower = hexLower)
         }
 
-        internal fun computeDirectoryInventoryOnDisk(
+        private data class LocalTreeScanPlan(
+            val dirRelPaths: List<String>,
+            val regularFiles: List<Pair<String, Path>>,
+        )
+
+        private fun scanLocalSaveTreeEntriesOnDisk(
             dir: File,
             maxDepth: Int = MAX_SAVE_TREE_DEPTH,
-        ): Map<String, FileDigestEntry> {
+            maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        ): LocalTreeScanPlan {
             val rootPath = SavePathSafety.requireSafePath(dir)
             if (!Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw SaveKitException(SaveErrorCode.INVALID_INPUT)
             }
-            val entries = ArrayList<Pair<String, Path>>()
-            Files.walk(rootPath).use { stream ->
-                stream.iterator().forEach { p ->
-                    if (p == rootPath) return@forEach
-                    if (Files.isSymbolicLink(p)) {
-                        throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+            val dirs = ArrayList<String>()
+            val files = ArrayList<Pair<String, Path>>()
+            var totalEntries = 0
+
+            fun walkDir(curDir: Path, prefix: String, segmentDepth: Int) {
+                val directChildren = ArrayList<Pair<String, Path>>()
+                Files.newDirectoryStream(curDir).use { stream ->
+                    for (p in stream) {
+                        if (segmentDepth > maxDepth) {
+                            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                        }
+                        if (++totalEntries > maxEntries) {
+                            throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                        }
+                        if (Files.isSymbolicLink(p)) {
+                            throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                        }
+                        val name = p.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                        val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                        SavePathSafety.validateRelative(rel)
+                        directChildren += name to p
                     }
-                    val rel = rootPath.relativize(p).joinToString("/")
-                    SavePathSafety.validateRelative(rel)
-                    val segmentDepth = rel.count { it == '/' } + 1
-                    if (segmentDepth > maxDepth) {
-                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-                    }
-                    if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
-                        entries += rel to p
-                    } else if (!Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                        throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                }
+                directChildren.sortBy { it.first }
+                for ((name, p) in directChildren) {
+                    val rel = if (prefix.isEmpty()) name else "$prefix/$name"
+                    when {
+                        Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS) -> {
+                            dirs += rel
+                            walkDir(p, rel, segmentDepth + 1)
+                        }
+                        Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS) -> {
+                            files += rel to p
+                        }
+                        else -> throw SaveKitException(SaveErrorCode.INVALID_INPUT)
                     }
                 }
             }
-            entries.sortBy { it.first }
-            val map = LinkedHashMap<String, FileDigestEntry>(entries.size)
-            for ((rel, path) in entries) {
+
+            walkDir(rootPath, "", segmentDepth = 1)
+            dirs.sort()
+            files.sortBy { it.first }
+            return LocalTreeScanPlan(dirRelPaths = dirs, regularFiles = files)
+        }
+
+        internal fun computeDirectoryInventoryOnDisk(
+            dir: File,
+            maxDepth: Int = MAX_SAVE_TREE_DEPTH,
+            maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        ): Map<String, FileDigestEntry> {
+            val plan = scanLocalSaveTreeEntriesOnDisk(dir, maxDepth = maxDepth, maxEntries = maxEntries)
+            val map = LinkedHashMap<String, FileDigestEntry>(plan.regularFiles.size)
+            for ((rel, path) in plan.regularFiles) {
                 map[rel] = computeFileDigestOnDisk(path.toFile())
             }
             return map
@@ -6312,6 +11450,7 @@ class SaveToolsController(
             src: File,
             dst: File,
             maxDepth: Int = MAX_SAVE_TREE_DEPTH,
+            maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
         ): Map<String, FileDigestEntry> {
             val srcRoot = SavePathSafety.requireSafePath(src)
             val dstRoot = SavePathSafety.requireSafePath(dst)
@@ -6321,29 +11460,30 @@ class SaveToolsController(
             if (dstRoot.startsWith(srcRoot) || srcRoot.startsWith(dstRoot)) {
                 throw SaveKitException(SaveErrorCode.INVALID_INPUT)
             }
-            val sourceInventory = computeDirectoryInventoryOnDisk(srcRoot.toFile(), maxDepth = maxDepth)
-            Files.createDirectories(dstRoot)
-            Files.walk(srcRoot).use { stream ->
-                stream.iterator().forEach { p ->
-                    if (p == srcRoot) return@forEach
-                    if (Files.isSymbolicLink(p)) throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
-                    val rel = srcRoot.relativize(p).joinToString("/")
-                    SavePathSafety.validateRelative(rel)
-                    val segmentDepth = rel.count { it == '/' } + 1
-                    if (segmentDepth > maxDepth) {
-                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-                    }
-                    val target = dstRoot.resolve(rel)
-                    if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                        if (Files.isSymbolicLink(target)) throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
-                        Files.createDirectories(target)
-                    } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
-                        Files.createDirectories(target.parent)
-                        copyRegularFileCreateNewOnDisk(p.toFile(), target.toFile())
-                    }
-                }
+            val plan = scanLocalSaveTreeEntriesOnDisk(srcRoot.toFile(), maxDepth = maxDepth, maxEntries = maxEntries)
+            val sourceInventory = LinkedHashMap<String, FileDigestEntry>(plan.regularFiles.size)
+            for ((rel, path) in plan.regularFiles) {
+                sourceInventory[rel] = computeFileDigestOnDisk(path.toFile())
             }
-            val copiedInventory = computeDirectoryInventoryOnDisk(dstRoot.toFile(), maxDepth = maxDepth)
+            Files.createDirectories(dstRoot)
+            for (dirRel in plan.dirRelPaths) {
+                val targetDir = dstRoot.resolve(dirRel)
+                if (Files.isSymbolicLink(targetDir)) throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                Files.createDirectories(targetDir)
+            }
+            for ((rel, srcFilePath) in plan.regularFiles) {
+                val targetFile = dstRoot.resolve(rel)
+                targetFile.parent?.let { parent ->
+                    if (Files.isSymbolicLink(parent)) throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                    Files.createDirectories(parent)
+                }
+                copyRegularFileCreateNewOnDisk(srcFilePath.toFile(), targetFile.toFile())
+            }
+            val copiedInventory = computeDirectoryInventoryOnDisk(
+                dir = dstRoot.toFile(),
+                maxDepth = maxDepth,
+                maxEntries = maxEntries,
+            )
             if (copiedInventory != sourceInventory) {
                 throw SaveKitException(SaveErrorCode.INTEGRITY_FAILED)
             }
@@ -6529,6 +11669,529 @@ class SaveToolsController(
             }
         }
 
+        private val ANDROID_URI_RUNTIME_ACTIVE: Boolean =
+            runCatching { Uri.parse("content://probe") != null }.getOrDefault(false)
+
+        private val SAF_CHILD_PROJECTION = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            DocumentsContract.Document.COLUMN_FLAGS,
+        )
+
+        internal fun buildSafLibraryItemId(
+            relSegments: List<String>,
+            folderName: String,
+            documentUriString: String?,
+        ): String {
+            val relKey = relSegments.joinToString("/").ifBlank { folderName }
+            val cleanUri = documentUriString?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return "saf:$relKey"
+            val digestBytes = MessageDigest.getInstance("SHA-256")
+                .digest(cleanUri.toByteArray(Charsets.UTF_8))
+            val hex24 = buildString(24) {
+                for (i in 0 until 12) {
+                    val v = digestBytes[i].toInt() and 0xFF
+                    append(HEX_UPPER[v ushr 4].lowercaseChar())
+                    append(HEX_UPPER[v and 0x0F].lowercaseChar())
+                }
+            }
+            return "saf:$relKey#$hex24"
+        }
+
+        internal fun canUseLocalRawDocumentFallback(dir: DocumentFile): Boolean {
+            val uri: Uri? = try {
+                dir.uri
+            } catch (_: Throwable) {
+                return false
+            }
+            if (uri != null) {
+                val scheme = try {
+                    uri.scheme
+                } catch (_: Throwable) {
+                    null
+                }
+                return scheme.equals("file", ignoreCase = true)
+            }
+            if (ANDROID_URI_RUNTIME_ACTIVE) {
+                return false
+            }
+            val clsName = dir.javaClass.name
+            return clsName.startsWith("androidx.documentfile.provider.") &&
+                !clsName.endsWith("TreeDocumentFile") &&
+                !clsName.endsWith("SingleDocumentFile")
+        }
+
+        internal fun openSafChildrenIteratorFromCursor(
+            cursor: Cursor,
+            context: Context? = null,
+            buildChildUri: (String) -> Uri? = { null },
+            buildChildUriString: (String) -> String? = { docId -> buildChildUri(docId)?.toString() },
+            resolveBackingDocument: ((String) -> DocumentFile?)? = null,
+            readExtraLoading: (Cursor) -> Boolean = { c ->
+                c.extras?.getBoolean(DocumentsContract.EXTRA_LOADING) == true
+            },
+            readExtraError: (Cursor) -> String? = { c ->
+                c.extras?.getString(DocumentsContract.EXTRA_ERROR)
+            },
+        ): Pair<Iterator<SafQueriedEntry>, Closeable> {
+            fun inspectCursorExtrasStrict() {
+                val isLoading: Boolean
+                val errorMessage: String?
+                try {
+                    isLoading = readExtraLoading(cursor)
+                    errorMessage = readExtraError(cursor)
+                } catch (oce: OperationCanceledException) {
+                    throw oce
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (sk: SaveKitException) {
+                    throw sk
+                } catch (t: Throwable) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+                }
+                if (isLoading || !errorMessage.isNullOrEmpty()) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR, errorMessage ?: "SAF cursor loading incomplete")
+                }
+            }
+
+            try {
+                inspectCursorExtrasStrict()
+            } catch (t: Throwable) {
+                runCatching { cursor.close() }
+                throw t
+            }
+
+            val iterator = object : Iterator<SafQueriedEntry> {
+                private var state = 0 // 0 = unknown, 1 = hasNext, -1 = exhausted
+
+                override fun hasNext(): Boolean {
+                    if (state == 0) {
+                        val moved = try {
+                            cursor.moveToNext()
+                        } catch (oce: OperationCanceledException) {
+                            throw oce
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (sk: SaveKitException) {
+                            throw sk
+                        } catch (t: Throwable) {
+                            throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+                        }
+                        if (!moved) {
+                            inspectCursorExtrasStrict()
+                            state = -1
+                        } else {
+                            state = 1
+                        }
+                    }
+                    return state == 1
+                }
+
+                override fun next(): SafQueriedEntry {
+                    if (!hasNext()) throw NoSuchElementException()
+                    state = 0
+                    try {
+                        val docId = if (cursor.isNull(0)) null else cursor.getString(0)
+                        val dispName = if (cursor.isNull(1)) null else cursor.getString(1)
+                        val mime = if (cursor.isNull(2)) null else cursor.getString(2)
+                        val sz = if (cursor.isNull(3)) 0L else cursor.getLong(3)
+                        val mtime = if (cursor.isNull(4)) 0L else cursor.getLong(4)
+                        val flags = if (cursor.isNull(5)) 0 else cursor.getInt(5)
+                        val childUri = if (!docId.isNullOrBlank()) buildChildUri(docId) else null
+                        val childUriStr = if (!docId.isNullOrBlank()) {
+                            buildChildUriString(docId)?.trim()?.takeIf { it.isNotEmpty() }
+                                ?: childUri?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                        } else {
+                            null
+                        }
+                        val backingDoc = if (!docId.isNullOrBlank() && resolveBackingDocument != null) {
+                            resolveBackingDocument(docId)
+                        } else {
+                            null
+                        }
+                        return SafQueriedEntry(
+                            docUri = childUri,
+                            displayName = dispName,
+                            mimeType = mime,
+                            sizeBytes = sz,
+                            lastModifiedMs = mtime,
+                            docFlags = flags,
+                            context = context,
+                            explicitDocumentFile = backingDoc,
+                            documentUriString = childUriStr,
+                            cursorConfirmed = true,
+                        )
+                    } catch (oce: OperationCanceledException) {
+                        throw oce
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (sk: SaveKitException) {
+                        throw sk
+                    } catch (t: Throwable) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+                    }
+                }
+            }
+            return iterator to Closeable { runCatching { cursor.close() } }
+        }
+
+        internal fun openSafChildrenCursorDefault(
+            context: Context,
+            treeUri: Uri?,
+            dir: DocumentFile,
+            cancellationSignal: CancellationSignal?,
+            registerCancelCallback: ((() -> Unit) -> Unit),
+        ): Pair<Iterator<SafQueriedEntry>, Closeable>? {
+            val dirUri = try {
+                dir.uri
+            } catch (t: Throwable) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+            } ?: return null
+            val effTreeUri = treeUri ?: dirUri
+            val treeScheme = runCatching { effTreeUri.scheme }.getOrNull()
+            val dirScheme = runCatching { dirUri.scheme }.getOrNull()
+            if (treeScheme != "content" || dirScheme != "content") {
+                return null
+            }
+            registerCancelCallback { runCatching { cancellationSignal?.cancel() } }
+            val parentDocId = try {
+                DocumentsContract.getDocumentId(dirUri)
+            } catch (_: Throwable) {
+                try {
+                    DocumentsContract.getTreeDocumentId(effTreeUri)
+                } catch (t: Throwable) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+                }
+            }
+            val childrenUri = try {
+                DocumentsContract.buildChildDocumentsUriUsingTree(effTreeUri, parentDocId)
+            } catch (t: Throwable) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+            }
+            val cursor: Cursor = try {
+                context.contentResolver.query(
+                    childrenUri,
+                    SAF_CHILD_PROJECTION,
+                    null,
+                    null,
+                    null,
+                    cancellationSignal,
+                )
+            } catch (oce: OperationCanceledException) {
+                throw oce
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (sk: SaveKitException) {
+                throw sk
+            } catch (t: Throwable) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+            } ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+
+            return openSafChildrenIteratorFromCursor(
+                cursor = cursor,
+                context = context,
+                buildChildUri = { docId ->
+                    try {
+                        DocumentsContract.buildDocumentUriUsingTree(effTreeUri, docId)
+                    } catch (t: Throwable) {
+                        throw SaveKitException(SaveErrorCode.IO_ERROR, t.message, t)
+                    }
+                },
+            )
+        }
+
+        internal fun streamSafChildrenStrictStatic(
+            dir: DocumentFile,
+            context: Context? = null,
+            treeUri: Uri? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+            onEntry: (SafQueriedEntry) -> Boolean,
+        ) {
+            val queryPair = if (context != null) {
+                try {
+                    queryOpener(context, treeUri, dir, null) {}
+                } catch (oce: OperationCanceledException) {
+                    throw CancellationException(oce.message).apply { initCause(oce) }
+                }
+            } else {
+                null
+            }
+            if (queryPair != null) {
+                val (iter, closeable) = queryPair
+                closeable.use {
+                    while (true) {
+                        val hasMore = try {
+                            iter.hasNext()
+                        } catch (oce: OperationCanceledException) {
+                            throw CancellationException(oce.message).apply { initCause(oce) }
+                        }
+                        if (!hasMore) break
+                        val entry = try {
+                            iter.next()
+                        } catch (oce: OperationCanceledException) {
+                            throw CancellationException(oce.message).apply { initCause(oce) }
+                        }
+                        if (!onEntry(entry)) break
+                    }
+                }
+                return
+            }
+            if (!canUseLocalRawDocumentFallback(dir) || !dir.isDirectory || !dir.canRead()) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            val rawChildren = dir.listFiles()
+            for (rawDoc in rawChildren) {
+                val entry = SafQueriedEntry.fromDocumentFile(rawDoc, context)
+                if (!onEntry(entry)) break
+            }
+        }
+
+        internal fun hasValidSafQueriedEntryUri(entry: SafQueriedEntry): Boolean {
+            if (!entry.effectiveUriString.isNullOrBlank()) {
+                return true
+            }
+            val backing = entry.explicitDocumentFile
+            if (backing != null) {
+                return hasValidSafDocumentUriDefault(backing)
+            }
+            val uri: Uri = entry.docUri ?: return false
+            val raw: String? = uri.toString()
+            return !raw.isNullOrBlank()
+        }
+
+        internal fun validateSafQueriedEntryStrict(entry: SafQueriedEntry): String {
+            if (!hasValidSafQueriedEntryUri(entry)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            val rawName = entry.name
+            if (rawName.isNullOrBlank()) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            if (rawName == "." || rawName == ".." || '/' in rawName || '\\' in rawName) {
+                throw SaveKitException(SaveErrorCode.PATH_TRAVERSAL)
+            }
+            SavePathSafety.validateRelative(rawName)
+            val isDir = entry.isDirectory
+            val isFile = entry.isFile
+            if ((!isDir && !isFile) || (isDir && isFile)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            return rawName
+        }
+
+        internal fun hasValidSafDocumentUriDefault(doc: DocumentFile): Boolean {
+            val uri: Uri? = try {
+                doc.uri
+            } catch (_: Throwable) {
+                return false
+            }
+            if (uri != null) {
+                val raw: String? = uri.toString()
+                return !raw.isNullOrBlank()
+            }
+            if (ANDROID_URI_RUNTIME_ACTIVE) {
+                return false
+            }
+            return doc.javaClass.name.startsWith("androidx.documentfile.provider.") && doc.canRead()
+        }
+
+        internal fun validateSafChildDocumentStrict(child: DocumentFile): String {
+            if (!hasValidSafDocumentUriDefault(child)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            val rawName = child.name
+            if (rawName.isNullOrBlank()) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            if (rawName == "." || rawName == ".." || '/' in rawName || '\\' in rawName) {
+                throw SaveKitException(SaveErrorCode.PATH_TRAVERSAL)
+            }
+            SavePathSafety.validateRelative(rawName)
+            val isDir = child.isDirectory
+            val isFile = child.isFile
+            if ((!isDir && !isFile) || (isDir && isFile)) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            return rawName
+        }
+
+        internal fun newFixedSafStagingFileName(isBackup: Boolean): String {
+            val hex16 = UUID.randomUUID().toString().replace("-", "").take(16).lowercase(Locale.ROOT)
+            return if (isBackup) ".cdk_bak_$hex16" else ".cdk_tmp_$hex16"
+        }
+
+        internal fun corroborateSafEntryAndBackingDocStrict(entry: SafQueriedEntry): Pair<String, DocumentFile> {
+            val name = validateSafQueriedEntryStrict(entry)
+            val doc = entry.resolveDocumentFile()
+                ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
+            val docName = validateSafChildDocumentStrict(doc)
+            if (docName != name || doc.isDirectory != entry.isDirectory || doc.isFile != entry.isFile) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            return name to doc
+        }
+
+        internal fun deleteSafConfirmedFileStrict(
+            entry: SafQueriedEntry,
+            safDocDeleter: (DocumentFile) -> Boolean = { it.delete() },
+        ): Boolean {
+            if (!entry.isFile || entry.isDirectory) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            val (_, doc) = corroborateSafEntryAndBackingDocStrict(entry)
+            if (!doc.isFile || doc.isDirectory) {
+                throw SaveKitException(SaveErrorCode.IO_ERROR)
+            }
+            return safDocDeleter(doc)
+        }
+
+        private class ValidatedSafTreeNode(
+            val doc: DocumentFile,
+            val name: String,
+            val isDirectory: Boolean,
+            val isFile: Boolean,
+            val children: List<ValidatedSafTreeNode>,
+        )
+
+        private fun snapshotValidatedSafSubtreeStrict(
+            safDir: DocumentFile,
+            depth: Int,
+            totalEntries: IntArray = IntArray(1),
+            context: Context? = null,
+            treeUri: Uri? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+        ): ValidatedSafTreeNode {
+            val seenSafNames = HashSet<String>()
+            val directEntries = ArrayList<Triple<SafQueriedEntry, String, DocumentFile>>()
+            streamSafChildrenStrictStatic(
+                dir = safDir,
+                context = context,
+                treeUri = treeUri,
+                queryOpener = queryOpener,
+            ) { safChild ->
+                if (depth > MAX_SAVE_TREE_DEPTH) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                if (++totalEntries[0] > MAX_SAVE_TREE_ENTRIES) {
+                    throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                }
+                val (name, childDoc) = corroborateSafEntryAndBackingDocStrict(safChild)
+                if (!seenSafNames.add(name)) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+                directEntries += Triple(safChild, name, childDoc)
+                true
+            }
+            val builtChildren = ArrayList<ValidatedSafTreeNode>(directEntries.size)
+            for ((entry, name, childDoc) in directEntries) {
+                if (entry.isDirectory) {
+                    val sub = snapshotValidatedSafSubtreeStrict(
+                        safDir = childDoc,
+                        depth = depth + 1,
+                        totalEntries = totalEntries,
+                        context = context,
+                        treeUri = treeUri,
+                        queryOpener = queryOpener,
+                    )
+                    builtChildren += ValidatedSafTreeNode(
+                        doc = childDoc,
+                        name = name,
+                        isDirectory = true,
+                        isFile = false,
+                        children = sub.children,
+                    )
+                } else if (entry.isFile) {
+                    builtChildren += ValidatedSafTreeNode(
+                        doc = childDoc,
+                        name = name,
+                        isDirectory = false,
+                        isFile = true,
+                        children = emptyList(),
+                    )
+                } else {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+            }
+            return ValidatedSafTreeNode(
+                doc = safDir,
+                name = safDir.name.orEmpty(),
+                isDirectory = true,
+                isFile = false,
+                children = builtChildren,
+            )
+        }
+
+        private fun deleteValidatedSafNodeRecursive(
+            node: ValidatedSafTreeNode,
+            requireSelfValidatedName: Boolean = true,
+        ): Boolean {
+            if (node.isDirectory && !node.isFile) {
+                for (child in node.children) {
+                    if (!deleteValidatedSafNodeRecursive(child, requireSelfValidatedName = true)) return false
+                }
+                val docName = validateSafChildDocumentStrict(node.doc)
+                if ((requireSelfValidatedName && docName != node.name) || !node.doc.isDirectory || node.doc.isFile) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+                return node.doc.delete()
+            }
+            if (node.isFile && !node.isDirectory) {
+                val docName = validateSafChildDocumentStrict(node.doc)
+                if (docName != node.name || !node.doc.isFile || node.doc.isDirectory) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+                return node.doc.delete()
+            }
+            throw SaveKitException(SaveErrorCode.IO_ERROR)
+        }
+
+        private fun prevalidateSafSubtreeBeforePrune(
+            safDir: DocumentFile,
+            depth: Int,
+            context: Context? = null,
+            treeUri: Uri? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+        ) {
+            snapshotValidatedSafSubtreeStrict(
+                safDir = safDir,
+                depth = depth,
+                totalEntries = IntArray(1),
+                context = context,
+                treeUri = treeUri,
+                queryOpener = queryOpener,
+            )
+        }
+
+        internal fun collectDirectoryRelPathsOnDisk(
+            dir: File,
+            maxDepth: Int = MAX_SAVE_TREE_DEPTH,
+            maxEntries: Int = MAX_SAVE_TREE_ENTRIES,
+        ): Set<String> {
+            val plan = scanLocalSaveTreeEntriesOnDisk(dir, maxDepth = maxDepth, maxEntries = maxEntries)
+            return LinkedHashSet(plan.dirRelPaths)
+        }
+
         internal fun verifyExactSafInventory(
             expected: Map<String, FileDigestEntry>,
             actual: Map<String, FileDigestEntry>,
@@ -6543,11 +12206,39 @@ class SaveToolsController(
             expectedInventory: Map<String, FileDigestEntry>,
             prefix: String = "",
             depth: Int = 1,
+            expectedDirRelPaths: Set<String> = emptySet(),
+            context: Context? = null,
+            treeUri: Uri? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
         ) {
-            val safChildren = safDir.listFiles()
-            if (safChildren.isNotEmpty() && depth > MAX_SAVE_TREE_DEPTH) {
-                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-            }
+            val validatedRoot = snapshotValidatedSafSubtreeStrict(
+                safDir = safDir,
+                depth = depth,
+                totalEntries = IntArray(1),
+                context = context,
+                treeUri = treeUri,
+                queryOpener = queryOpener,
+            )
+            pruneValidatedSafNodeFromInventory(
+                node = validatedRoot,
+                expectedInventory = expectedInventory,
+                prefix = prefix,
+                expectedDirRelPaths = expectedDirRelPaths,
+            )
+        }
+
+        private fun pruneValidatedSafNodeFromInventory(
+            node: ValidatedSafTreeNode,
+            expectedInventory: Map<String, FileDigestEntry>,
+            prefix: String,
+            expectedDirRelPaths: Set<String>,
+        ) {
             val expectedDirs = HashSet<String>()
             val expectedFiles = HashSet<String>()
             val prefixWithSlash = if (prefix.isEmpty()) "" else "$prefix/"
@@ -6566,40 +12257,45 @@ class SaveToolsController(
                     expectedFiles += rest
                 }
             }
-            val seenSafNames = HashSet<String>(safChildren.size)
-            for (safChild in safChildren) {
-                val name = safChild.name
-                val unique = name != null && seenSafNames.add(name)
-                if (!unique) {
-                    if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
-                        throw SaveKitException(SaveErrorCode.IO_ERROR)
-                    }
+            for (dirRel in expectedDirRelPaths) {
+                val rest = if (prefixWithSlash.isEmpty()) {
+                    dirRel
+                } else if (dirRel.startsWith(prefixWithSlash)) {
+                    dirRel.removePrefix(prefixWithSlash)
+                } else {
                     continue
                 }
+                if (rest.isNotEmpty()) {
+                    val slashIdx = rest.indexOf('/')
+                    expectedDirs += if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+                }
+            }
+            for (safChild in node.children) {
+                val name = safChild.name
                 when {
                     name in expectedDirs -> {
                         if (!safChild.isDirectory) {
-                            if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                            if (!deleteValidatedSafNodeRecursive(safChild)) {
                                 throw SaveKitException(SaveErrorCode.IO_ERROR)
                             }
                         } else {
-                            pruneUnexpectedSafEntriesFromInventory(
-                                safDir = safChild,
+                            pruneValidatedSafNodeFromInventory(
+                                node = safChild,
                                 expectedInventory = expectedInventory,
                                 prefix = if (prefix.isEmpty()) name else "$prefix/$name",
-                                depth = depth + 1,
+                                expectedDirRelPaths = expectedDirRelPaths,
                             )
                         }
                     }
                     name in expectedFiles -> {
                         if (!safChild.isFile) {
-                            if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                            if (!deleteValidatedSafNodeRecursive(safChild)) {
                                 throw SaveKitException(SaveErrorCode.IO_ERROR)
                             }
                         }
                     }
                     else -> {
-                        if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                        if (!deleteValidatedSafNodeRecursive(safChild)) {
                             throw SaveKitException(SaveErrorCode.IO_ERROR)
                         }
                     }
@@ -6611,33 +12307,62 @@ class SaveToolsController(
             safDir: DocumentFile,
             localDir: File,
             depth: Int = 1,
+            context: Context? = null,
+            treeUri: Uri? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+        ) {
+            val validatedRoot = snapshotValidatedSafSubtreeStrict(
+                safDir = safDir,
+                depth = depth,
+                totalEntries = IntArray(1),
+                context = context,
+                treeUri = treeUri,
+                queryOpener = queryOpener,
+            )
+            pruneValidatedSafNodeAgainstLocalDir(
+                node = validatedRoot,
+                localDir = localDir,
+                totalLocalEntries = IntArray(1),
+            )
+        }
+
+        private fun pruneValidatedSafNodeAgainstLocalDir(
+            node: ValidatedSafTreeNode,
+            localDir: File,
+            totalLocalEntries: IntArray,
         ) {
             val localDirPath = SavePathSafety.requireSafePath(localDir)
             if (!Files.isDirectory(localDirPath, LinkOption.NOFOLLOW_LINKS)) {
                 throw SaveKitException(SaveErrorCode.INVALID_INPUT)
             }
-            val safChildren = safDir.listFiles()
-            if (safChildren.isNotEmpty() && depth > MAX_SAVE_TREE_DEPTH) {
-                throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-            }
-            val localChildren = localDirPath.toFile().listFiles()
-                ?: throw SaveKitException(SaveErrorCode.IO_ERROR)
             val expectedLocal = HashMap<String, Pair<File, Boolean>>()
-            for (localChild in localChildren) {
-                val childPath = SavePathSafety.requireSafePath(localChild)
-                SavePathSafety.validateRelative(localChild.name)
-                if (Files.isDirectory(childPath, LinkOption.NOFOLLOW_LINKS)) {
-                    expectedLocal[localChild.name] = localChild to true
-                } else if (Files.isRegularFile(childPath, LinkOption.NOFOLLOW_LINKS)) {
-                    expectedLocal[localChild.name] = localChild to false
+            Files.newDirectoryStream(localDirPath).use { stream ->
+                for (p in stream) {
+                    if (++totalLocalEntries[0] > MAX_SAVE_TREE_ENTRIES) {
+                        throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
+                    }
+                    if (Files.isSymbolicLink(p)) {
+                        throw SaveKitException(SaveErrorCode.SYMLINK_REJECTED)
+                    }
+                    val cname = p.fileName?.toString() ?: throw SaveKitException(SaveErrorCode.INVALID_INPUT)
+                    SavePathSafety.validateRelative(cname)
+                    if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
+                        expectedLocal[cname] = p.toFile() to true
+                    } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
+                        expectedLocal[cname] = p.toFile() to false
+                    }
                 }
             }
-            val seenSafNames = HashSet<String>(safChildren.size)
-            for (safChild in safChildren) {
-                val name = safChild.name
-                val expected = if (name != null && seenSafNames.add(name)) expectedLocal[name] else null
+            for (safChild in node.children) {
+                val expected = expectedLocal[safChild.name]
                 if (expected == null) {
-                    if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                    if (!deleteValidatedSafNodeRecursive(safChild)) {
                         throw SaveKitException(SaveErrorCode.IO_ERROR)
                     }
                     continue
@@ -6645,28 +12370,68 @@ class SaveToolsController(
                 val (expectedFile, expectedIsDir) = expected
                 if (expectedIsDir) {
                     if (!safChild.isDirectory) {
-                        if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                        if (!deleteValidatedSafNodeRecursive(safChild)) {
                             throw SaveKitException(SaveErrorCode.IO_ERROR)
                         }
                     } else {
-                        pruneUnexpectedSafEntries(safChild, expectedFile, depth + 1)
+                        pruneValidatedSafNodeAgainstLocalDir(safChild, expectedFile, totalLocalEntries)
                     }
                 } else if (!safChild.isFile) {
-                    if (!deleteSafTreeRecursiveOnSaf(safChild, depth)) {
+                    if (!deleteValidatedSafNodeRecursive(safChild)) {
                         throw SaveKitException(SaveErrorCode.IO_ERROR)
                     }
                 }
             }
         }
 
-        private fun deleteSafTreeRecursiveOnSaf(node: DocumentFile, depth: Int = 1): Boolean {
+        internal fun deleteSafTreeRecursiveOnSaf(
+            node: DocumentFile,
+            depth: Int = 1,
+            context: Context? = null,
+            treeUri: Uri? = null,
+            expectedDirEntry: SafQueriedEntry? = null,
+            queryOpener: (
+                context: Context,
+                treeUri: Uri?,
+                dir: DocumentFile,
+                cancellationSignal: CancellationSignal?,
+                registerCancelCallback: ((() -> Unit) -> Unit),
+            ) -> Pair<Iterator<SafQueriedEntry>, Closeable>? = ::openSafChildrenCursorDefault,
+        ): Boolean {
             if (depth > MAX_SAVE_TREE_DEPTH + 1) throw SaveKitException(SaveErrorCode.SIZE_LIMIT_EXCEEDED)
-            if (node.isDirectory) {
-                for (child in node.listFiles()) {
-                    if (!deleteSafTreeRecursiveOnSaf(child, depth + 1)) return false
+            val rootName = if (expectedDirEntry != null) {
+                if (!expectedDirEntry.isDirectory || expectedDirEntry.isFile) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
                 }
+                val (entryName, _) = corroborateSafEntryAndBackingDocStrict(expectedDirEntry)
+                val docName = validateSafChildDocumentStrict(node)
+                if (docName != entryName || !node.isDirectory || node.isFile) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+                entryName
+            } else {
+                val docName = validateSafChildDocumentStrict(node)
+                if (!node.isDirectory || node.isFile) {
+                    throw SaveKitException(SaveErrorCode.IO_ERROR)
+                }
+                docName
             }
-            return node.delete()
+            val validatedSnapshot = snapshotValidatedSafSubtreeStrict(
+                safDir = node,
+                depth = depth,
+                totalEntries = IntArray(1),
+                context = context,
+                treeUri = treeUri,
+                queryOpener = queryOpener,
+            )
+            val rootValidated = ValidatedSafTreeNode(
+                doc = node,
+                name = rootName,
+                isDirectory = true,
+                isFile = false,
+                children = validatedSnapshot.children,
+            )
+            return deleteValidatedSafNodeRecursive(rootValidated, requireSelfValidatedName = true)
         }
 
         internal fun parseActiveGameStateFromCpursxHtml(statusCode: Int, html: String): ActiveGameState {

@@ -269,6 +269,7 @@ fun ConnectConsoleScreen(
             testingStatus = context.getString(R.string.connect_testing_connecting)
             testResult = null
 
+            var persistenceFailed = false
             val outcome = try {
                 connectionManager.testAndConnectProfile(
                     initialProfile = initialProfile,
@@ -282,8 +283,12 @@ fun ConnectConsoleScreen(
                         }
                     },
                     onPersistConsole = { resolved ->
-                        preferencesStore.upsertConsole(resolved)
-                        preferencesStore.setActiveConsole(resolved.id)
+                        runCatching {
+                            preferencesStore.upsertAndActivateConsole(resolved)
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            persistenceFailed = true
+                        }.getOrThrow()
                     },
                 )
             } catch (ce: CancellationException) {
@@ -293,7 +298,12 @@ fun ConnectConsoleScreen(
             outcome.onFailure { err ->
                 isTesting = false
                 testingStatus = ""
-                testResult = ConnectTestResult.Error(ConsoleConnectionManager.friendlyConnectionError(err))
+                val message = if (persistenceFailed) {
+                    context.getString(R.string.preferences_save_failed)
+                } else {
+                    ConsoleConnectionManager.friendlyConnectionError(err)
+                }
+                testResult = ConnectTestResult.Error(message)
             }.onSuccess { result ->
                 val resolved = result.profile
                 val status = result.status
@@ -316,10 +326,16 @@ fun ConnectConsoleScreen(
         stopNetworkScan()
         val profile = buildValidatedProfile() ?: return
         scope.launch {
-            preferencesStore.upsertConsole(profile)
-            preferencesStore.setActiveConsole(profile.id)
-            connectionManager.selectProfile(profile)
-            onConnected()
+            val saved = runCatching {
+                preferencesStore.upsertAndActivateConsole(profile)
+            }.onFailure { err ->
+                if (err is CancellationException) throw err
+                testResult = ConnectTestResult.Error(context.getString(R.string.preferences_save_failed))
+            }.isSuccess
+            if (saved) {
+                connectionManager.selectProfile(profile)
+                onConnected()
+            }
         }
     }
 

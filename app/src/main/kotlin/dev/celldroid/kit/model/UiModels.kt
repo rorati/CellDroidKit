@@ -106,6 +106,10 @@ data class AppPreferences(
     val silentCompletionNotifications: Boolean = false,
     val pureBlack: Boolean = false,
     val moduleOrder: List<String> = emptyList(),
+    val disabledModuleIds: Set<String> = emptySet(),
+    val lastNotifiedAppVersion: String? = null,
+    val notifiedModuleUpdates: Set<String> = emptySet(),
+    val lastSaveLibraryUriOrPath: String? = null,
 ) {
     val activeConsole: ConsoleProfile?
         get() = consoles.firstOrNull { it.id == activeConsoleId } ?: consoles.firstOrNull()
@@ -165,6 +169,7 @@ data class PkgTaskUi(
     val startedAtMillis: Long = System.currentTimeMillis(),
     val durationMillis: Long = 0L,
     val source: String = "",
+    val requiresConsoleSession: Boolean = false,
 ) {
     val progressFraction: Float
         get() = if (totalBytes <= 0L) 0f else (bytesProcessed.toDouble() / totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)

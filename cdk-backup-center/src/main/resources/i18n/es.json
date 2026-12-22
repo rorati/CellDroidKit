@@ -26,7 +26,7 @@
   "defaultProfile.SAVES": "Copia de partidas",
   "defaultProfile.THEMES": "Copia de temas",
   "defaultProfile.SETTINGS": "Ajustes exportables",
-  "security.mandatoryNotice": "Protección activa: tokens, contraseñas, licencias, identificadores de la Consola y archivos de bóveda siempre se excluyen o sanean.",
+  "security.mandatoryNotice": "Protección activa: tokens, contraseñas, licencias, identificadores de la PS3 y archivos de bóveda siempre se excluyen o sanean.",
   "prof.empty.title": "Sin perfiles guardados",
   "prof.empty.body": "Elija una categoría abajo, indique el origen y el destino y guarde su primer perfil de copia.",
   "prof.selectorLabel": "Perfil activo",

@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.celldroid.kit.service.CompactNotificationManager
 import dev.celldroid.kit.service.PkgTaskService
 import dev.celldroid.kit.ui.components.CellDroidLaunchSplashOverlay
 import dev.celldroid.kit.ui.i18n.CellDroidLocale
@@ -75,6 +76,7 @@ class MainActivity : ComponentActivity() {
             captureExternalUri(intent)
             captureBenchmark(intent)
             captureOpenTasksExtra(intent)
+            captureNotificationDestination(intent)
         }
 
         val container = (application as CellDroidKitApp).container
@@ -140,6 +142,29 @@ class MainActivity : ComponentActivity() {
         captureExternalUri(intent)
         captureBenchmark(intent)
         captureOpenTasksExtra(intent)
+        captureNotificationDestination(intent)
+    }
+
+    private fun captureNotificationDestination(intent: Intent?) {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val destination = intent.getStringExtra(CompactNotificationManager.EXTRA_NAV_DESTINATION)
+            ?.trim()
+            ?.takeIf {
+                it == CompactNotificationManager.DEST_APP_UPDATE ||
+                    it == CompactNotificationManager.DEST_MODULES ||
+                    it == CompactNotificationManager.DEST_CONSOLE_CONNECT
+            } ?: return
+        val highlightIds = intent.getStringArrayListExtra(CompactNotificationManager.EXTRA_HIGHLIGHT_MODULE_IDS)
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
+        intent.removeExtra(CompactNotificationManager.EXTRA_NAV_DESTINATION)
+        intent.removeExtra(CompactNotificationManager.EXTRA_HIGHLIGHT_MODULE_IDS)
+        (application as CellDroidKitApp).container.requestNotificationNavigation(
+            destination = destination,
+            highlightModuleIds = highlightIds,
+        )
     }
 
     private fun captureOpenTasksExtra(intent: Intent?) {

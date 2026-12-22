@@ -69,6 +69,7 @@ class PkgTaskCoordinator(
         val totalBytes: Long,
         val outputPath: String,
         val source: String,
+        val requiresConsoleSession: Boolean,
         val block: PkgTaskBlock<T>,
         val result: CompletableDeferred<T>,
     )
@@ -126,10 +127,22 @@ class PkgTaskCoordinator(
         totalBytes: Long = 0L,
         outputPath: String = "",
         source: String = "",
+        requiresConsoleSession: Boolean = false,
         block: PkgTaskBlock<T>,
     ): Deferred<T> {
         val deferred = CompletableDeferred<T>()
-        val task = QueuedTask(UUID.randomUUID().toString(), title, detail, stage, totalBytes, outputPath, source, block, deferred)
+        val task = QueuedTask(
+            id = UUID.randomUUID().toString(),
+            title = title,
+            detail = detail,
+            stage = stage,
+            totalBytes = totalBytes,
+            outputPath = outputPath,
+            source = source,
+            requiresConsoleSession = requiresConsoleSession,
+            block = block,
+            result = deferred,
+        )
         taskObserver.get()?.invoke(task.id)
         _queuedCount.update { it + 1 }
         val sent = queue.trySend(task)
@@ -148,8 +161,18 @@ class PkgTaskCoordinator(
         totalBytes: Long = 0L,
         outputPath: String = "",
         source: String = "",
+        requiresConsoleSession: Boolean = false,
         block: PkgTaskBlock<T>,
-    ): T = enqueue(title, detail, stage, totalBytes, outputPath, source, block).await()
+    ): T = enqueue(
+        title = title,
+        detail = detail,
+        stage = stage,
+        totalBytes = totalBytes,
+        outputPath = outputPath,
+        source = source,
+        requiresConsoleSession = requiresConsoleSession,
+        block = block,
+    ).await()
 
     /** Cancela a tarefa ativa. Retorna `false` quando não há tarefa em andamento. */
     fun cancelActiveTask(): Boolean {
@@ -200,6 +223,7 @@ class PkgTaskCoordinator(
             outputPath = task.outputPath,
             startedAtMillis = startedAt,
             source = task.source,
+            requiresConsoleSession = task.requiresConsoleSession,
         )
         val meter = SpeedMeter(speedWindowMillis)
         meter.add(startedAt, 0L)

@@ -3,13 +3,15 @@ package dev.celldroid.kit.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
-import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import java.io.File
 import java.io.IOException
-import kotlinx.coroutines.flow.catch
+import java.util.concurrent.atomic.AtomicLong
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dev.celldroid.kit.model.AppLanguage
@@ -24,25 +26,48 @@ import dev.celldroid.kit.model.defaultConsoleNameForHost
 import dev.celldroid.kit.storage.CellDroidWorkspaceDirs
 import dev.celldroid.core.service.PkgPerformancePolicy
 import dev.celldroid.core.service.TaskStage
+import dev.celldroid.runtime.ID_REGEX
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+
+/** Erro explícito de corrupção em preferências críticas (ex.: DataStore corrompido ou JSON inválido em `disabled_module_ids`). */
+class PreferencesCorruptionException(
+    message: String,
+    cause: Throwable? = null,
+) : IOException(message, cause)
+
+/** Snapshot versionado de módulos desativados para sincronização monotônica sem regressão. */
+data class DisabledModulesSnapshot(
+    val ids: Set<String> = emptySet(),
+    val sequence: Long = 0L,
+)
 
 /** Preferências persistentes, recentes e histórico de tarefas do PKG Studio. */
 interface PkgPreferencesStore {
+    val isLoaded: StateFlow<Boolean>
+    val loadError: StateFlow<Throwable?>
     val preferences: StateFlow<AppPreferences>
+    val disabledModulesSnapshot: StateFlow<DisabledModulesSnapshot>
     val safTreeUri: StateFlow<String?>
+
+    /** Aguarda a primeira leitura válida das preferências persistidas. */
+    suspend fun awaitInitialLoad()
 
     /** Aguarda e retorna as preferências reais persistidas em disco (evita o valor inicial padrão no boot frio). */
     suspend fun awaitLoadedPreferences(): AppPreferences
@@ -61,6 +86,7 @@ interface PkgPreferencesStore {
 
     suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences)
     suspend fun upsertConsole(profile: ConsoleProfile)
+    suspend fun upsertAndActivateConsole(profile: ConsoleProfile)
     suspend fun removeConsole(id: String)
     suspend fun setActiveConsole(id: String)
     suspend fun setSafTreeUri(uri: String?)
@@ -163,15 +189,58 @@ object PkgPreferencesRules {
             lanLoaderPort = if (prefs.lanLoaderPort in 1..65535) prefs.lanLoaderPort else 4299,
             lanLogPort = if (prefs.lanLogPort in 1..65535) prefs.lanLogPort else 18194,
             moduleOrder = ModuleOrderRules.normalizeSavedOrder(prefs.moduleOrder),
+            disabledModuleIds = sanitizeDisabledModuleIds(prefs.disabledModuleIds),
+            lastNotifiedAppVersion = sanitizeOptionalString(prefs.lastNotifiedAppVersion, maxLength = 64),
+            notifiedModuleUpdates = sanitizeStringSet(prefs.notifiedModuleUpdates, maxEntryLength = 160),
+            lastSaveLibraryUriOrPath = sanitizeOptionalString(prefs.lastSaveLibraryUriOrPath, maxLength = 2048),
         )
+    }
+
+    fun sanitizeDisabledModuleIds(values: Set<String>): Set<String> {
+        if (values.isEmpty()) return emptySet()
+        if (values.size > PkgHistoryCodec.MAX_DISABLED_MODULE_IDS) {
+            throw PreferencesCorruptionException(
+                "disabled_module_ids excede o limite de ${PkgHistoryCodec.MAX_DISABLED_MODULE_IDS} entradas (${values.size})",
+            )
+        }
+        val result = LinkedHashSet<String>(values.size)
+        for (raw in values) {
+            if (!ID_REGEX.matches(raw)) {
+                throw PreferencesCorruptionException("Identificador inválido em disabled_module_ids: $raw")
+            }
+            result += raw
+        }
+        return result
+    }
+
+    private fun sanitizeStringSet(values: Set<String>, maxEntryLength: Int, maxEntries: Int = 256): Set<String> {
+        if (values.isEmpty()) return emptySet()
+        val result = LinkedHashSet<String>(values.size.coerceAtMost(maxEntries))
+        for (raw in values) {
+            val clean = raw.trim()
+            if (clean.isEmpty() || clean.length > maxEntryLength) continue
+            if (clean.any { it < ' ' || it == '\u007F' }) continue
+            result += clean
+            if (result.size >= maxEntries) break
+        }
+        return result
+    }
+
+    private fun sanitizeOptionalString(raw: String?, maxLength: Int): String? {
+        val clean = raw?.trim() ?: return null
+        if (clean.isEmpty() || clean.length > maxLength) return null
+        if (clean.any { it < ' ' || it == '\u007F' }) return null
+        return clean
     }
 
     fun upsertConsole(prefs: AppPreferences, profile: ConsoleProfile): AppPreferences {
         val current = sanitize(prefs)
         val cleanHost = dev.celldroid.core.net.ConsoleWebmanClient.sanitizeHost(profile.host)
-        if (cleanHost.isEmpty()) return current
+        val cleanId = profile.id.trim()
+        if (cleanHost.isEmpty() || cleanId.isEmpty()) return current
         val cleanPort = if (profile.port in 1..65535) profile.port else ConsoleProfile.DEFAULT_PORT
         val cleaned = profile.copy(
+            id = cleanId,
             name = profile.name.trim().ifBlank { defaultConsoleNameForHost(cleanHost) },
             host = cleanHost,
             port = cleanPort,
@@ -212,7 +281,8 @@ object PkgPreferencesRules {
 
     fun setActiveConsole(prefs: AppPreferences, id: String): AppPreferences {
         val current = sanitize(prefs)
-        val target = current.consoles.firstOrNull { it.id == id } ?: return current
+        val cleanId = id.trim()
+        val target = current.consoles.firstOrNull { it.id == cleanId } ?: return current
         return sanitize(
             current.copy(
                 activeConsoleId = target.id,
@@ -290,11 +360,58 @@ object PkgHistoryCodec {
         return runCatching { json.decodeFromString(historySerializer, text).map { it.toUi() } }.getOrDefault(emptyList())
     }
 
+    private val strictJson = Json {
+        isLenient = false
+        ignoreUnknownKeys = false
+        allowSpecialFloatingPointValues = false
+    }
+
     fun encodeStrings(values: List<String>): String = json.encodeToString(stringListSerializer, values)
 
     fun decodeStrings(text: String?): List<String> {
         if (text.isNullOrBlank()) return emptyList()
         return runCatching { json.decodeFromString(stringListSerializer, text) }.getOrDefault(emptyList())
+    }
+
+    const val MAX_DISABLED_MODULE_IDS = 256
+
+    /**
+     * Decodifica `disabled_module_ids` distinguindo chave ausente (`null` -> `null`, default vazio legítimo)
+     * de chave presente porém malformada/corrompida (lança [PreferencesCorruptionException] sem retornar vazio).
+     */
+    fun decodeDisabledModuleIdsOrThrow(rawJson: String?): Set<String>? {
+        if (rawJson == null) return null
+        if (rawJson.isBlank()) {
+            throw PreferencesCorruptionException("disabled_module_ids presente mas em branco")
+        }
+        val parsed = try {
+            strictJson.parseToJsonElement(rawJson)
+        } catch (e: SerializationException) {
+            throw PreferencesCorruptionException("JSON malformado em disabled_module_ids", e)
+        } catch (e: IllegalArgumentException) {
+            throw PreferencesCorruptionException("JSON inválido em disabled_module_ids", e)
+        }
+        val array = parsed as? JsonArray
+            ?: throw PreferencesCorruptionException("disabled_module_ids deve ser um array JSON")
+        if (array.size > MAX_DISABLED_MODULE_IDS) {
+            throw PreferencesCorruptionException(
+                "disabled_module_ids excede o limite de $MAX_DISABLED_MODULE_IDS entradas (${array.size})",
+            )
+        }
+        val out = LinkedHashSet<String>(array.size)
+        for (element in array) {
+            val primitive = element as? JsonPrimitive
+                ?: throw PreferencesCorruptionException("Elemento não primitivo em disabled_module_ids")
+            if (!primitive.isString) {
+                throw PreferencesCorruptionException("Elemento não-string em disabled_module_ids")
+            }
+            val id = primitive.content
+            if (!ID_REGEX.matches(id)) {
+                throw PreferencesCorruptionException("Identificador inválido em disabled_module_ids: $id")
+            }
+            out += id
+        }
+        return out
     }
 
     fun encodeConsoles(consoles: List<ConsoleProfile>): String = json.encodeToString(consoleListSerializer, consoles)
@@ -309,12 +426,27 @@ object PkgHistoryCodec {
 class InMemoryPkgPreferencesStore(
     initial: AppPreferences = AppPreferences(),
 ) : PkgPreferencesStore {
+    private val stateLock = Any()
+    private var nextSnapshotSeq: Long = 1L
+
     @Volatile private var telemetry: String? = null
     override suspend fun readTelemetryJson(): String? = telemetry
     override suspend fun saveTelemetryJson(json: String?) { telemetry = json }
 
-    private val _preferences = MutableStateFlow(PkgPreferencesRules.sanitize(initial))
+    private val _isLoaded = MutableStateFlow(true)
+    override val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    private val _loadError = MutableStateFlow<Throwable?>(null)
+    override val loadError: StateFlow<Throwable?> = _loadError.asStateFlow()
+
+    private val sanitizedInitial = PkgPreferencesRules.sanitize(initial)
+    private val _preferences = MutableStateFlow(sanitizedInitial)
     override val preferences: StateFlow<AppPreferences> = _preferences.asStateFlow()
+
+    private val _disabledModulesSnapshot = MutableStateFlow(
+        DisabledModulesSnapshot(ids = sanitizedInitial.disabledModuleIds, sequence = 1L),
+    )
+    override val disabledModulesSnapshot: StateFlow<DisabledModulesSnapshot> = _disabledModulesSnapshot.asStateFlow()
 
     private val _safTreeUri = MutableStateFlow<String?>(null)
     override val safTreeUri: StateFlow<String?> = _safTreeUri.asStateFlow()
@@ -336,22 +468,45 @@ class InMemoryPkgPreferencesStore(
     var lastHistoryJson: String = PkgHistoryCodec.encodeHistory(emptyList())
         private set
 
+    override suspend fun awaitInitialLoad() = Unit
+
     override suspend fun awaitLoadedPreferences(): AppPreferences = _preferences.value
 
+    private fun applyMemoryMutation(computeNext: (AppPreferences) -> AppPreferences) {
+        synchronized(stateLock) {
+            val next = computeNext(_preferences.value)
+            val seq = ++nextSnapshotSeq
+            _preferences.value = next
+            _disabledModulesSnapshot.value = DisabledModulesSnapshot(
+                ids = next.disabledModuleIds,
+                sequence = seq,
+            )
+        }
+    }
+
     override suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
-        _preferences.update { PkgPreferencesRules.sanitize(transform(it)) }
+        applyMemoryMutation { PkgPreferencesRules.sanitize(transform(it)) }
     }
 
     override suspend fun upsertConsole(profile: ConsoleProfile) {
-        _preferences.update { PkgPreferencesRules.upsertConsole(it, profile) }
+        applyMemoryMutation { PkgPreferencesRules.upsertConsole(it, profile) }
+    }
+
+    override suspend fun upsertAndActivateConsole(profile: ConsoleProfile) {
+        applyMemoryMutation { cur ->
+            PkgPreferencesRules.setActiveConsole(
+                PkgPreferencesRules.upsertConsole(cur, profile),
+                profile.id,
+            )
+        }
     }
 
     override suspend fun removeConsole(id: String) {
-        _preferences.update { PkgPreferencesRules.removeConsole(it, id) }
+        applyMemoryMutation { PkgPreferencesRules.removeConsole(it, id) }
     }
 
     override suspend fun setActiveConsole(id: String) {
-        _preferences.update { PkgPreferencesRules.setActiveConsole(it, id) }
+        applyMemoryMutation { PkgPreferencesRules.setActiveConsole(it, id) }
     }
 
     override suspend fun setSafTreeUri(uri: String?) {
@@ -404,21 +559,32 @@ class InMemoryPkgPreferencesStore(
     }
 }
 
+/**
+ * Nunca substitui arquivo corrompido por `emptyPreferences()`: propagar a exceção preserva
+ * a barreira `isLoaded = false` (ou o último `disabledModuleIds` válido já carregado).
+ */
 private val Context.pkgStudioDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "pkg_studio_prefs",
-    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+    corruptionHandler = ReplaceFileCorruptionHandler { ex -> throw ex },
+)
+
+internal fun createPkgPreferencesDataStore(
+    scope: CoroutineScope,
+    produceFile: () -> File,
+): DataStore<Preferences> = PreferenceDataStoreFactory.create(
+    corruptionHandler = ReplaceFileCorruptionHandler { ex -> throw ex },
+    scope = scope,
+    produceFile = produceFile,
 )
 
 /** Implementação persistente sobre Jetpack DataStore (`pkg_studio_prefs`). */
 class DataStorePkgPreferencesStore internal constructor(
     private val dataStore: DataStore<Preferences>,
     scope: CoroutineScope,
+    private val initialRetryDelayMs: Long = DEFAULT_INITIAL_RETRY_DELAY_MS,
+    private val maxRetryDelayMs: Long = DEFAULT_MAX_RETRY_DELAY_MS,
 ) : PkgPreferencesStore {
     constructor(context: Context, scope: CoroutineScope) : this(context.applicationContext.pkgStudioDataStore, scope)
-
-    private val safeData = dataStore.data.catch {
-        if (it is IOException) emit(emptyPreferences()) else throw it
-    }
 
     private object Keys {
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -443,59 +609,273 @@ class DataStorePkgPreferencesStore internal constructor(
         val SILENT_COMPLETION_NOTIFICATIONS = booleanPreferencesKey("silent_completion_notifications")
         val PURE_BLACK = booleanPreferencesKey("pure_black")
         val MODULE_ORDER = stringPreferencesKey("module_order")
+        val DISABLED_MODULE_IDS = stringPreferencesKey("disabled_module_ids")
+        val LAST_NOTIFIED_APP_VERSION = stringPreferencesKey("last_notified_app_version")
+        val NOTIFIED_MODULE_UPDATES = stringPreferencesKey("notified_module_updates")
+        val LAST_SAVE_LIBRARY_URI_OR_PATH = stringPreferencesKey("last_save_library_uri_or_path")
         val SAF_TREE_URI = stringPreferencesKey("saf_tree_uri")
         val RECENT_PATHS = stringPreferencesKey("recent_package_paths")
         val RECENT_ISO_PATHS = stringPreferencesKey("recent_iso_paths")
         val RECENT_SAVE_PATHS = stringPreferencesKey("recent_save_paths")
         val TELEMETRY = stringPreferencesKey("performance_telemetry")
         val TASK_HISTORY = stringPreferencesKey("task_history_json")
+        val INTERNAL_WRITE_SEQ = longPreferencesKey("__celldroid_write_seq")
     }
 
-    override suspend fun readTelemetryJson(): String? = safeData.first()[Keys.TELEMETRY]
+    private val stateLock = Any()
+    private val defaults = AppPreferences()
+    private val nextWriteSeq = AtomicLong(0L)
+
+    private var highestAppliedSeq: Long = 0L
+    private var nextDisabledSnapshotSeq: Long = 0L
+    private var hasLoadedValidSnapshot: Boolean = false
+    private var lastValidDisabledModuleIds: Set<String> = emptySet()
+
+    @Volatile
+    private var lastValidRawPreferences: Preferences? = null
+
+    private val _isLoaded = MutableStateFlow(false)
+    override val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    private val _loadError = MutableStateFlow<Throwable?>(null)
+    override val loadError: StateFlow<Throwable?> = _loadError.asStateFlow()
+
+    private val _preferences = MutableStateFlow(defaults)
+    override val preferences: StateFlow<AppPreferences> = _preferences.asStateFlow()
+
+    private val _disabledModulesSnapshot = MutableStateFlow(
+        DisabledModulesSnapshot(ids = defaults.disabledModuleIds, sequence = 0L),
+    )
+    override val disabledModulesSnapshot: StateFlow<DisabledModulesSnapshot> = _disabledModulesSnapshot.asStateFlow()
+
+    private val _safTreeUri = MutableStateFlow<String?>(null)
+    override val safTreeUri: StateFlow<String?> = _safTreeUri.asStateFlow()
+
+    private val _recentPackagePaths = MutableStateFlow<List<String>>(emptyList())
+    override val recentPackagePaths: StateFlow<List<String>> = _recentPackagePaths.asStateFlow()
+
+    private val _recentIsoPaths = MutableStateFlow<List<String>>(emptyList())
+    override val recentIsoPaths: StateFlow<List<String>> = _recentIsoPaths.asStateFlow()
+
+    private val _recentSavePaths = MutableStateFlow<List<String>>(emptyList())
+    override val recentSavePaths: StateFlow<List<String>> = _recentSavePaths.asStateFlow()
+
+    private val _taskHistory = MutableStateFlow<List<PkgTaskUi>>(emptyList())
+    override val taskHistory: StateFlow<List<PkgTaskUi>> = _taskHistory.asStateFlow()
+
+    init {
+        scope.launch {
+            var consecutiveFailures = 0
+            while (currentCoroutineContext().isActive) {
+                try {
+                    dataStore.data.collect { raw ->
+                        consecutiveFailures = 0
+                        applySnapshotFromRead(raw)
+                    }
+                    break
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (error: IOException) {
+                    // Nunca limpa disabledModuleIds nem destrava isLoaded em erro; retenta com backoff progressivo.
+                    synchronized(stateLock) {
+                        _loadError.value = error
+                    }
+                    val shift = consecutiveFailures.coerceAtMost(6)
+                    consecutiveFailures++
+                    val delayMs = (initialRetryDelayMs.coerceAtLeast(1L) shl shift)
+                        .coerceAtMost(maxRetryDelayMs.coerceAtLeast(1L))
+                    delay(delayMs)
+                }
+            }
+        }
+    }
+
+    private fun applySnapshotFromRead(raw: Preferences) {
+        synchronized(stateLock) {
+            val rawSeq = raw[Keys.INTERNAL_WRITE_SEQ] ?: 0L
+            nextWriteSeq.updateAndGet { cur -> maxOf(cur, rawSeq) }
+            if (rawSeq < highestAppliedSeq) {
+                val corruptErr = checkDisabledCorruption(raw)
+                if (corruptErr != null) {
+                    _loadError.value = corruptErr
+                }
+                // Leitura antiga retomando após escrita mais recente: nunca sobrescrever estado mais novo.
+                return
+            }
+            if (rawSeq > 0L && rawSeq == highestAppliedSeq) {
+                val corruptErr = checkDisabledCorruption(raw)
+                if (corruptErr != null) {
+                    _loadError.value = corruptErr
+                    return
+                }
+                val decodedDisabled = runCatching {
+                    PkgHistoryCodec.decodeDisabledModuleIdsOrThrow(raw[Keys.DISABLED_MODULE_IDS]).orEmpty()
+                }
+                val readErr = decodedDisabled.mapCatching { ids ->
+                    readPreferences(raw, resolvedDisabledIds = ids)
+                }.exceptionOrNull()
+                if (readErr != null) {
+                    _loadError.value = readErr
+                } else {
+                    _loadError.value = null
+                }
+                // Mesma escrita já aplicada em applySnapshotFromWrite: não incrementar sequence novamente.
+                return
+            }
+            if (rawSeq == 0L && hasLoadedValidSnapshot && raw == lastValidRawPreferences) {
+                val corruptErr = checkDisabledCorruption(raw)
+                if (corruptErr != null) {
+                    _loadError.value = corruptErr
+                    return
+                }
+                val decodedDisabled = runCatching {
+                    PkgHistoryCodec.decodeDisabledModuleIdsOrThrow(raw[Keys.DISABLED_MODULE_IDS]).orEmpty()
+                }
+                val readErr = decodedDisabled.mapCatching { ids ->
+                    readPreferences(raw, resolvedDisabledIds = ids)
+                }.exceptionOrNull()
+                if (readErr != null) {
+                    _loadError.value = readErr
+                } else {
+                    _loadError.value = null
+                }
+                return
+            }
+            if (applySnapshotLocked(raw)) {
+                highestAppliedSeq = rawSeq
+            }
+        }
+    }
+
+    private fun applySnapshotFromWrite(updated: Preferences, committedSeq: Long) {
+        synchronized(stateLock) {
+            val effectiveSeq = maxOf(committedSeq, updated[Keys.INTERNAL_WRITE_SEQ] ?: 0L)
+            nextWriteSeq.updateAndGet { cur -> maxOf(cur, effectiveSeq) }
+            if (effectiveSeq > 0L && effectiveSeq <= highestAppliedSeq) {
+                // Já aplicada por escrita mais recente ou pelo coletor de dataStore.data desta mesma escrita.
+                return
+            }
+            if (applySnapshotLocked(updated)) {
+                highestAppliedSeq = effectiveSeq
+            }
+        }
+    }
+
+    private fun checkDisabledCorruption(raw: Preferences): Throwable? {
+        val decoded = runCatching {
+            PkgHistoryCodec.decodeDisabledModuleIdsOrThrow(raw[Keys.DISABLED_MODULE_IDS])
+        }
+        val err = decoded.exceptionOrNull()
+        if (err != null) return err
+        return runCatching {
+            PkgPreferencesRules.sanitizeDisabledModuleIds(decoded.getOrNull().orEmpty())
+        }.exceptionOrNull()
+    }
+
+    private fun applySnapshotLocked(raw: Preferences): Boolean {
+        val decodedDisabled = runCatching {
+            PkgHistoryCodec.decodeDisabledModuleIdsOrThrow(raw[Keys.DISABLED_MODULE_IDS])
+        }
+        if (decodedDisabled.isFailure) {
+            val err = decodedDisabled.exceptionOrNull()
+                ?: PreferencesCorruptionException("JSON inválido em disabled_module_ids")
+            _loadError.value = err
+            if (hasLoadedValidSnapshot) {
+                _preferences.value = readPreferences(raw, resolvedDisabledIds = lastValidDisabledModuleIds)
+                _safTreeUri.value = raw[Keys.SAF_TREE_URI]
+                _recentPackagePaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_PATHS])
+                _recentIsoPaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_ISO_PATHS])
+                _recentSavePaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_SAVE_PATHS])
+                _taskHistory.value = PkgHistoryCodec.decodeHistory(raw[Keys.TASK_HISTORY])
+            }
+            return false
+        }
+
+        val cleanPrefs = try {
+            readPreferences(raw, resolvedDisabledIds = decodedDisabled.getOrNull().orEmpty())
+        } catch (err: PreferencesCorruptionException) {
+            _loadError.value = err
+            return false
+        }
+        val snapshotSeq = ++nextDisabledSnapshotSeq
+        hasLoadedValidSnapshot = true
+        lastValidDisabledModuleIds = cleanPrefs.disabledModuleIds
+        lastValidRawPreferences = raw
+        _loadError.value = null
+        _preferences.value = cleanPrefs
+        _disabledModulesSnapshot.value = DisabledModulesSnapshot(
+            ids = cleanPrefs.disabledModuleIds,
+            sequence = snapshotSeq,
+        )
+        _safTreeUri.value = raw[Keys.SAF_TREE_URI]
+        _recentPackagePaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_PATHS])
+        _recentIsoPaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_ISO_PATHS])
+        _recentSavePaths.value = PkgHistoryCodec.decodeStrings(raw[Keys.RECENT_SAVE_PATHS])
+        _taskHistory.value = PkgHistoryCodec.decodeHistory(raw[Keys.TASK_HISTORY])
+        _isLoaded.value = true
+        return true
+    }
+
+    private suspend fun runSerializedEdit(
+        block: (androidx.datastore.preferences.core.MutablePreferences) -> Unit,
+    ): Preferences {
+        var committedSeq = 0L
+        val updated = dataStore.edit { p ->
+            block(p)
+            val prevSeq = p[Keys.INTERNAL_WRITE_SEQ] ?: 0L
+            val assigned = maxOf(nextWriteSeq.incrementAndGet(), prevSeq + 1L)
+            nextWriteSeq.updateAndGet { cur -> maxOf(cur, assigned) }
+            committedSeq = assigned
+            p[Keys.INTERNAL_WRITE_SEQ] = assigned
+        }
+        applySnapshotFromWrite(updated, committedSeq)
+        return updated
+    }
+
+    override suspend fun awaitInitialLoad() {
+        if (_isLoaded.value) return
+        _isLoaded.first { it }
+    }
+
+    override suspend fun awaitLoadedPreferences(): AppPreferences {
+        awaitInitialLoad()
+        return _preferences.value
+    }
+
+    override suspend fun readTelemetryJson(): String? {
+        val raw = try {
+            dataStore.data.first().also(::applySnapshotFromRead)
+        } catch (error: IOException) {
+            synchronized(stateLock) {
+                _loadError.value = error
+                lastValidRawPreferences
+            }
+        }
+        return (synchronized(stateLock) { lastValidRawPreferences } ?: raw)?.get(Keys.TELEMETRY)
+    }
 
     override suspend fun saveTelemetryJson(json: String?) {
-        dataStore.edit { p -> if (json == null) p.remove(Keys.TELEMETRY) else p[Keys.TELEMETRY] = json }
+        runSerializedEdit { p ->
+            if (json == null) p.remove(Keys.TELEMETRY) else p[Keys.TELEMETRY] = json
+        }
     }
 
-    private val defaults = AppPreferences()
+    private fun readPreferencesForMutation(p: Preferences): AppPreferences {
+        val fallbackDisabled = synchronized(stateLock) {
+            if (hasLoadedValidSnapshot) lastValidDisabledModuleIds else null
+        }
+        val resolvedDisabled = try {
+            PkgHistoryCodec.decodeDisabledModuleIdsOrThrow(p[Keys.DISABLED_MODULE_IDS]).orEmpty()
+        } catch (e: PreferencesCorruptionException) {
+            fallbackDisabled ?: throw e
+        }
+        return readPreferences(p, resolvedDisabledIds = resolvedDisabled)
+    }
 
-    override val preferences: StateFlow<AppPreferences> = safeData
-        .map { p -> readPreferences(p) }
-        .distinctUntilChanged()
-        .stateIn(scope, SharingStarted.Eagerly, defaults)
-
-    override suspend fun awaitLoadedPreferences(): AppPreferences = readPreferences(safeData.first())
-
-    override val safTreeUri: StateFlow<String?> = safeData
-        .map { it[Keys.SAF_TREE_URI] }
-        .distinctUntilChanged()
-        .stateIn(scope, SharingStarted.Eagerly, null)
-
-    override val recentPackagePaths: StateFlow<List<String>> = safeData
-        .map { it[Keys.RECENT_PATHS] }
-        .distinctUntilChanged()
-        .map { PkgHistoryCodec.decodeStrings(it) }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    override val recentIsoPaths: StateFlow<List<String>> = safeData
-        .map { it[Keys.RECENT_ISO_PATHS] }
-        .distinctUntilChanged()
-        .map { PkgHistoryCodec.decodeStrings(it) }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    override val recentSavePaths: StateFlow<List<String>> = safeData
-        .map { it[Keys.RECENT_SAVE_PATHS] }
-        .distinctUntilChanged()
-        .map { PkgHistoryCodec.decodeStrings(it) }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    override val taskHistory: StateFlow<List<PkgTaskUi>> = safeData
-        .map { it[Keys.TASK_HISTORY] }
-        .distinctUntilChanged()
-        .map { PkgHistoryCodec.decodeHistory(it) }
-        .stateIn(scope, SharingStarted.Eagerly, emptyList())
-
-    private fun readPreferences(p: Preferences): AppPreferences = PkgPreferencesRules.sanitize(
+    private fun readPreferences(
+        p: Preferences,
+        resolvedDisabledIds: Set<String>,
+    ): AppPreferences = PkgPreferencesRules.sanitize(
         AppPreferences(
             themeMode = p[Keys.THEME_MODE]?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: defaults.themeMode,
             dynamicColor = p[Keys.DYNAMIC_COLOR] ?: defaults.dynamicColor,
@@ -525,30 +905,47 @@ class DataStorePkgPreferencesStore internal constructor(
             silentCompletionNotifications = p[Keys.SILENT_COMPLETION_NOTIFICATIONS] ?: defaults.silentCompletionNotifications,
             pureBlack = p[Keys.PURE_BLACK] ?: defaults.pureBlack,
             moduleOrder = PkgHistoryCodec.decodeStrings(p[Keys.MODULE_ORDER]),
+            disabledModuleIds = resolvedDisabledIds,
+            lastNotifiedAppVersion = p[Keys.LAST_NOTIFIED_APP_VERSION],
+            notifiedModuleUpdates = PkgHistoryCodec.decodeStrings(p[Keys.NOTIFIED_MODULE_UPDATES]).toSet(),
+            lastSaveLibraryUriOrPath = p[Keys.LAST_SAVE_LIBRARY_URI_OR_PATH],
         ),
     )
 
     override suspend fun updatePreferences(transform: (AppPreferences) -> AppPreferences) {
-        dataStore.edit { p ->
-            writePreferences(p, PkgPreferencesRules.sanitize(transform(readPreferences(p))))
+        runSerializedEdit { p ->
+            writePreferences(p, PkgPreferencesRules.sanitize(transform(readPreferencesForMutation(p))))
         }
     }
 
     override suspend fun upsertConsole(profile: ConsoleProfile) {
-        dataStore.edit { p ->
-            writePreferences(p, PkgPreferencesRules.upsertConsole(readPreferences(p), profile))
+        runSerializedEdit { p ->
+            writePreferences(p, PkgPreferencesRules.upsertConsole(readPreferencesForMutation(p), profile))
+        }
+    }
+
+    override suspend fun upsertAndActivateConsole(profile: ConsoleProfile) {
+        runSerializedEdit { p ->
+            val cur = readPreferencesForMutation(p)
+            writePreferences(
+                p,
+                PkgPreferencesRules.setActiveConsole(
+                    PkgPreferencesRules.upsertConsole(cur, profile),
+                    profile.id,
+                ),
+            )
         }
     }
 
     override suspend fun removeConsole(id: String) {
-        dataStore.edit { p ->
-            writePreferences(p, PkgPreferencesRules.removeConsole(readPreferences(p), id))
+        runSerializedEdit { p ->
+            writePreferences(p, PkgPreferencesRules.removeConsole(readPreferencesForMutation(p), id))
         }
     }
 
     override suspend fun setActiveConsole(id: String) {
-        dataStore.edit { p ->
-            writePreferences(p, PkgPreferencesRules.setActiveConsole(readPreferences(p), id))
+        runSerializedEdit { p ->
+            writePreferences(p, PkgPreferencesRules.setActiveConsole(readPreferencesForMutation(p), id))
         }
     }
 
@@ -583,28 +980,48 @@ class DataStorePkgPreferencesStore internal constructor(
         } else {
             p.remove(Keys.MODULE_ORDER)
         }
+        if (next.disabledModuleIds.isNotEmpty()) {
+            p[Keys.DISABLED_MODULE_IDS] = PkgHistoryCodec.encodeStrings(next.disabledModuleIds.toList())
+        } else {
+            p.remove(Keys.DISABLED_MODULE_IDS)
+        }
+        if (next.lastNotifiedAppVersion != null) {
+            p[Keys.LAST_NOTIFIED_APP_VERSION] = next.lastNotifiedAppVersion
+        } else {
+            p.remove(Keys.LAST_NOTIFIED_APP_VERSION)
+        }
+        if (next.notifiedModuleUpdates.isNotEmpty()) {
+            p[Keys.NOTIFIED_MODULE_UPDATES] = PkgHistoryCodec.encodeStrings(next.notifiedModuleUpdates.toList())
+        } else {
+            p.remove(Keys.NOTIFIED_MODULE_UPDATES)
+        }
+        if (next.lastSaveLibraryUriOrPath != null) {
+            p[Keys.LAST_SAVE_LIBRARY_URI_OR_PATH] = next.lastSaveLibraryUriOrPath
+        } else {
+            p.remove(Keys.LAST_SAVE_LIBRARY_URI_OR_PATH)
+        }
     }
 
     override suspend fun setSafTreeUri(uri: String?) {
-        dataStore.edit { p -> if (uri == null) p.remove(Keys.SAF_TREE_URI) else p[Keys.SAF_TREE_URI] = uri }
+        runSerializedEdit { p -> if (uri == null) p.remove(Keys.SAF_TREE_URI) else p[Keys.SAF_TREE_URI] = uri }
     }
 
     override suspend fun recordRecentPackage(path: String) {
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgPreferencesRules.addRecent(PkgHistoryCodec.decodeStrings(p[Keys.RECENT_PATHS]), path)
             p[Keys.RECENT_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
     }
 
     override suspend fun removeRecentPackage(path: String) {
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgHistoryCodec.decodeStrings(p[Keys.RECENT_PATHS]).filter { it != path }
             p[Keys.RECENT_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
     }
 
     override suspend fun addRecentIsoPath(path: String) {
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgPreferencesRules.addRecentIso(PkgHistoryCodec.decodeStrings(p[Keys.RECENT_ISO_PATHS]), path)
             p[Keys.RECENT_ISO_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
@@ -612,18 +1029,18 @@ class DataStorePkgPreferencesStore internal constructor(
 
     override suspend fun removeRecentIsoPath(path: String) {
         val clean = path.trim()
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgHistoryCodec.decodeStrings(p[Keys.RECENT_ISO_PATHS]).filter { it != path && it != clean }
             p[Keys.RECENT_ISO_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
     }
 
     override suspend fun clearRecentIsoPaths() {
-        dataStore.edit { p -> p.remove(Keys.RECENT_ISO_PATHS) }
+        runSerializedEdit { p -> p.remove(Keys.RECENT_ISO_PATHS) }
     }
 
     override suspend fun addRecentSavePath(path: String) {
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgPreferencesRules.addRecentSave(PkgHistoryCodec.decodeStrings(p[Keys.RECENT_SAVE_PATHS]), path)
             p[Keys.RECENT_SAVE_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
@@ -631,24 +1048,29 @@ class DataStorePkgPreferencesStore internal constructor(
 
     override suspend fun removeRecentSavePath(path: String) {
         val clean = path.trim()
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgHistoryCodec.decodeStrings(p[Keys.RECENT_SAVE_PATHS]).filter { it != path && it != clean }
             p[Keys.RECENT_SAVE_PATHS] = PkgHistoryCodec.encodeStrings(next)
         }
     }
 
     override suspend fun clearRecentSavePaths() {
-        dataStore.edit { p -> p.remove(Keys.RECENT_SAVE_PATHS) }
+        runSerializedEdit { p -> p.remove(Keys.RECENT_SAVE_PATHS) }
     }
 
     override suspend fun recordTaskHistory(task: PkgTaskUi) {
-        dataStore.edit { p ->
+        runSerializedEdit { p ->
             val next = PkgPreferencesRules.addHistory(PkgHistoryCodec.decodeHistory(p[Keys.TASK_HISTORY]), task)
             p[Keys.TASK_HISTORY] = PkgHistoryCodec.encodeHistory(next)
         }
     }
 
     override suspend fun clearTaskHistory() {
-        dataStore.edit { p -> p.remove(Keys.TASK_HISTORY) }
+        runSerializedEdit { p -> p.remove(Keys.TASK_HISTORY) }
+    }
+
+    companion object {
+        internal const val DEFAULT_INITIAL_RETRY_DELAY_MS = 20L
+        internal const val DEFAULT_MAX_RETRY_DELAY_MS = 2_000L
     }
 }

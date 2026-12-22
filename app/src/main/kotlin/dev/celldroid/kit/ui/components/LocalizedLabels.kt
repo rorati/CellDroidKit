@@ -168,7 +168,7 @@ internal fun safeSfoKey(key: String): String = when {
     else -> stringResource(R.string.sfo_firmware)
 }
 
-/** Exceção autorizada de marcas somente para exibição no PKG Studio (plataformas reais). */
+/** Rótulos de tipo e plataforma para exibição no PKG Studio (PS3, PS2, PS1, PSP). */
 internal fun pkgTypeLabelRes(classification: PkgClassification): Int = when (classification.type) {
     PkgSemanticType.GAME -> when (classification.platform) {
         PkgContentPlatform.CLASSIC_2 -> R.string.pkg_type_platform_c2
@@ -184,7 +184,10 @@ internal fun pkgTypeLabelRes(classification: PkgClassification): Int = when (cla
         else -> R.string.pkg_type_homebrew_app
     }
     PkgSemanticType.UPDATE -> R.string.pkg_type_platform_c3_update
-    PkgSemanticType.DLC_EXTRA -> R.string.pkg_type_platform_c3_dlc
+    PkgSemanticType.DLC_EXTRA -> when (classification.platform) {
+        PkgContentPlatform.CLASSIC_2 -> R.string.pkg_type_platform_c2_dlc
+        else -> R.string.pkg_type_platform_c3_dlc
+    }
     PkgSemanticType.THEME -> R.string.pkg_type_theme
     PkgSemanticType.AVATAR -> R.string.pkg_type_avatar
     PkgSemanticType.SAVE_DATA -> R.string.pkg_type_save_data
@@ -199,7 +202,7 @@ internal fun pkgPlatformChipLabelRes(platform: PkgContentPlatform): Int? = when 
     PkgContentPlatform.PORTABLE,
     PkgContentPlatform.PORTABLE_MINIS,
     PkgContentPlatform.PORTABLE_REMASTER -> R.string.pkg_platform_chip_p
-    PkgContentPlatform.UNKNOWN -> null
+    PkgContentPlatform.UNKNOWN -> R.string.pkg_platform_chip_unknown
 }
 
 internal fun pkgRegionLabelRes(region: PkgRegion): Int = when (region) {
@@ -275,7 +278,7 @@ internal fun localizedAuditTitle(check: PkgAuditCheck): String = when (check.cod
 
 internal val PkgSemanticType.isKnown: Boolean get() = this != PkgSemanticType.UNKNOWN
 
-/** Exceção autorizada de marcas somente para exibição no ISO Tools (plataformas reais). */
+/** Rótulos de plataforma para exibição no ISO Tools (PS3, PS2, PS1, PSP). */
 internal fun isoPlatformChipLabelRes(hint: IsoPlatformHint): Int? = when (hint) {
     IsoPlatformHint.NATIVE -> R.string.iso_platform_chip_c3
     IsoPlatformHint.CLASSIC_2 -> R.string.iso_platform_chip_c2
@@ -288,7 +291,7 @@ internal fun inferIsoPlatformChipLabelRes(inspection: IsoInspection): Int? =
         ?: if (inspection.entries.any { it.path.equals("UMD_DATA.BIN", ignoreCase = true) }) {
             R.string.iso_platform_chip_p
         } else {
-            null
+            R.string.iso_platform_chip_unknown
         }
 
 internal fun classicImageKindLabelRes(kind: ClassicImageKind): Int = when (kind) {

@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -21,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileOpen
@@ -32,6 +34,8 @@ import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -41,10 +45,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +59,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -60,24 +67,31 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.celldroid.core.crypto.UnifiedKeyBundle
+import dev.celldroid.core.crypto.ZeroingByteAccumulator
 import dev.celldroid.kit.R
 import dev.celldroid.kit.console.ConsoleConnectionManager
 import dev.celldroid.kit.console.ConsoleConnectionState
+import dev.celldroid.kit.crypto.AndroidUserKeyVault
 import dev.celldroid.kit.data.PkgCryptoProvider
 import dev.celldroid.kit.data.PkgPreferencesStore
 import dev.celldroid.kit.model.AppPreferences
 import dev.celldroid.kit.model.ConsoleProfile
+import dev.celldroid.kit.net.ConsoleFtpException
+import dev.celldroid.kit.net.ConsoleRemoteUser
+import dev.celldroid.kit.net.FtpErrorCode
 import dev.celldroid.kit.save.AndroidSaveProfileVault
 import dev.celldroid.kit.save.SaveGameConfigParser
 import dev.celldroid.kit.save.SaveKeySlot
 import dev.celldroid.kit.save.SaveProfileVault
+import dev.celldroid.kit.save.SaveVaultErrorKind
+import dev.celldroid.kit.save.SaveVaultException
 import dev.celldroid.kit.save.SavedConsoleProfile
 import dev.celldroid.kit.service.PkgTaskCoordinator
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.theme.MdSpacing
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -97,6 +111,7 @@ fun createSaveToolsFeatureEntry(
     @Suppress("UNUSED_PARAMETER") cryptoProvider: PkgCryptoProvider,
 ): SaveToolsFeatureEntry {
     val appCtx = context.applicationContext
+    val userKeyVault = AndroidUserKeyVault(appCtx)
     val vault = AndroidSaveProfileVault(appCtx)
     val controller = SaveToolsController(
         context = appCtx,
@@ -110,12 +125,14 @@ fun createSaveToolsFeatureEntry(
     return BuiltInSaveToolsFeatureEntry(
         controller = controller,
         vault = vault,
+        userKeyVault = userKeyVault,
     )
 }
 
 private class BuiltInSaveToolsFeatureEntry(
     private val controller: SaveToolsController,
     private val vault: SaveProfileVault,
+    private val userKeyVault: AndroidUserKeyVault,
 ) : SaveToolsFeatureEntry {
     override val isIncluded: Boolean = true
     override val route: String = ROUTE_SAVE_TOOLS
@@ -180,13 +197,38 @@ private class BuiltInSaveToolsFeatureEntry(
         )
     }
 
+    override fun importUnifiedKeyBundleAtomically(bundle: UnifiedKeyBundle): UnifiedSaveBundleOutcome {
+        val result = dev.celldroid.kit.save.importUnifiedKeyBundleAtomically(
+            bundle = bundle,
+            userKeyVault = userKeyVault,
+            saveVault = vault,
+        )
+        return UnifiedSaveBundleOutcome(
+            mainEntryCount = result.mainEntryCount,
+            saveItemCount = result.saveSummary.totalImportedItems,
+            skippedSaveItemCount = 0,
+            saveVaultAvailable = true,
+            mainVaultPersisted = true,
+        )
+    }
+
+    override fun importUnifiedSaveBundle(bundle: UnifiedKeyBundle): UnifiedSaveBundleOutcome =
+        importUnifiedKeyBundleAtomically(bundle)
+
     @Composable
     override fun KeysSettingsSection(
+        activeConsole: ConsoleProfile?,
+        consoleState: ConsoleConnectionState,
+        onOpenConsoleConnect: () -> Unit,
         onShowMessage: (String) -> Unit,
         modifier: Modifier,
     ) {
         SaveDataKeysSection(
+            controller = controller,
             vault = vault,
+            activeConsole = activeConsole,
+            consoleState = consoleState,
+            onOpenConsoleConnect = onOpenConsoleConnect,
             onShowMessage = onShowMessage,
             modifier = modifier,
         )
@@ -205,6 +247,7 @@ private class BuiltInSaveToolsFeatureEntry(
 }
 
 private enum class VaultDocPickTarget {
+    GLOBAL_CONF,
     GAMES_CONF,
     GAMEKEYS_TXT,
     ACT_DAT,
@@ -214,7 +257,11 @@ private enum class VaultDocPickTarget {
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SaveDataKeysSection(
+    controller: SaveToolsController,
     vault: SaveProfileVault,
+    activeConsole: ConsoleProfile?,
+    consoleState: ConsoleConnectionState,
+    onOpenConsoleConnect: () -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -222,8 +269,9 @@ private fun SaveDataKeysSection(
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     val status by vault.statusFlow.collectAsStateWithLifecycle()
+    val isConsoleConnected = consoleState is ConsoleConnectionState.Connected && activeConsole != null
 
-    var busy by rememberSaveable { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
     var docPickTargetName by rememberSaveable { mutableStateOf<String?>(null) }
     var activeSlotName by rememberSaveable { mutableStateOf<String?>(null) }
 
@@ -251,6 +299,44 @@ private fun SaveDataKeysSection(
     var titlePrefix by rememberSaveable { mutableStateOf("") }
     var titleKeyHex32 by remember { mutableStateOf("") }
 
+    var showRemoteProfilesDialog by rememberSaveable { mutableStateOf(false) }
+    var showRemoteActDatDialog by rememberSaveable { mutableStateOf(false) }
+    var loadingRemoteUsers by remember { mutableStateOf(false) }
+    var remoteUsersLoadFailed by remember { mutableStateOf(false) }
+    var remoteUsers by remember { mutableStateOf<List<ConsoleRemoteUser>>(emptyList()) }
+    var selectedProfileUserIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var includeRemoteXRegistry by rememberSaveable { mutableStateOf(false) }
+    var includeRemoteActDat by rememberSaveable { mutableStateOf(false) }
+    var selectedActDatUserId8 by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(
+        showRemoteProfilesDialog || showRemoteActDatDialog,
+        isConsoleConnected,
+        activeConsole?.id,
+        activeConsole?.host,
+    ) {
+        if (!(showRemoteProfilesDialog || showRemoteActDatDialog)) return@LaunchedEffect
+        if (consoleState !is ConsoleConnectionState.Connected) return@LaunchedEffect
+        val targetConsole = activeConsole ?: return@LaunchedEffect
+        loadingRemoteUsers = true
+        remoteUsersLoadFailed = false
+        val result = controller.fetchRemoteUsersForKeys(targetConsole)
+        loadingRemoteUsers = false
+        result.onSuccess { fetched ->
+            remoteUsers = fetched
+            selectedProfileUserIds = selectedProfileUserIds
+                .filterTo(LinkedHashSet()) { uid -> fetched.any { it.userId8 == uid } }
+                .ifEmpty { fetched.firstOrNull()?.let { setOf(it.userId8) } ?: emptySet() }
+            if (selectedActDatUserId8 == null || fetched.none { it.userId8 == selectedActDatUserId8 }) {
+                selectedActDatUserId8 = fetched.firstOrNull()?.userId8
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            remoteUsers = emptyList()
+            remoteUsersLoadFailed = true
+        }
+    }
+
     val openDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -265,12 +351,30 @@ private fun SaveDataKeysSection(
                     val rawBytes = readUriBytesBounded(context, uri, SaveGameConfigParser.MAX_CONFIG_FILE_BYTES)
                     try {
                         when (target) {
-                            VaultDocPickTarget.GAMES_CONF -> vault.importGamesConfBytes(rawBytes)
-                            VaultDocPickTarget.GAMEKEYS_TXT -> vault.importGameKeysTxtBytes(rawBytes)
-                            VaultDocPickTarget.ACT_DAT -> vault.saveActDat(rawBytes)
+                            VaultDocPickTarget.GLOBAL_CONF -> {
+                                val importedSlots = vault.importGlobalConfBytes(rawBytes)
+                                if (importedSlots == 0) {
+                                    R.string.save_keys_global_conf_empty
+                                } else {
+                                    R.string.save_keys_msg_saved
+                                }
+                            }
+                            VaultDocPickTarget.GAMES_CONF -> {
+                                vault.importGamesConfBytes(rawBytes)
+                                R.string.save_keys_msg_saved
+                            }
+                            VaultDocPickTarget.GAMEKEYS_TXT -> {
+                                vault.importGameKeysTxtBytes(rawBytes)
+                                R.string.save_keys_msg_saved
+                            }
+                            VaultDocPickTarget.ACT_DAT -> {
+                                vault.saveActDat(rawBytes)
+                                R.string.save_keys_msg_saved
+                            }
                             VaultDocPickTarget.SLOT_BINARY -> {
                                 val targetSlot = slot ?: error("Missing slot")
                                 vault.putFormatKey(targetSlot, rawBytes)
+                                R.string.save_keys_msg_saved
                             }
                         }
                     } finally {
@@ -279,9 +383,9 @@ private fun SaveDataKeysSection(
                 }
             }
             busy = false
-            outcome.onSuccess {
+            outcome.onSuccess { messageResId ->
                 showSlotHexDialog = false
-                onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                onShowMessage(context.getString(messageResId))
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 onShowMessage(context.getString(R.string.save_keys_msg_invalid))
@@ -348,16 +452,15 @@ private fun SaveDataKeysSection(
             HorizontalDivider()
 
             // 1. Perfis do Console mascarados (`•••• XXXX`)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+            Text(
+                text = stringResource(R.string.save_keys_profiles_title, status.profiles.size),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
-                Text(
-                    text = stringResource(R.string.save_keys_profiles_title, status.profiles.size),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
                 FilledTonalButton(
                     onClick = {
                         profileLabel = ""
@@ -376,6 +479,24 @@ private fun SaveDataKeysSection(
                     Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.save_keys_profile_add))
                 }
+                OutlinedButton(
+                    onClick = {
+                        includeRemoteXRegistry = false
+                        includeRemoteActDat = false
+                        showRemoteProfilesDialog = true
+                    },
+                    enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                ) {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.save_keys_import_ps3_profiles))
+                }
+            }
+
+            if (!isConsoleConnected) {
+                ConsoleDisconnectedKeysCallout(onConnect = onOpenConsoleConnect)
             }
 
             if (status.profiles.isEmpty()) {
@@ -463,20 +584,32 @@ private fun SaveDataKeysSection(
             HorizontalDivider()
 
             // 2. Chaves de formato (PFD, VMP, PSV, VME, Portátil)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
+            Text(
+                text = stringResource(
+                    R.string.save_keys_slots_title,
+                    status.presentKeySlots.size,
+                    SaveKeySlot.entries.size,
+                ),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
-                Text(
-                    text = stringResource(
-                        R.string.save_keys_slots_title,
-                        status.presentKeySlots.size,
-                        SaveKeySlot.entries.size,
-                    ),
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                FilledTonalButton(
+                    onClick = {
+                        docPickTargetName = VaultDocPickTarget.GLOBAL_CONF.name
+                        openDocLauncher.launch(arrayOf("*/*"))
+                    },
+                    enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                ) {
+                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.save_keys_import_global_conf))
+                }
                 OutlinedButton(
                     onClick = {
                         batchText = ""
@@ -643,25 +776,42 @@ private fun SaveDataKeysSection(
                         color = scheme.onSurfaceVariant,
                     )
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
-                    OutlinedButton(
-                        onClick = {
-                            docPickTargetName = VaultDocPickTarget.ACT_DAT.name
-                            openDocLauncher.launch(arrayOf("*/*"))
-                        },
-                        enabled = !busy,
-                        shapes = ButtonDefaults.shapes(),
-                    ) {
-                        Text(stringResource(R.string.save_keys_act_dat_import))
+                if (status.hasActDat) {
+                    IconButton(onClick = {
+                        scope.launch(Dispatchers.IO) { vault.removeActDat() }
+                        onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                    }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.action_remove))
                     }
-                    if (status.hasActDat) {
-                        IconButton(onClick = {
-                            scope.launch(Dispatchers.IO) { vault.removeActDat() }
-                            onShowMessage(context.getString(R.string.save_keys_msg_saved))
-                        }) {
-                            Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.action_remove))
-                        }
-                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+            ) {
+                FilledTonalButton(
+                    onClick = {
+                        docPickTargetName = VaultDocPickTarget.ACT_DAT.name
+                        openDocLauncher.launch(arrayOf("*/*"))
+                    },
+                    enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                ) {
+                    Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.save_keys_act_dat_import))
+                }
+                OutlinedButton(
+                    onClick = { showRemoteActDatDialog = true },
+                    enabled = !busy,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
+                ) {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.save_keys_import_ps3_act_dat))
                 }
             }
 
@@ -1053,6 +1203,362 @@ private fun SaveDataKeysSection(
             }
         },
     )
+
+    val chosenProfileUsers = remember(remoteUsers, selectedProfileUserIds) {
+        remoteUsers.filter { it.userId8 in selectedProfileUserIds }
+    }
+    CellDroidAnimatedDialog(
+        visible = showRemoteProfilesDialog,
+        onDismissRequest = {
+            if (!busy) showRemoteProfilesDialog = false
+        },
+        title = { Text(stringResource(R.string.save_keys_import_ps3_profiles)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                when {
+                    !isConsoleConnected -> {
+                        ConsoleDisconnectedKeysCallout(onConnect = onOpenConsoleConnect)
+                    }
+                    loadingRemoteUsers -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                        ) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
+                            Text(
+                                text = stringResource(R.string.save_keys_ps3_loading_users),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                    remoteUsers.isEmpty() -> {
+                        Text(
+                            text = stringResource(
+                                if (remoteUsersLoadFailed) {
+                                    R.string.save_keys_ps3_import_failed
+                                } else {
+                                    R.string.save_keys_ps3_no_users
+                                },
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    else -> {
+                        val allSelected = selectedProfileUserIds.size == remoteUsers.size
+                        FilterChip(
+                            selected = allSelected,
+                            onClick = {
+                                selectedProfileUserIds = if (allSelected) {
+                                    emptySet()
+                                } else {
+                                    remoteUsers.mapTo(LinkedHashSet()) { it.userId8 }
+                                }
+                            },
+                            label = { Text(stringResource(R.string.save_keys_ps3_select_all)) },
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            remoteUsers.forEach { user ->
+                                val checked = user.userId8 in selectedProfileUserIds
+                                val labelText = if (
+                                    user.localUsername.isNotBlank() &&
+                                    user.localUsername != user.userId8
+                                ) {
+                                    "${user.localUsername} (${user.userId8})"
+                                } else {
+                                    user.userId8
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(MdSpacing.sm))
+                                        .clickable {
+                                            val updated = LinkedHashSet(selectedProfileUserIds)
+                                            if (!updated.add(user.userId8)) {
+                                                updated.remove(user.userId8)
+                                            }
+                                            selectedProfileUserIds = updated
+                                        }
+                                        .padding(horizontal = MdSpacing.xs, vertical = 6.dp),
+                                ) {
+                                    Checkbox(checked = checked, onCheckedChange = null)
+                                    Text(
+                                        text = labelText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider()
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(MdSpacing.sm))
+                                .clickable { includeRemoteXRegistry = !includeRemoteXRegistry }
+                                .padding(vertical = 4.dp),
+                        ) {
+                            Checkbox(
+                                checked = includeRemoteXRegistry,
+                                onCheckedChange = { includeRemoteXRegistry = it },
+                            )
+                            Text(
+                                text = stringResource(R.string.save_keys_ps3_include_xregistry),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(MdSpacing.sm))
+                                .clickable { includeRemoteActDat = !includeRemoteActDat }
+                                .padding(vertical = 4.dp),
+                        ) {
+                            Checkbox(
+                                checked = includeRemoteActDat,
+                                onCheckedChange = { includeRemoteActDat = it },
+                            )
+                            Text(
+                                text = stringResource(R.string.save_keys_ps3_include_act_dat),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val targetConsole = activeConsole ?: return@Button
+                    val usersSnapshot = chosenProfileUsers
+                    if (usersSnapshot.isEmpty()) return@Button
+                    val actTargetUid = if (includeRemoteActDat) {
+                        usersSnapshot.firstOrNull()?.userId8
+                    } else {
+                        null
+                    }
+                    val xRegOptIn = includeRemoteXRegistry
+                    busy = true
+                    scope.launch {
+                        val res = try {
+                            controller.importProfilesAndOptionalActDatFromPs3(
+                                console = targetConsole,
+                                selectedUsers = usersSnapshot,
+                                readXRegistryAccountId = xRegOptIn,
+                                alsoImportActDatForUserId = actTargetUid,
+                                setFirstActive = true,
+                            )
+                        } finally {
+                            busy = false
+                        }
+                        res.onSuccess { imported ->
+                            showRemoteProfilesDialog = false
+                            val baseMsg = if (imported.actDatImported) {
+                                context.getString(
+                                    R.string.save_keys_ps3_profiles_and_act_imported,
+                                    imported.profilesImported,
+                                )
+                            } else {
+                                context.getString(
+                                    R.string.save_keys_ps3_profiles_imported,
+                                    imported.profilesImported,
+                                )
+                            }
+                            val finalMsg = when {
+                                imported.actDatMissing ->
+                                    "$baseMsg · ${context.getString(R.string.save_keys_ps3_act_dat_missing)}"
+                                imported.actDatTooLarge ->
+                                    "$baseMsg · ${context.getString(R.string.save_keys_ps3_act_dat_too_large)}"
+                                else -> baseMsg
+                            }
+                            onShowMessage(finalMsg)
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            onShowMessage(context.getString(R.string.save_keys_ps3_import_failed))
+                        }
+                    }
+                },
+                enabled = !busy && !loadingRemoteUsers && isConsoleConnected && chosenProfileUsers.isNotEmpty(),
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.save_keys_ps3_import_cta))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { showRemoteProfilesDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+
+    val chosenActDatUser = selectedActDatUserId8?.takeIf { uid ->
+        remoteUsers.any { it.userId8 == uid }
+    }
+    CellDroidAnimatedDialog(
+        visible = showRemoteActDatDialog,
+        onDismissRequest = {
+            if (!busy) showRemoteActDatDialog = false
+        },
+        title = { Text(stringResource(R.string.save_keys_import_ps3_act_dat)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                when {
+                    !isConsoleConnected -> {
+                        ConsoleDisconnectedKeysCallout(onConnect = onOpenConsoleConnect)
+                    }
+                    loadingRemoteUsers -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                        ) {
+                            ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
+                            Text(
+                                text = stringResource(R.string.save_keys_ps3_loading_users),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                    remoteUsers.isEmpty() -> {
+                        Text(
+                            text = stringResource(
+                                if (remoteUsersLoadFailed) {
+                                    R.string.save_keys_ps3_import_failed
+                                } else {
+                                    R.string.save_keys_ps3_no_users
+                                },
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    else -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            remoteUsers.forEach { user ->
+                                val selected = chosenActDatUser == user.userId8
+                                val labelText = if (
+                                    user.localUsername.isNotBlank() &&
+                                    user.localUsername != user.userId8
+                                ) {
+                                    "${user.localUsername} (${user.userId8})"
+                                } else {
+                                    user.userId8
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(MdSpacing.sm))
+                                        .clickable { selectedActDatUserId8 = user.userId8 }
+                                        .padding(horizontal = MdSpacing.xs, vertical = 6.dp),
+                                ) {
+                                    RadioButton(selected = selected, onClick = null)
+                                    Text(
+                                        text = labelText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val targetConsole = activeConsole ?: return@Button
+                    val uid = chosenActDatUser ?: return@Button
+                    busy = true
+                    scope.launch {
+                        val res = try {
+                            controller.importActDatFromPs3(targetConsole, uid)
+                        } finally {
+                            busy = false
+                        }
+                        res.onSuccess { byteCount ->
+                            showRemoteActDatDialog = false
+                            onShowMessage(
+                                context.getString(R.string.save_keys_ps3_act_dat_imported, byteCount),
+                            )
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            val msg = when {
+                                err is ConsoleFtpException &&
+                                    (err.code == FtpErrorCode.SOURCE_UNAVAILABLE || err.replyCode == 550) ->
+                                    context.getString(R.string.save_keys_ps3_act_dat_missing)
+                                err is ConsoleFtpException && err.code == FtpErrorCode.TOO_LARGE ->
+                                    context.getString(R.string.save_keys_ps3_act_dat_too_large)
+                                err is SaveVaultException && err.kind == SaveVaultErrorKind.INPUT_TOO_LARGE ->
+                                    context.getString(R.string.save_keys_ps3_act_dat_too_large)
+                                else ->
+                                    context.getString(R.string.save_keys_ps3_import_failed)
+                            }
+                            onShowMessage(msg)
+                        }
+                    }
+                },
+                enabled = !busy && !loadingRemoteUsers && isConsoleConnected && chosenActDatUser != null,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.save_keys_ps3_import_cta))
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = { showRemoteActDatDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ConsoleDisconnectedKeysCallout(
+    onConnect: () -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(MdSpacing.md),
+        color = scheme.secondaryContainer,
+        contentColor = scheme.onSecondaryContainer,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(MdSpacing.sm),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+        ) {
+            Text(
+                text = stringResource(R.string.save_keys_ps3_disconnected_hint),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            FilledTonalButton(
+                onClick = onConnect,
+                shapes = ButtonDefaults.shapes(),
+            ) {
+                Text(stringResource(R.string.save_keys_ps3_connect_cta))
+            }
+        }
+    }
 }
 
 @Composable
@@ -1112,16 +1618,21 @@ private fun importBatchFormatKeys(vault: SaveProfileVault, rawText: String): Int
 
 private fun readUriBytesBounded(context: Context, uri: Uri, maxBytes: Int): ByteArray {
     context.contentResolver.openInputStream(uri)?.use { input ->
-        val out = ByteArrayOutputStream()
+        val out = ZeroingByteAccumulator()
         val buf = ByteArray(8192)
         var total = 0
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            total += n
-            require(total <= maxBytes) { "File exceeds limit" }
-            out.write(buf, 0, n)
+        try {
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                require(total <= maxBytes) { "File exceeds limit" }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        } finally {
+            buf.fill(0)
+            out.clear()
         }
-        return out.toByteArray()
     } ?: error("Cannot open URI")
 }

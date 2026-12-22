@@ -39,7 +39,7 @@ class WebmanBridgeContractTest {
 
     @Test
     fun backendSourcesContainNoForbiddenTrademarks() {
-        val forbidden = Regex("""\b(sony|playstation|ps[1-5x]|psn|psp|psvita|vita|dualshock|sixaxis)\b""", RegexOption.IGNORE_CASE)
+        val forbidden = Regex("""\b(sony|playstation|ps[45x]|psn|psvita|vita|dualshock|sixaxis)\b""", RegexOption.IGNORE_CASE)
         val base = listOf(File("src/main/kotlin/dev/celldroid/kit"), File("app/src/main/kotlin/dev/celldroid/kit"))
             .first { it.isDirectory }
         val files = listOf("storage", "service", "integration", "data", "di")

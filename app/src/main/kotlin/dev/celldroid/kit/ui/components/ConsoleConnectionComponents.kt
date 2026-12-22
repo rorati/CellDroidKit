@@ -110,6 +110,8 @@ import dev.celldroid.kit.ui.theme.MdSpacing
 import dev.celldroid.kit.ui.theme.expressivePressScale
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.util.Locale
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.delay
 
 enum class ConsoleVisualKind {
@@ -119,7 +121,9 @@ enum class ConsoleVisualKind {
     ERROR,
 }
 
-private data class ConsoleVisualKey(
+private const val CONSOLE_ICON_REVERT_MS = 5_000L
+
+internal data class ConsoleVisualKey(
     val kind: ConsoleVisualKind,
     val identity: String,
 )
@@ -134,7 +138,7 @@ private fun ConsoleConnectionState.toVisualKey(): ConsoleVisualKey = when (this)
     )
     is ConsoleConnectionState.Offline -> ConsoleVisualKey(
         ConsoleVisualKind.ERROR,
-        "$host|$message",
+        host,
     )
 }
 
@@ -156,7 +160,11 @@ class ConsoleSelectorVisualState {
     val pulseProgress = Animatable(0f)
 
     internal var initialized: Boolean = false
+    internal var lastSeenKey: ConsoleVisualKey? = null
     internal var lastCompletedKey: Any? = null
+    internal var activeIconKey: ConsoleVisualKey? = null
+    internal var settledIconKey: ConsoleVisualKey? = null
+    internal var iconStartedMark: TimeMark? = null
 }
 
 val LocalConsoleSelectorVisualState = compositionLocalOf<ConsoleSelectorVisualState?> { null }
@@ -169,11 +177,43 @@ fun rememberConsoleSelectorVisualState(
     val visualState = remember { ConsoleSelectorVisualState() }
     val visualKey = remember(connectionState) { connectionState.toVisualKey() }
 
-    LaunchedEffect(visualKey) {
-        visualState.iconKind = visualKey.kind
+    if (visualState.lastSeenKey != visualKey) {
+        visualState.lastSeenKey = visualKey
+        visualState.currentKind = visualKey.kind
         if (visualKey.kind == ConsoleVisualKind.CONNECTED || visualKey.kind == ConsoleVisualKind.ERROR) {
-            delay(5_000L)
-            visualState.iconKind = ConsoleVisualKind.IDLE
+            if (visualState.settledIconKey == visualKey) {
+                visualState.iconKind = ConsoleVisualKind.IDLE
+            } else {
+                visualState.iconKind = visualKey.kind
+                if (visualState.activeIconKey != visualKey) {
+                    visualState.activeIconKey = visualKey
+                    visualState.iconStartedMark = TimeSource.Monotonic.markNow()
+                }
+            }
+        } else {
+            visualState.activeIconKey = visualKey
+            visualState.settledIconKey = null
+            visualState.iconStartedMark = null
+            visualState.iconKind = visualKey.kind
+        }
+    }
+
+    LaunchedEffect(visualKey) {
+        if (visualKey.kind == ConsoleVisualKind.CONNECTED || visualKey.kind == ConsoleVisualKind.ERROR) {
+            if (visualState.settledIconKey == visualKey) {
+                visualState.iconKind = ConsoleVisualKind.IDLE
+            } else {
+                visualState.iconKind = visualKey.kind
+                val elapsedMs = visualState.iconStartedMark?.elapsedNow()?.inWholeMilliseconds ?: 0L
+                val remainingMs = (CONSOLE_ICON_REVERT_MS - elapsedMs).coerceAtLeast(0L)
+                if (remainingMs > 0L) {
+                    delay(remainingMs)
+                }
+                visualState.iconKind = ConsoleVisualKind.IDLE
+                visualState.settledIconKey = visualKey
+            }
+        } else {
+            visualState.iconKind = visualKey.kind
         }
     }
 
@@ -284,7 +324,7 @@ fun ConsoleSelectorChip(
                 role = Role.Button,
                 onClick = onClick,
             )
-            .semantics { contentDescription = accessibilityStatus },
+            .semantics(mergeDescendants = true) { contentDescription = accessibilityStatus },
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -485,7 +525,6 @@ fun ConsoleSwitcherSheet(
                                 .clip(MaterialTheme.shapes.medium)
                                 .clickable {
                                     onSelect(console)
-                                    onDismiss()
                                 },
                         ) {
                             ListItem(

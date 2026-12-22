@@ -107,6 +107,7 @@ internal enum class SavePickerRequest(
     val extensions: Set<String>? = null,
 ) {
     OPEN_LOCAL_FOLDER(StoragePickerMode.PICK_FOLDER, SaveToolsSubdir.EXPORTED),
+    OPEN_LIBRARY_LOCAL_FOLDER(StoragePickerMode.PICK_FOLDER, SaveToolsSubdir.EXPORTED),
     OPEN_LOCAL_FILE(StoragePickerMode.PICK_FILE, SaveToolsSubdir.BACKUPS),
     OPEN_SAF_FOLDER(StoragePickerMode.PICK_FOLDER),
     OPEN_SAF_FILE(StoragePickerMode.PICK_FILE),
@@ -262,11 +263,20 @@ fun SaveToolsHostScreen(
     fun handleLocalFolderSelected(req: SavePickerRequest, dir: File) {
         when (req) {
             SavePickerRequest.OPEN_LOCAL_FOLDER -> controller.openLocalSaveFolder(dir)
+            SavePickerRequest.OPEN_LIBRARY_LOCAL_FOLDER -> controller.openSaveLibraryFolder(dir)
             SavePickerRequest.BACKUP_PICK_FOLDER -> controller.backupFolderToZip(dir)
             SavePickerRequest.BACKUP_BULK_ZIP_FOLDER -> controller.bulkBackupParentFolder(dir)
             SavePickerRequest.BACKUP_BULK_RESIGN_FOLDER -> controller.bulkResignParentFolder(dir)
             else -> Unit
         }
+    }
+
+    val openLibrarySafLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        storageAccessManager.persistTreePermission(uri)
+        controller.openSaveLibrarySafTree(uri)
     }
 
     val openDocumentLauncher = rememberLauncherForActivityResult(
@@ -336,6 +346,10 @@ fun SaveToolsHostScreen(
         when (req) {
             SavePickerRequest.OPEN_SAF_FOLDER -> controller.openSafTree(uri)
             SavePickerRequest.BACKUP_EXPORT_USB_SAF -> controller.exportOpenSaveToUsbSaf(uri)
+            SavePickerRequest.OPEN_LIBRARY_LOCAL_FOLDER -> {
+                if (readableLocalDir != null) controller.openSaveLibraryFolder(readableLocalDir)
+                else controller.openSaveLibrarySafTree(uri)
+            }
             SavePickerRequest.OPEN_LOCAL_FOLDER -> {
                 if (readableLocalDir != null) controller.openLocalSaveFolder(readableLocalDir)
                 else controller.openSafTree(uri)
@@ -428,25 +442,30 @@ fun SaveToolsHostScreen(
     }
 
     fun handleBackAction() {
-        when {
-            session.pendingConfirmation != null -> controller.dismissOverwriteConfirmation()
-            activePicker != null -> activePickerName = null
-            deferredPermissionReq != null -> deferredPermissionReqName = null
-            session.activeSubScreen != SaveSubScreen.NONE -> controller.closeSubScreen()
-            pagerState.currentPage != 0 -> controller.selectTab(SaveToolsTab.OPEN)
-            else -> {
+        executeSaveToolsBackAction(
+            hasKeysCtaDialog = keysCtaPromptMessage != null,
+            hasPendingConfirmation = session.pendingConfirmation != null,
+            hasActivePicker = activePicker != null,
+            hasDeferredPermissionDialog = deferredPermissionReq != null,
+            activeSubScreen = session.activeSubScreen,
+            currentPage = pagerState.currentPage,
+            hasOpenSave = session.openSave != null,
+            isLibraryLoaded = session.library.isLoaded,
+            onDismissKeysCtaDialog = { keysCtaPromptMessage = null },
+            onDismissOverwriteConfirmation = controller::dismissOverwriteConfirmation,
+            onDismissActivePicker = { activePickerName = null },
+            onDismissDeferredPermissionDialog = { deferredPermissionReqName = null },
+            onCloseSubScreen = controller::closeSubScreen,
+            onSelectOpenTab = { controller.selectTab(SaveToolsTab.OPEN) },
+            onCloseOpenSave = controller::closeOpenSave,
+            onEndSessionAndLeave = {
                 controller.endSession()
                 onBack()
-            }
-        }
+            },
+        )
     }
 
-    val shouldInterceptBack = session.pendingConfirmation != null ||
-        activePicker != null ||
-        deferredPermissionReq != null ||
-        session.activeSubScreen != SaveSubScreen.NONE ||
-        pagerState.currentPage != 0
-    BackHandler(enabled = shouldInterceptBack, onBack = ::handleBackAction)
+    BackHandler(enabled = true, onBack = ::handleBackAction)
 
     val overlaysClear = session.pendingConfirmation == null &&
         activePicker == null &&
@@ -602,6 +621,23 @@ fun SaveToolsHostScreen(
                                 onSelectRemoteUser = { uid -> controller.selectRemoteUserAndLoadSaves(activeConsole, uid) },
                                 onCaptureRemoteProfile = { controller.captureConsoleProfileOverNetwork(activeConsole) },
                                 onDownloadAndOpenRemoteSave = { entry -> controller.downloadAndOpenRemoteSave(activeConsole, entry) },
+                                onPickLibraryLocalFolder = { requestPicker(SavePickerRequest.OPEN_LIBRARY_LOCAL_FOLDER) },
+                                onPickLibrarySafFolder = { openLibrarySafLauncher.launch(null) },
+                                onRefreshLibrary = controller::refreshSaveLibrary,
+                                onCancelLibraryScan = controller::cancelLibraryScan,
+                                onClearLibrary = controller::clearSaveLibrary,
+                                onLibrarySearchQueryChange = controller::setLibrarySearchQuery,
+                                onSelectLibraryFilter = controller::setLibraryFilter,
+                                onSelectLibrarySort = controller::setLibrarySort,
+                                onToggleLibrarySelection = controller::toggleLibrarySelection,
+                                onSelectVisibleLibraryItems = controller::selectVisibleLibraryItems,
+                                onClearLibrarySelection = controller::clearLibrarySelection,
+                                onOpenLibrarySave = controller::openLibrarySave,
+                                loadLibraryThumbnail = controller::loadLibraryThumbnail,
+                                onBatchResignSelected = controller::batchResignSelectedLibrarySaves,
+                                onBatchUnlockSelected = controller::batchUnlockCopyLockSelectedLibrarySaves,
+                                onBatchVerifySelected = controller::batchVerifyPfdSelectedLibrarySaves,
+                                onBatchBackupSelected = controller::batchBackupZipSelectedLibrarySaves,
                                 contentBottomPadding = bottomContentPadding,
                             )
 
@@ -1047,5 +1083,35 @@ private fun SaveToolsActiveTaskBanner(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+    }
+}
+
+internal fun executeSaveToolsBackAction(
+    hasKeysCtaDialog: Boolean,
+    hasPendingConfirmation: Boolean,
+    hasActivePicker: Boolean,
+    hasDeferredPermissionDialog: Boolean,
+    activeSubScreen: SaveSubScreen,
+    currentPage: Int,
+    hasOpenSave: Boolean,
+    isLibraryLoaded: Boolean,
+    onDismissKeysCtaDialog: () -> Unit,
+    onDismissOverwriteConfirmation: () -> Unit,
+    onDismissActivePicker: () -> Unit,
+    onDismissDeferredPermissionDialog: () -> Unit,
+    onCloseSubScreen: () -> Unit,
+    onSelectOpenTab: () -> Unit,
+    onCloseOpenSave: () -> Unit,
+    onEndSessionAndLeave: () -> Unit,
+) {
+    when {
+        hasKeysCtaDialog -> onDismissKeysCtaDialog()
+        hasPendingConfirmation -> onDismissOverwriteConfirmation()
+        hasActivePicker -> onDismissActivePicker()
+        hasDeferredPermissionDialog -> onDismissDeferredPermissionDialog()
+        activeSubScreen != SaveSubScreen.NONE -> onCloseSubScreen()
+        currentPage != 0 -> onSelectOpenTab()
+        hasOpenSave && isLibraryLoaded -> onCloseOpenSave()
+        else -> onEndSessionAndLeave()
     }
 }

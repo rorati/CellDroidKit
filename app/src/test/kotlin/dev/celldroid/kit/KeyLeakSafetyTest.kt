@@ -1,11 +1,103 @@
 package dev.celldroid.kit
 
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+internal object GithubTokenDetector {
+    val tokenRegex = Regex(
+        """\b(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b""",
+    )
+
+    val binaryTokenRegex = Regex(
+        """(?:(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})""",
+    )
+
+    val productionCandidateRegex = Regex(
+        """\b(?:ghp|gho|ghs|ghu|ghr|github_pat)_[A-Za-z0-9_]{8,}\b""",
+    )
+
+    private const val BINARY_OVERLAP_BYTES = 512
+
+    fun containsTokenInText(text: String): Boolean = tokenRegex.containsMatchIn(text)
+
+    fun containsTokenInBinary(bytes: ByteArray): Boolean =
+        containsTokenInStream(ByteArrayInputStream(bytes))
+
+    fun containsTokenInStream(stream: InputStream, chunkSize: Int = 64 * 1024): Boolean {
+        val step = chunkSize.coerceAtLeast(64)
+        val buf = ByteArray(step)
+        var tail = ByteArray(0)
+        while (true) {
+            val n = stream.read(buf)
+            if (n < 0) break
+            if (n == 0) continue
+            val window = ByteArray(tail.size + n)
+            System.arraycopy(tail, 0, window, 0, tail.size)
+            System.arraycopy(buf, 0, window, tail.size, n)
+            if (windowContainsToken(window)) return true
+            val keep = minOf(window.size, BINARY_OVERLAP_BYTES)
+            tail = window.copyOfRange(window.size - keep, window.size)
+        }
+        return false
+    }
+
+    fun findEntriesWithTokensInZip(apkFile: File): List<String> {
+        val hits = mutableListOf<String>()
+        ZipFile(apkFile).use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory) continue
+                val found = zip.getInputStream(entry).use { containsTokenInStream(it) }
+                if (found) hits += entry.name
+            }
+        }
+        return hits
+    }
+
+    private fun windowContainsToken(window: ByteArray): Boolean {
+        val len = window.size
+        if (len == 0) return false
+        if (binaryTokenRegex.containsMatchIn(String(window, 0, len, StandardCharsets.ISO_8859_1))) {
+            return true
+        }
+        val evenLen = len and -2
+        if (evenLen >= 2) {
+            if (binaryTokenRegex.containsMatchIn(String(window, 0, evenLen, StandardCharsets.UTF_16LE))) {
+                return true
+            }
+            if (binaryTokenRegex.containsMatchIn(String(window, 0, evenLen, StandardCharsets.UTF_16BE))) {
+                return true
+            }
+        }
+        val oddLen = (len - 1) and -2
+        if (oddLen >= 2) {
+            if (binaryTokenRegex.containsMatchIn(String(window, 1, oddLen, StandardCharsets.UTF_16LE))) {
+                return true
+            }
+            if (binaryTokenRegex.containsMatchIn(String(window, 1, oddLen, StandardCharsets.UTF_16BE))) {
+                return true
+            }
+        }
+        return false
+    }
+}
 
 class KeyLeakSafetyTest {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
     private val root = ProjectSources.root
 
     private val requiredGitignoreEntries = listOf(
@@ -62,6 +154,17 @@ class KeyLeakSafetyTest {
         """^\s*(?:(?:(?:erk|riv|pub|priv|klic|idps|psid|np_klic_key|np_rif_key|edat_dev_klic|edat_c00_seed|edat_sd_key|secure_file_id|syscon_manager_key|keygen_key|param_sfo_hash_key|savegame_param_sfo_key|disc_hash_key|fallback_disc_hash_key|console_id|pfd_syscon_manager_16|pfd_keygen_20|pfd_sfo_hash_20|pfd_disc_hash_20|vmp_key|vmp_key_16|vmp_iv|vmp_iv_16|vmp_salt|vmp_salt_20|vmp_seed|psv_key|psv_key_16|psv_iv|psv_iv_16|psv_salt|psv_salt_20|psv_seed|vme_key|vme_key_16|vmc_key|kirk_bundle|portable_bundle|portable_kirk_bundle)|(?:klic|rap):[A-Za-z0-9_-]+|secure_file_id:[A-Za-z0-9_.*?/-]+)\s*=\s*(?:(?:0[xX])?[0-9A-Fa-f][ \t,:-]*){32,}|(?:authentication_id|auth_id|pfd_auth_id_8)\s*=\s*(?:(?:0[xX])?[0-9A-Fa-f][ \t,:-]*){16,}|(?:pfd_entry_pad|entry_pad|pfd_entry_pad_4)\s*=\s*(?:(?:0[xX])?[0-9A-Fa-f][ \t,:-]*){8,})(?:(?:;|#|//).*)?$""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE),
     )
+
+    private val githubTokenRegex = GithubTokenDetector.tokenRegex
+
+    private val productionGithubTokenCandidateRegex = GithubTokenDetector.productionCandidateRegex
+
+    private fun isBenignTestFakeTokenMatch(line: String, matchedToken: String): Boolean {
+        if (line.contains("Regex(") || line.contains("toRegex(")) return true
+        val lower = matchedToken.lowercase()
+        return listOf("secrettoken", "faketoken", "dummytoken", "testtoken", "example", "placeholder")
+            .any { lower.contains(it) }
+    }
 
     private fun hasForbiddenSaveToolsDirectory(relativePath: String): Boolean {
         val segments = relativePath.replace('\\', '/').split('/').filter { it.isNotEmpty() }
@@ -135,9 +238,10 @@ class KeyLeakSafetyTest {
                     violations += "Referência externa dentro do repositório: $rel"
                 }
                 val ext = file.extension.lowercase()
-                val shouldScanText = ext in setOf("kt", "java", "c", "h", "cpp", "xml", "json", "txt", "cfg", "conf", "ini", "md", "gradle", "kts", "pro") &&
+                val shouldScanText = ext in setOf("kt", "java", "c", "h", "cpp", "xml", "json", "txt", "cfg", "conf", "ini", "md", "gradle", "kts", "pro", "properties", "yml", "yaml") &&
                     file.length() <= 2 * 1024 * 1024 &&
-                    file.name != "KeyLeakSafetyTest.kt"
+                    file.name != "KeyLeakSafetyTest.kt" &&
+                    file.name != "DebugReleaseAuditTest.kt"
                 if (shouldScanText) {
                     val content = runCatching { file.readText() }.getOrDefault("")
                     if (rel.startsWith("cdk-") && "/src/main/" in rel &&
@@ -151,8 +255,33 @@ class KeyLeakSafetyTest {
                     if (hexAssignmentRegex.containsMatchIn(content)) {
                         violations += "Dump hexadecimal de chave detectado em: $rel"
                     }
+                    val isTestSource = "/src/test/" in rel || "/src/androidTest/" in rel || "/src/testWithSaveTools/" in rel
+                    if (!isTestSource) {
+                        if (productionGithubTokenCandidateRegex.containsMatchIn(content)) {
+                            violations += "Token do GitHub detectado em arquivo não-teste: $rel"
+                        }
+                    } else {
+                        for (line in content.lineSequence()) {
+                            for (match in githubTokenRegex.findAll(line)) {
+                                if (!isBenignTestFakeTokenMatch(line, match.value)) {
+                                    violations += "Possível token real do GitHub detectado em teste: $rel"
+                                }
+                            }
+                        }
+                    }
                 }
             }
+
+        val releaseApkDir = root.resolve("app/build/outputs/apk/release")
+        if (releaseApkDir.isDirectory) {
+            releaseApkDir.walkTopDown()
+                .filter { it.isFile && it.extension.equals("apk", ignoreCase = true) }
+                .forEach { apk ->
+                    for (entryName in GithubTokenDetector.findEntriesWithTokensInZip(apk)) {
+                        violations += "Token do GitHub vazado no APK release: ${apk.name}!$entryName"
+                    }
+                }
+        }
 
         assertTrue("Violações de vazamento de chaves:\n" + violations.joinToString("\n"), violations.isEmpty())
     }
@@ -206,5 +335,77 @@ class KeyLeakSafetyTest {
         assertFalse(hexAssignmentRegex.containsMatchIn("pfd_entry_pad = 1234"))
         assertFalse(hexAssignmentRegex.containsMatchIn("authentication_id = 01020304"))
         assertFalse(hexAssignmentRegex.containsMatchIn("secure_file_id = short"))
+
+        val syntheticGhp = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        val syntheticFineGrained = "github_pat" + "_" + "11ABCDEF0_xYz9876543210AbCdEfGhIjKlMnOpQrStUvWxYz"
+        val syntheticGho = "gho" + "_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+        val syntheticGhs = "ghs" + "_" + "Q2w3E4r5T6y7U8i9O0p1A2s3D4f5G6h7J8k9"
+        val syntheticGhu = "ghu" + "_" + "M1n2B3v4C5x6Z7a8S9d0F1g2H3j4K5l6P7o8"
+        val syntheticGhr = "ghr" + "_" + "R9t8Y7u6I5o4P3a2S1d0F9g8H7j6K5l4Z3x2"
+        val allSyntheticTokens = listOf(
+            syntheticGhp,
+            syntheticFineGrained,
+            syntheticGho,
+            syntheticGhs,
+            syntheticGhu,
+            syntheticGhr,
+        )
+        assertTrue(githubTokenRegex.containsMatchIn("Authorization: Bearer $syntheticGhp"))
+        assertTrue(githubTokenRegex.containsMatchIn("token=$syntheticFineGrained"))
+        for (token in allSyntheticTokens) {
+            assertTrue("Detector textual deve capturar $token", GithubTokenDetector.containsTokenInText(token))
+            assertTrue("Detector de candidato deve capturar $token", productionGithubTokenCandidateRegex.containsMatchIn(token))
+
+            // Vetores binários em ASCII/UTF-8, UTF-16LE e UTF-16BE (alinhamento par, ímpar e cruzando fronteira de chunk).
+            val utf8Payload = ByteArray(120) { 0x00 } + token.toByteArray(StandardCharsets.UTF_8) + ByteArray(32) { 0x00 }
+            val utf16LeEven = ByteArray(120) { 0x00 } + token.toByteArray(StandardCharsets.UTF_16LE) + ByteArray(32) { 0x00 }
+            val utf16LeOdd = ByteArray(121) { 0x7F } + token.toByteArray(StandardCharsets.UTF_16LE) + ByteArray(31) { 0x00 }
+            val utf16BeEven = ByteArray(120) { 0x00 } + token.toByteArray(StandardCharsets.UTF_16BE) + ByteArray(32) { 0x00 }
+            val utf16BeOdd = ByteArray(121) { 0x7F } + token.toByteArray(StandardCharsets.UTF_16BE) + ByteArray(31) { 0x00 }
+
+            assertTrue(GithubTokenDetector.containsTokenInBinary(utf8Payload))
+            assertTrue(GithubTokenDetector.containsTokenInBinary(utf16LeEven))
+            assertTrue(GithubTokenDetector.containsTokenInBinary(utf16LeOdd))
+            assertTrue(GithubTokenDetector.containsTokenInBinary(utf16BeEven))
+            assertTrue(GithubTokenDetector.containsTokenInBinary(utf16BeOdd))
+            assertTrue(
+                "Deve detectar token UTF-16LE dividido entre chunks",
+                GithubTokenDetector.containsTokenInStream(ByteArrayInputStream(utf16LeOdd), chunkSize = 140),
+            )
+            assertTrue(
+                "Deve detectar token UTF-16BE dividido entre chunks",
+                GithubTokenDetector.containsTokenInStream(ByteArrayInputStream(utf16BeOdd), chunkSize = 140),
+            )
+        }
+
+        val syntheticApk = File(tmp.root, "synthetic-leak-check.apk")
+        ZipOutputStream(syntheticApk.outputStream()).use { zip ->
+            fun addEntry(name: String, data: ByteArray) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(data)
+                zip.closeEntry()
+            }
+            addEntry("classes.dex", ("header:" + syntheticGhu + ":end").toByteArray(StandardCharsets.UTF_8))
+            addEntry("resources.arsc", byteArrayOf(0x02, 0x00, 0x11) + syntheticGhr.toByteArray(StandardCharsets.UTF_16LE))
+            addEntry("assets/table.bin", byteArrayOf(0x55) + syntheticFineGrained.toByteArray(StandardCharsets.UTF_16BE))
+            addEntry("assets/clean.bin", "nenhum-segredo-aqui".toByteArray(StandardCharsets.UTF_16LE))
+        }
+        assertEquals(
+            listOf("classes.dex", "resources.arsc", "assets/table.bin"),
+            GithubTokenDetector.findEntriesWithTokensInZip(syntheticApk),
+        )
+
+        assertFalse(productionGithubTokenCandidateRegex.containsMatchIn("""coreLower.startsWith("ghp_")"""))
+        assertFalse(productionGithubTokenCandidateRegex.containsMatchIn("""coreLower.startsWith("ghu_")"""))
+        assertFalse(productionGithubTokenCandidateRegex.containsMatchIn("""coreLower.startsWith("ghr_")"""))
+        assertFalse(productionGithubTokenCandidateRegex.containsMatchIn("""coreLower.startsWith("github_pat_")"""))
+        val benignFakeToken = "ghp_" + "secretToken12345678901234567890"
+        assertTrue(
+            isBenignTestFakeTokenMatch(
+                """"Bearer $benignFakeToken"""",
+                benignFakeToken,
+            ),
+        )
+        assertFalse(isBenignTestFakeTokenMatch("val leaked = \"$syntheticGhp\"", syntheticGhp))
     }
 }

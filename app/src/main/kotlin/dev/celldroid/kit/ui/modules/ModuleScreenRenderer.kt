@@ -1,6 +1,7 @@
 package dev.celldroid.kit.ui.modules
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -16,17 +17,25 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -34,7 +43,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.ToggleButtonDefaults
 import androidx.compose.material3.TonalToggleButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -51,6 +62,12 @@ import dev.celldroid.api.UiBanner
 import dev.celldroid.api.UiChipOption
 import dev.celldroid.api.UiNode
 import dev.celldroid.kit.R
+import dev.celldroid.kit.ui.components.ActiveInputSource
+import dev.celldroid.kit.ui.components.FileOrUrlInput
+import dev.celldroid.kit.ui.components.FileOrUrlSourceInput
+import dev.celldroid.kit.ui.components.isLocalFileReference
+import dev.celldroid.kit.ui.components.rememberResolvedLocalFileDisplayName
+import dev.celldroid.kit.ui.components.sanitizeInlineLocalUris
 import dev.celldroid.kit.ui.theme.ExpressiveIconContainer
 import dev.celldroid.kit.ui.theme.ExpressiveWavyProgress
 import dev.celldroid.kit.ui.theme.MdSpacing
@@ -62,6 +79,71 @@ import dev.celldroid.kit.ui.theme.expressiveItemModifier
 import dev.celldroid.kit.ui.theme.rememberReducedMotion
 import java.util.Locale
 
+internal class FileOrUrlInputSessionStore {
+    private data class SessionEntry(
+        val input: FileOrUrlInput,
+        val lastSyncedModuleValue: String,
+    )
+
+    private val entries = mutableStateMapOf<String, SessionEntry>()
+
+    fun readResolved(nodeId: String, moduleValue: String): FileOrUrlInput {
+        val current = entries[nodeId] ?: return FileOrUrlInput().withExternalValue(moduleValue)
+        if (moduleValue != current.lastSyncedModuleValue && moduleValue != current.input.effectiveValue) {
+            return current.input.withExternalValue(moduleValue)
+        }
+        return current.input
+    }
+
+    fun syncFromModule(nodeId: String, moduleValue: String): FileOrUrlInput {
+        val current = entries[nodeId]
+        if (current == null) {
+            val initial = FileOrUrlInput().withExternalValue(moduleValue)
+            entries[nodeId] = SessionEntry(initial, moduleValue)
+            return initial
+        }
+        if (moduleValue != current.lastSyncedModuleValue) {
+            val nextInput = if (moduleValue != current.input.effectiveValue) {
+                current.input.withExternalValue(moduleValue)
+            } else {
+                current.input
+            }
+            entries[nodeId] = SessionEntry(nextInput, moduleValue)
+            return nextInput
+        }
+        return current.input
+    }
+
+    fun onUrlEdited(nodeId: String, moduleValue: String, nextUrl: String): FileOrUrlInput {
+        val next = readResolved(nodeId, moduleValue).onUrlEdited(nextUrl)
+        entries[nodeId] = SessionEntry(next, next.effectiveValue)
+        return next
+    }
+
+    fun onLocalFileRemoved(nodeId: String, moduleValue: String): FileOrUrlInput {
+        val next = readResolved(nodeId, moduleValue).onLocalFileRemoved()
+        entries[nodeId] = SessionEntry(next, next.effectiveValue)
+        return next
+    }
+
+    fun onActiveSourceSelected(
+        nodeId: String,
+        moduleValue: String,
+        source: ActiveInputSource,
+    ): FileOrUrlInput {
+        val next = readResolved(nodeId, moduleValue).onActiveSourceSelected(source)
+        entries[nodeId] = SessionEntry(next, next.effectiveValue)
+        return next
+    }
+
+    fun cacheResolvedDisplayName(nodeId: String, localRef: String, displayName: String) {
+        val current = entries[nodeId] ?: return
+        if (current.input.localRef == localRef && current.input.localDisplayName != displayName) {
+            entries[nodeId] = current.copy(input = current.input.copy(localDisplayName = displayName))
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun ModuleScreenRenderer(
@@ -71,6 +153,7 @@ fun ModuleScreenRenderer(
 ) {
     val reducedMotion = rememberReducedMotion()
     val motionScheme = MaterialTheme.motionScheme
+    val fileOrUrlSessionStore = remember { FileOrUrlInputSessionStore() }
 
     LazyColumn(
         modifier = modifier.fillMaxSize().navigationBarsPadding().imePadding(),
@@ -128,12 +211,15 @@ fun ModuleScreenRenderer(
             items = spec.nodes,
             key = { index, node -> nodeStableKey(index, node) },
             contentType = { _, node -> node::class.simpleName ?: "ui_node" },
-        ) { _, node ->
+        ) { index, node ->
             val edgeToEdgeChipRow = node is UiNode.ChipSelectorRow && !node.multiSelect && node.options.size >= 4
             ModuleUiNodeContent(
                 node = node,
                 onAction = onAction,
                 edgeToEdgeChips = edgeToEdgeChipRow,
+                nextSibling = spec.nodes.getOrNull(index + 1),
+                primaryActions = spec.primaryActions,
+                fileOrUrlSessionStore = fileOrUrlSessionStore,
                 modifier = if (edgeToEdgeChipRow) {
                     expressiveItemModifier()
                 } else {
@@ -191,8 +277,12 @@ private fun ModuleStatusStrip(
                 if (isBusy) {
                     ContainedLoadingIndicator(modifier = Modifier.size(28.dp))
                 }
+                val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
+                val cleanStatusText = statusMessage?.takeIf { it.isNotBlank() }
+                    ?.let { sanitizeInlineLocalUris(it, fallbackFileLabel) }
+                    ?: stringResource(R.string.module_processing)
                 Text(
-                    text = statusMessage?.takeIf { it.isNotBlank() } ?: stringResource(R.string.module_processing),
+                    text = cleanStatusText,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (isBusy) {
                         MaterialTheme.colorScheme.onPrimaryContainer
@@ -243,16 +333,17 @@ private fun ModuleBannerCard(
                     containerSize = 40.dp,
                     iconSize = 20.dp,
                 )
+                val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = banner.title,
+                        text = sanitizeInlineLocalUris(banner.title, fallbackFileLabel),
                         style = MaterialTheme.typography.titleMedium,
                         color = palette.onContainerColor,
                     )
                     if (banner.body.isNotBlank()) {
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            text = banner.body,
+                            text = sanitizeInlineLocalUris(banner.body, fallbackFileLabel),
                             style = MaterialTheme.typography.bodyMedium,
                             color = palette.onContainerColor.copy(alpha = 0.92f),
                         )
@@ -304,6 +395,9 @@ internal fun ModuleUiNodeContent(
     onAction: (String, Map<String, String>) -> Unit,
     modifier: Modifier = Modifier,
     edgeToEdgeChips: Boolean = false,
+    nextSibling: UiNode? = null,
+    primaryActions: List<UiAction> = emptyList(),
+    fileOrUrlSessionStore: FileOrUrlInputSessionStore? = null,
 ) {
     when (node) {
         is UiNode.SectionHeader -> {
@@ -348,10 +442,13 @@ internal fun ModuleUiNodeContent(
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
-                    node.children.forEach { child ->
+                    node.children.forEachIndexed { childIndex, child ->
                         ModuleUiNodeContent(
                             node = child,
                             onAction = onAction,
+                            nextSibling = node.children.getOrNull(childIndex + 1),
+                            primaryActions = primaryActions,
+                            fileOrUrlSessionStore = fileOrUrlSessionStore,
                         )
                     }
                 }
@@ -359,6 +456,8 @@ internal fun ModuleUiNodeContent(
         }
 
         is UiNode.TextBlock -> {
+            val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
+            val displayText = sanitizeInlineLocalUris(node.text, fallbackFileLabel)
             val baseStyle = when (node.style.lowercase(Locale.ROOT)) {
                 "headline" -> MaterialTheme.typography.headlineSmall
                 "title" -> MaterialTheme.typography.titleMedium
@@ -378,14 +477,14 @@ internal fun ModuleUiNodeContent(
                     modifier = modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = node.text,
+                        text = displayText,
                         style = textStyle,
                         modifier = Modifier.padding(MdSpacing.sm),
                     )
                 }
             } else {
                 Text(
-                    text = node.text,
+                    text = displayText,
                     style = textStyle,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = modifier.fillMaxWidth(),
@@ -395,6 +494,8 @@ internal fun ModuleUiNodeContent(
 
         is UiNode.MetricRow -> {
             val palette = rememberSeverityPalette(node.severity)
+            val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
+            val displayValue = sanitizeInlineLocalUris(node.value, fallbackFileLabel)
             Surface(
                 shape = PkgStudioShapes.medium,
                 color = MaterialTheme.colorScheme.surfaceContainer,
@@ -415,7 +516,7 @@ internal fun ModuleUiNodeContent(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    val stackMetric = node.value.length > 24 || "://" in node.value || "/" in node.value
+                    val stackMetric = displayValue.length > 24 || "://" in displayValue || "/" in displayValue
                     if (stackMetric) {
                         Column(
                             modifier = Modifier.weight(1f),
@@ -427,9 +528,9 @@ internal fun ModuleUiNodeContent(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                             Text(
-                                text = node.value,
+                                text = displayValue,
                                 style = MaterialTheme.typography.labelLarge,
-                                fontFamily = if ("://" in node.value) FontFamily.Monospace else null,
+                                fontFamily = if ("://" in displayValue) FontFamily.Monospace else null,
                                 color = palette.accentColor,
                             )
                         }
@@ -441,7 +542,7 @@ internal fun ModuleUiNodeContent(
                             modifier = Modifier.weight(1f),
                         )
                         Text(
-                            text = node.value,
+                            text = displayValue,
                             style = MaterialTheme.typography.labelLarge,
                             color = palette.accentColor,
                         )
@@ -523,32 +624,226 @@ internal fun ModuleUiNodeContent(
         }
 
         is UiNode.TextFieldRow -> {
-            var localValue by remember(node.id, node.value) { mutableStateOf(node.value) }
-            val hasError = !node.errorText.isNullOrBlank()
-            OutlinedTextField(
-                value = localValue,
-                onValueChange = { next ->
-                    localValue = next
-                    onAction(
-                        node.actionId,
-                        mapOf(
-                            "id" to node.id,
-                            "value" to next,
-                        ),
-                    )
-                },
-                enabled = node.enabled,
-                singleLine = node.singleLine,
-                isError = hasError,
-                label = { Text(node.label) },
-                placeholder = node.placeholder?.takeIf { it.isNotBlank() }?.let { ph -> { Text(ph) } },
-                supportingText = if (hasError) {
-                    { Text(node.errorText.orEmpty(), color = MaterialTheme.colorScheme.error) }
+            val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
+            val pairedPickAction = remember(node.id, nextSibling, primaryActions) {
+                findPairedPickAction(node, nextSibling, primaryActions)
+            }
+            val localSessionStore = fileOrUrlSessionStore ?: remember { FileOrUrlInputSessionStore() }
+            val currentSessionInput = localSessionStore.readResolved(node.id, node.value)
+            val combinedUrlAndFile = remember(
+                node.id,
+                node.actionId,
+                node.label,
+                node.placeholder,
+                node.value,
+                pairedPickAction,
+                currentSessionInput.localRef,
+                currentSessionInput.url,
+            ) {
+                isCombinedUrlAndFileField(node, pairedPickAction) ||
+                    !currentSessionInput.localRef.isNullOrBlank() && currentSessionInput.url.isNotBlank()
+            }
+            val sanitizedPlaceholder = node.placeholder?.takeIf { it.isNotBlank() }
+                ?.let { sanitizeInlineLocalUris(it, fallbackFileLabel) }
+            val sanitizedError = node.errorText?.takeIf { it.isNotBlank() }
+                ?.let { sanitizeInlineLocalUris(it, fallbackFileLabel) }
+
+            if (combinedUrlAndFile) {
+                SideEffect {
+                    localSessionStore.syncFromModule(node.id, node.value)
+                }
+                val resolvedLocalLabel = if (!currentSessionInput.localRef.isNullOrBlank()) {
+                    rememberResolvedLocalFileDisplayName(
+                        raw = currentSessionInput.localRef,
+                        explicitDisplayName = currentSessionInput.localDisplayName,
+                        fallback = fallbackFileLabel,
+                    ).also { resolved ->
+                        val ref = currentSessionInput.localRef
+                        if (resolved.isNotBlank() && resolved != fallbackFileLabel) {
+                            SideEffect {
+                                localSessionStore.cacheResolvedDisplayName(node.id, ref, resolved)
+                            }
+                        }
+                    }
                 } else {
-                    null
-                },
-                modifier = modifier.fillMaxWidth(),
-            )
+                    currentSessionInput.localDisplayName
+                }
+                FileOrUrlSourceInput(
+                    urlValue = currentSessionInput.url,
+                    onUrlValueChange = { nextUrl ->
+                        val next = localSessionStore.onUrlEdited(node.id, node.value, nextUrl)
+                        onAction(
+                            node.actionId,
+                            mapOf(
+                                "id" to node.id,
+                                "value" to next.effectiveValue,
+                                "activeSource" to next.activeSource.name,
+                            ),
+                        )
+                    },
+                    urlLabel = node.label,
+                    urlPlaceholder = sanitizedPlaceholder,
+                    selectedFileLabelOrUri = currentSessionInput.localRef,
+                    selectedFileDisplayName = resolvedLocalLabel,
+                    showReplaceButton = pairedPickAction != null,
+                    pickFileEnabled = pairedPickAction?.enabled == true,
+                    onPickOrReplaceFile = {
+                        pairedPickAction?.takeIf { it.enabled }?.let { act -> onAction(act.id, act.payload) }
+                    },
+                    onRemoveFile = {
+                        val next = localSessionStore.onLocalFileRemoved(node.id, node.value)
+                        onAction(
+                            node.actionId,
+                            mapOf(
+                                "id" to node.id,
+                                "value" to next.effectiveValue,
+                                "activeSource" to next.activeSource.name,
+                            ),
+                        )
+                    },
+                    activeSource = currentSessionInput.activeSource,
+                    onSelectActiveSource = { src ->
+                        val next = localSessionStore.onActiveSourceSelected(node.id, node.value, src)
+                        onAction(
+                            node.actionId,
+                            mapOf(
+                                "id" to node.id,
+                                "value" to next.effectiveValue,
+                                "activeSource" to next.activeSource.name,
+                            ),
+                        )
+                    },
+                    enabled = node.enabled,
+                    urlErrorText = sanitizedError,
+                    modifier = modifier,
+                )
+            } else if (isLocalFileReference(node.value)) {
+                val resolvedName = rememberResolvedLocalFileDisplayName(
+                    raw = node.value,
+                    fallback = fallbackFileLabel,
+                )
+                val scheme = MaterialTheme.colorScheme
+                Column(
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .expressiveContentSize(),
+                    verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                ) {
+                    if (node.label.isNotBlank()) {
+                        Text(
+                            text = node.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = scheme.onSurfaceVariant,
+                        )
+                    }
+                    Surface(
+                        shape = PkgStudioShapes.medium,
+                        color = scheme.surfaceContainer,
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (sanitizedError != null) scheme.error else scheme.outlineVariant.copy(alpha = 0.55f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(MdSpacing.sm),
+                            verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                                Text(
+                                    text = resolvedName,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = scheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                            if (node.enabled) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(MdSpacing.sm),
+                                    verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
+                                ) {
+                                    if (pairedPickAction != null) {
+                                        FilledTonalButton(
+                                            onClick = { onAction(pairedPickAction.id, pairedPickAction.payload) },
+                                            enabled = pairedPickAction.enabled,
+                                            shapes = ButtonDefaults.shapes(),
+                                        ) {
+                                            Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(MdSpacing.xs))
+                                            Text(stringResource(R.string.file_source_replace))
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onAction(
+                                                node.actionId,
+                                                mapOf(
+                                                    "id" to node.id,
+                                                    "value" to "",
+                                                ),
+                                            )
+                                        },
+                                        shapes = ButtonDefaults.shapes(),
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
+                                    ) {
+                                        Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(MdSpacing.xs))
+                                        Text(stringResource(R.string.file_source_remove))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (sanitizedError != null) {
+                        Text(
+                            text = sanitizedError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = scheme.error,
+                        )
+                    }
+                }
+            } else {
+                val effectiveNodeValue = sanitizeInlineLocalUris(node.value, fallbackFileLabel)
+                var localValue by remember(node.id, effectiveNodeValue) { mutableStateOf(effectiveNodeValue) }
+                val hasError = sanitizedError != null
+                OutlinedTextField(
+                    value = localValue,
+                    onValueChange = { next ->
+                        localValue = next
+                        onAction(
+                            node.actionId,
+                            mapOf(
+                                "id" to node.id,
+                                "value" to next,
+                            ),
+                        )
+                    },
+                    enabled = node.enabled,
+                    singleLine = node.singleLine,
+                    isError = hasError,
+                    label = { Text(node.label) },
+                    placeholder = sanitizedPlaceholder?.let { ph -> { Text(ph) } },
+                    supportingText = if (hasError) {
+                        { Text(sanitizedError.orEmpty(), color = MaterialTheme.colorScheme.error) }
+                    } else {
+                        null
+                    },
+                    modifier = modifier.fillMaxWidth(),
+                )
+            }
         }
 
         is UiNode.ChipSelectorRow -> {
@@ -678,8 +973,9 @@ internal fun ModuleUiNodeContent(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     if (!node.detail.isNullOrBlank()) {
+                        val fallbackFileLabel = stringResource(R.string.file_source_selected_fallback)
                         Text(
-                            text = node.detail.orEmpty(),
+                            text = sanitizeInlineLocalUris(node.detail.orEmpty(), fallbackFileLabel),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -775,4 +1071,46 @@ internal fun ModuleUiNodeContent(
             )
         }
     }
+}
+
+private fun findPairedPickAction(
+    field: UiNode.TextFieldRow,
+    nextSibling: UiNode?,
+    primaryActions: List<UiAction>,
+): UiAction? {
+    val siblingActions = (nextSibling as? UiNode.ActionButtonRow)?.actions.orEmpty()
+    siblingActions.firstOrNull { act ->
+        act.id.contains("pick", ignoreCase = true) ||
+            act.iconName.equals("folder_open", ignoreCase = true) ||
+            act.iconName.equals("attach_file", ignoreCase = true)
+    }?.let { return it }
+
+    val prefix = field.id.substringBefore('.', missingDelimiterValue = "").lowercase(Locale.ROOT)
+    if (prefix.isNotEmpty()) {
+        primaryActions.firstOrNull { act ->
+            act.id.lowercase(Locale.ROOT).startsWith("$prefix.") &&
+                (act.id.contains("pick", ignoreCase = true) || act.iconName.equals("folder_open", ignoreCase = true))
+        }?.let { return it }
+    }
+    return null
+}
+
+private fun isCombinedUrlAndFileField(
+    field: UiNode.TextFieldRow,
+    pairedPickAction: UiAction?,
+): Boolean {
+    val combinedMeta = "${field.id} ${field.actionId} ${field.label} ${field.placeholder.orEmpty()}".lowercase(Locale.ROOT)
+    val mentionsUrl = "url" in combinedMeta || "http://" in combinedMeta || "https://" in combinedMeta || "https " in combinedMeta
+    if (!mentionsUrl) return false
+    val mentionsFileOrSource = pairedPickAction != null ||
+        isLocalFileReference(field.value) ||
+        "source" in combinedMeta ||
+        "path" in combinedMeta ||
+        "file" in combinedMeta ||
+        "caminho" in combinedMeta ||
+        "arquivo" in combinedMeta ||
+        "lista" in combinedMeta ||
+        "ruta" in combinedMeta ||
+        "archivo" in combinedMeta
+    return mentionsFileOrSource
 }

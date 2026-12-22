@@ -1,6 +1,6 @@
 {
   "module.name": "Editor de temas",
-  "module.description": "Crea, inspecciona, edita recursos y exporta temas P3T y paquetes instaladores.",
+  "module.description": "Crea, inspecciona, edita recursos y exporta temas P3T de PS3 y paquetes instaladores.",
   "tab.project": "Proyecto",
   "tab.assets": "Recursos",
   "tab.studio": "Imagen",

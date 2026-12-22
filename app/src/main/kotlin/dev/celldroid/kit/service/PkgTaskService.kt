@@ -202,11 +202,18 @@ class PkgTaskService : Service() {
 
     private fun buildNotification(task: PkgTaskUi?, metrics: ActiveTaskMetrics?): Notification {
         val localized = CellDroidLocale.wrapContext(this)
+        val publicNotification = CompactNotificationManager.buildPublicLockscreenNotification(
+            context = this,
+            channelId = CHANNEL_ID,
+            silent = true,
+        )
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_celldroidkit)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(contentPendingIntent)
@@ -225,7 +232,8 @@ class PkgTaskService : Service() {
             task.totalBytes > 0L -> (task.progressFraction * 100f).toInt().coerceIn(0, 100)
             else -> 0
         }
-        val fileName = task.detail.takeIf { it.isNotBlank() }
+        val fileName = sanitizeLeafItemName(task.detail).takeIf { it.isNotBlank() }
+        val currentItemName = metrics?.currentItem?.let(::sanitizeLeafItemName)?.takeIf { it.isNotBlank() }
         val speed = if (task.speedMbPerSec > 0.05f) {
             String.format(Locale.ROOT, "%.1f MB/s", task.speedMbPerSec)
         } else {
@@ -236,7 +244,7 @@ class PkgTaskService : Service() {
         val itemCount = metrics?.takeIf { it.totalItems > 0 }?.let { "${it.itemsProcessed}/${it.totalItems}" }
         val compactSummary = when {
             itemProgress != null -> listOfNotNull(fileName, "$percent%", itemCount).joinToString(" · ")
-            indeterminate -> listOfNotNull(fileName, stageText, metrics?.currentItem?.takeIf { it.isNotBlank() }).joinToString(" · ")
+            indeterminate -> listOfNotNull(fileName, stageText, currentItemName).joinToString(" · ")
             else -> listOfNotNull(fileName, "$percent%", speed, eta).joinToString(" · ")
         }
         val expandedLines = buildList {
@@ -251,11 +259,11 @@ class PkgTaskService : Service() {
         }.joinToString("\n")
 
         return builder
-            .setContentTitle(task.title)
+            .setContentTitle(sanitizeTaskNotificationText(task.title).ifBlank { localized.getString(R.string.app_name) })
             .setContentText(compactSummary.ifBlank { stageText })
             .setSubText(if (!indeterminate) "$percent%" else null)
             .setStyle(NotificationCompat.BigTextStyle().bigText(expandedLines.ifBlank { compactSummary }))
-            .setProgress(100, percent, indeterminate)
+            .setProgress(if (indeterminate) 0 else 100, if (indeterminate) 0 else percent, indeterminate)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 localized.getString(R.string.action_cancel),
@@ -295,8 +303,19 @@ class PkgTaskService : Service() {
             task: PkgTaskUi,
             silent: Boolean,
             enabled: Boolean,
+            suppressSystemNotification: Boolean = false,
         ) {
-            if (!enabled) return
+            if (task.state == PkgTaskState.RUNNING) return
+            val nm = runCatching {
+                context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            }.getOrNull()
+            // Sempre remove a notificação de progresso antes de qualquer resultado final.
+            runCatching { nm?.cancel(NOTIFICATION_ID) }
+
+            // Cancelamento voluntário pelo usuário não gera nova notificação de conclusão/cancelamento.
+            if (task.state == PkgTaskState.CANCELLED) return
+            if (suppressSystemNotification || !enabled || nm == null) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && !nm.areNotificationsEnabled()) return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 val granted = ContextCompat.checkSelfPermission(
                     context,
@@ -306,7 +325,6 @@ class PkgTaskService : Service() {
             }
             runCatching {
                 val localized = CellDroidLocale.wrapContext(context)
-                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
                 CompactNotificationManager(context).ensureChannels()
                 val channelId = if (silent) {
                     CompactNotificationManager.CHANNEL_ALERTS_SILENT
@@ -316,30 +334,195 @@ class PkgTaskService : Service() {
                 val statusTitle = when (task.state) {
                     PkgTaskState.COMPLETED -> localized.getString(R.string.notif_task_done_title)
                     PkgTaskState.FAILED -> localized.getString(R.string.notif_task_failed_title)
-                    PkgTaskState.CANCELLED -> localized.getString(R.string.notif_task_cancelled_title)
-                    PkgTaskState.RUNNING -> return
+                    PkgTaskState.CANCELLED, PkgTaskState.RUNNING -> return
                 }
-                val title = if (task.title.isNotBlank()) "$statusTitle · ${task.title}" else statusTitle
+                val cleanTaskTitle = sanitizeTaskNotificationText(task.title)
+                val title = if (cleanTaskTitle.isNotBlank()) "$statusTitle · $cleanTaskTitle" else statusTitle
                 val durationPart = formatDurationCompact(task.durationMillis)
                 val sizePart = task.totalBytes.takeIf { it > 0L }?.let(::formatByteSize)
+                val cleanDetail = when (task.state) {
+                    PkgTaskState.FAILED -> sanitizeTaskNotificationText(task.detail)
+                    else -> sanitizeLeafItemName(task.detail)
+                }
                 val body = listOfNotNull(
-                    task.detail.takeIf { it.isNotBlank() },
+                    cleanDetail.takeIf { it.isNotBlank() },
                     durationPart,
                     sizePart,
                 ).joinToString(" · ").ifBlank { statusTitle }
-                val notification = NotificationCompat.Builder(context, channelId)
+                val openTasksIntent = buildOpenTasksPendingIntent(context)
+                val builder = NotificationCompat.Builder(context, channelId)
                     .setSmallIcon(R.drawable.ic_stat_celldroidkit)
                     .setContentTitle(title)
                     .setContentText(body)
                     .setStyle(NotificationCompat.BigTextStyle().bigText(body))
                     .setAutoCancel(true)
                     .setOngoing(false)
+                    .setOnlyAlertOnce(true)
                     .setSilent(silent)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(
+                        CompactNotificationManager.buildPublicLockscreenNotification(
+                            context = context,
+                            channelId = channelId,
+                            silent = silent,
+                        ),
+                    )
                     .setPriority(if (silent) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
-                    .setContentIntent(buildOpenTasksPendingIntent(context))
-                    .build()
-                nm.notify(COMPLETION_NOTIFICATION_ID, notification)
+                    .setContentIntent(openTasksIntent)
+                if (task.state == PkgTaskState.FAILED) {
+                    builder.addAction(
+                        0,
+                        localized.getString(R.string.push_open_action),
+                        openTasksIntent,
+                    )
+                }
+                nm.notify(COMPLETION_NOTIFICATION_ID, builder.build())
             }
+        }
+
+        /** Extrai apenas o nome final do item quando [raw] for um caminho ou URI, sem vazar IPs ou tokens. */
+        internal fun sanitizeLeafItemName(raw: String): String {
+            val cleaned = raw.trim().filterNot { it < ' ' || it == '\u007F' }
+            if (cleaned.isEmpty()) return ""
+            if (" · " in cleaned) {
+                return cleaned.split(" · ")
+                    .map(::sanitizeTaskNotificationText)
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · ")
+            }
+            if ("://" in cleaned) {
+                val isContentUri = cleaned.startsWith("content://", ignoreCase = true)
+                val decoded = decodePercentSafeUtf8(cleaned)
+                val withoutQuery = decoded.substringBefore('?').substringBefore('#').trimEnd('/', '\\')
+                val afterSlash = withoutQuery.substringAfterLast('/').substringAfterLast('\\')
+                val leaf = afterSlash.substringAfterLast(':').trim()
+                val isOpaqueContentId = isContentUri && (
+                    leaf.equals("document", ignoreCase = true) ||
+                        leaf.equals("tree", ignoreCase = true) ||
+                        leaf.equals("downloads", ignoreCase = true) ||
+                        ('.' !in leaf && leaf.all { it.isDigit() })
+                    )
+                return if (leaf.isNotEmpty() && !isOpaqueContentId && !looksLikeHostOrIpToken(leaf)) {
+                    sanitizeTaskNotificationText(leaf)
+                } else {
+                    ""
+                }
+            }
+            if ('/' in cleaned || '\\' in cleaned) {
+                val trimmedSlashes = cleaned.trimEnd('/', '\\')
+                val leaf = trimmedSlashes.substringAfterLast('/').substringAfterLast('\\').trim()
+                if (!cleaned.contains(' ') || (cleaned.startsWith('/') && leaf.isNotEmpty() && !leaf.contains(' '))) {
+                    return sanitizeTaskNotificationText(leaf)
+                }
+            }
+            return sanitizeTaskNotificationText(cleaned)
+        }
+
+        private fun decodePercentSafeUtf8(input: String): String {
+            if ('%' !in input) return input
+            val bytes = java.io.ByteArrayOutputStream(input.length)
+            var i = 0
+            while (i < input.length) {
+                val c = input[i]
+                if (c == '%' && i + 2 < input.length) {
+                    val hi = Character.digit(input[i + 1], 16)
+                    val lo = Character.digit(input[i + 2], 16)
+                    if (hi >= 0 && lo >= 0) {
+                        bytes.write((hi shl 4) or lo)
+                        i += 3
+                        continue
+                    }
+                }
+                val utf = c.toString().toByteArray(Charsets.UTF_8)
+                bytes.write(utf, 0, utf.size)
+                i++
+            }
+            return String(bytes.toByteArray(), Charsets.UTF_8)
+        }
+
+        /** Remove caminhos completos, URIs, IPs e tokens de textos exibidos em notificações. */
+        internal fun sanitizeTaskNotificationText(raw: String): String {
+            val cleaned = raw.trim().replace('\n', ' ').replace('\r', ' ').filterNot { it < ' ' || it == '\u007F' }
+            if (cleaned.isEmpty()) return ""
+            val tokens = cleaned.split(' ')
+            val out = ArrayList<String>(tokens.size)
+            var redactNextSecret = false
+            for (token in tokens) {
+                if (token.isEmpty()) continue
+                if (redactNextSecret) {
+                    redactNextSecret = false
+                    continue
+                }
+                val lower = token.lowercase(Locale.ROOT)
+                if (lower == "bearer" || lower == "token" || lower == "token:") {
+                    redactNextSecret = true
+                    continue
+                }
+                val (prefix, core, suffix) = splitSurroundingPunctuation(token)
+                if (core.isEmpty()) {
+                    out += token
+                    continue
+                }
+                val coreLower = core.lowercase(Locale.ROOT)
+                if (coreLower.startsWith("ghp_") ||
+                    coreLower.startsWith("github_pat_") ||
+                    coreLower.startsWith("glpat-") ||
+                    coreLower.startsWith("bearer=") ||
+                    coreLower.startsWith("token=") ||
+                    coreLower.startsWith("pwd=") ||
+                    coreLower.startsWith("password=")
+                ) {
+                    continue
+                }
+                if ("://" in core) {
+                    val leaf = sanitizeLeafItemName(core)
+                    if (leaf.isNotEmpty()) out += "$prefix$leaf$suffix"
+                    continue
+                }
+                if (core.startsWith('/') || (core.count { it == '/' } >= 2 && !core.all { it.isDigit() || it == '/' })) {
+                    val leaf = core.trimEnd('/').substringAfterLast('/')
+                    if (leaf.isNotEmpty() && !looksLikeHostOrIpToken(leaf)) {
+                        out += "$prefix$leaf$suffix"
+                    }
+                    continue
+                }
+                if (looksLikeHostOrIpToken(core)) {
+                    out += "${prefix}PS3$suffix"
+                    continue
+                }
+                out += token
+            }
+            return out.joinToString(" ").trim()
+        }
+
+        private fun splitSurroundingPunctuation(token: String): Triple<String, String, String> {
+            var start = 0
+            var end = token.length
+            while (start < end && token[start] in "([\"'") start++
+            while (end > start && token[end - 1] in ").,;!?\"']") end--
+            return Triple(token.substring(0, start), token.substring(start, end), token.substring(end))
+        }
+
+        private fun looksLikeHostOrIpToken(core: String): Boolean {
+            val hostPart = if (core.startsWith('[')) {
+                core.substringAfter('[').substringBefore(']')
+            } else if (core.count { it == ':' } == 1) {
+                val after = core.substringAfter(':')
+                if (after.isNotEmpty() && after.all { it.isDigit() }) core.substringBefore(':') else core
+            } else {
+                core
+            }
+            if (hostPart.isEmpty()) return false
+            // IPv4 a.b.c.d
+            val parts = hostPart.split('.')
+            if (parts.size == 4 && parts.all { p -> p.length in 1..3 && p.all { it.isDigit() } && (p.toIntOrNull() ?: 999) <= 255 }) {
+                return true
+            }
+            // IPv6 literal (pelo menos dois ':' e apenas dígitos hexadecimais / ':')
+            if (hostPart.count { it == ':' } >= 2 && hostPart.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' }) {
+                return true
+            }
+            return false
         }
 
         internal fun formatDurationCompact(durationMillis: Long): String? {
