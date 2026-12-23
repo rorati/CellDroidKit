@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -91,13 +92,19 @@ import dev.celldroid.kit.service.PkgTaskCoordinator
 import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
+import dev.celldroid.kit.ui.components.StorageBrowserSheet
+import dev.celldroid.kit.ui.components.StoragePickerMode
+import dev.celldroid.kit.ui.screens.settings.openAndReadSingleFileSecurely
 import dev.celldroid.kit.ui.theme.MdSpacing
+import dev.celldroid.save.PortableCryptoKeys
 import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -126,6 +133,8 @@ fun createSaveToolsFeatureEntry(
         controller = controller,
         vault = vault,
         userKeyVault = userKeyVault,
+        storageAccessManager = storageAccessManager,
+        preferencesStore = preferencesStore,
     )
 }
 
@@ -133,6 +142,8 @@ private class BuiltInSaveToolsFeatureEntry(
     private val controller: SaveToolsController,
     private val vault: SaveProfileVault,
     private val userKeyVault: AndroidUserKeyVault,
+    private val storageAccessManager: StorageAccessManager,
+    private val preferencesStore: PkgPreferencesStore,
 ) : SaveToolsFeatureEntry {
     override val isIncluded: Boolean = true
     override val route: String = ROUTE_SAVE_TOOLS
@@ -226,6 +237,8 @@ private class BuiltInSaveToolsFeatureEntry(
         SaveDataKeysSection(
             controller = controller,
             vault = vault,
+            storageAccessManager = storageAccessManager,
+            preferencesStore = preferencesStore,
             activeConsole = activeConsole,
             consoleState = consoleState,
             onOpenConsoleConnect = onOpenConsoleConnect,
@@ -246,7 +259,7 @@ private class BuiltInSaveToolsFeatureEntry(
     }
 }
 
-private enum class VaultDocPickTarget {
+internal enum class VaultDocPickTarget {
     GLOBAL_CONF,
     GAMES_CONF,
     GAMEKEYS_TXT,
@@ -259,6 +272,8 @@ private enum class VaultDocPickTarget {
 private fun SaveDataKeysSection(
     controller: SaveToolsController,
     vault: SaveProfileVault,
+    storageAccessManager: StorageAccessManager,
+    preferencesStore: PkgPreferencesStore,
     activeConsole: ConsoleProfile?,
     consoleState: ConsoleConnectionState,
     onOpenConsoleConnect: () -> Unit,
@@ -269,11 +284,13 @@ private fun SaveDataKeysSection(
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     val status by vault.statusFlow.collectAsStateWithLifecycle()
+    val preferences by preferencesStore.preferences.collectAsStateWithLifecycle()
     val isConsoleConnected = consoleState is ConsoleConnectionState.Connected && activeConsole != null
 
     var busy by remember { mutableStateOf(false) }
     var docPickTargetName by rememberSaveable { mutableStateOf<String?>(null) }
     var activeSlotName by rememberSaveable { mutableStateOf<String?>(null) }
+    var showInternalVaultPicker by rememberSaveable { mutableStateOf(false) }
 
     var showAddProfileDialog by rememberSaveable { mutableStateOf(false) }
     var profileLabel by rememberSaveable { mutableStateOf("") }
@@ -309,6 +326,14 @@ private fun SaveDataKeysSection(
     var includeRemoteActDat by rememberSaveable { mutableStateOf(false) }
     var selectedActDatUserId8 by rememberSaveable { mutableStateOf<String?>(null) }
 
+    val hasDirectStorageAccess = storageAccessManager.hasAllFilesAccess()
+    LaunchedEffect(showInternalVaultPicker, hasDirectStorageAccess) {
+        if (showInternalVaultPicker && !hasDirectStorageAccess) {
+            showInternalVaultPicker = false
+            docPickTargetName = null
+        }
+    }
+
     LaunchedEffect(
         showRemoteProfilesDialog || showRemoteActDatDialog,
         isConsoleConnected,
@@ -337,52 +362,32 @@ private fun SaveDataKeysSection(
         }
     }
 
-    val openDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        val target = docPickTargetName?.let { runCatching { VaultDocPickTarget.valueOf(it) }.getOrNull() }
-        val slot = activeSlotName?.let { runCatching { SaveKeySlot.valueOf(it) }.getOrNull() }
-        docPickTargetName = null
-        if (uri == null || target == null) return@rememberLauncherForActivityResult
+    fun runVaultDocImport(
+        target: VaultDocPickTarget,
+        slot: SaveKeySlot?,
+        readBytes: (onCheckCancel: () -> Unit) -> ByteArray,
+    ) {
         busy = true
         scope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                runCatching {
-                    val rawBytes = readUriBytesBounded(context, uri, SaveGameConfigParser.MAX_CONFIG_FILE_BYTES)
+            val outcome = try {
+                withContext(Dispatchers.IO) {
+                    val coroutineCtx = currentCoroutineContext()
+                    var rawBytes: ByteArray? = null
                     try {
-                        when (target) {
-                            VaultDocPickTarget.GLOBAL_CONF -> {
-                                val importedSlots = vault.importGlobalConfBytes(rawBytes)
-                                if (importedSlots == 0) {
-                                    R.string.save_keys_global_conf_empty
-                                } else {
-                                    R.string.save_keys_msg_saved
-                                }
-                            }
-                            VaultDocPickTarget.GAMES_CONF -> {
-                                vault.importGamesConfBytes(rawBytes)
-                                R.string.save_keys_msg_saved
-                            }
-                            VaultDocPickTarget.GAMEKEYS_TXT -> {
-                                vault.importGameKeysTxtBytes(rawBytes)
-                                R.string.save_keys_msg_saved
-                            }
-                            VaultDocPickTarget.ACT_DAT -> {
-                                vault.saveActDat(rawBytes)
-                                R.string.save_keys_msg_saved
-                            }
-                            VaultDocPickTarget.SLOT_BINARY -> {
-                                val targetSlot = slot ?: error("Missing slot")
-                                vault.putFormatKey(targetSlot, rawBytes)
-                                R.string.save_keys_msg_saved
-                            }
-                        }
+                        val bytes = readBytes { coroutineCtx.ensureActive() }.also { rawBytes = it }
+                        coroutineCtx.ensureActive()
+                        Result.success(applyVaultDocBytes(vault, target, slot, bytes))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Result.failure(t)
                     } finally {
-                        rawBytes.fill(0)
+                        rawBytes?.fill(0)
                     }
                 }
+            } finally {
+                busy = false
             }
-            busy = false
             outcome.onSuccess { messageResId ->
                 showSlotHexDialog = false
                 onShowMessage(context.getString(messageResId))
@@ -390,6 +395,28 @@ private fun SaveDataKeysSection(
                 if (err is CancellationException) throw err
                 onShowMessage(context.getString(R.string.save_keys_msg_invalid))
             }
+        }
+    }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        val target = docPickTargetName?.let { runCatching { VaultDocPickTarget.valueOf(it) }.getOrNull() }
+        val slot = activeSlotName?.let { runCatching { SaveKeySlot.valueOf(it) }.getOrNull() }
+        docPickTargetName = null
+        if (uri == null || target == null) return@rememberLauncherForActivityResult
+        runVaultDocImport(target, slot) { onCheckCancel ->
+            readUriBytesBounded(context, uri, SaveGameConfigParser.MAX_CONFIG_FILE_BYTES, onCheckCancel)
+        }
+    }
+
+    fun launchVaultFilePicker(target: VaultDocPickTarget) {
+        if (busy) return
+        docPickTargetName = target.name
+        if (storageAccessManager.hasAllFilesAccess()) {
+            showInternalVaultPicker = true
+        } else {
+            openDocLauncher.launch(arrayOf("*/*"))
         }
     }
 
@@ -598,10 +625,7 @@ private fun SaveDataKeysSection(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        docPickTargetName = VaultDocPickTarget.GLOBAL_CONF.name
-                        openDocLauncher.launch(arrayOf("*/*"))
-                    },
+                    onClick = { launchVaultFilePicker(VaultDocPickTarget.GLOBAL_CONF) },
                     enabled = !busy,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
@@ -634,6 +658,7 @@ private fun SaveDataKeysSection(
                     val present = slot in status.presentKeySlots
                     FilterChip(
                         selected = present,
+                        enabled = !busy,
                         onClick = {
                             activeSlotName = slot.name
                             slotHexValue = ""
@@ -666,10 +691,7 @@ private fun SaveDataKeysSection(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        docPickTargetName = VaultDocPickTarget.GAMES_CONF.name
-                        openDocLauncher.launch(arrayOf("*/*"))
-                    },
+                    onClick = { launchVaultFilePicker(VaultDocPickTarget.GAMES_CONF) },
                     enabled = !busy,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
@@ -714,10 +736,7 @@ private fun SaveDataKeysSection(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        docPickTargetName = VaultDocPickTarget.GAMEKEYS_TXT.name
-                        openDocLauncher.launch(arrayOf("*/*"))
-                    },
+                    onClick = { launchVaultFilePicker(VaultDocPickTarget.GAMEKEYS_TXT) },
                     enabled = !busy,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
@@ -791,10 +810,7 @@ private fun SaveDataKeysSection(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 FilledTonalButton(
-                    onClick = {
-                        docPickTargetName = VaultDocPickTarget.ACT_DAT.name
-                        openDocLauncher.launch(arrayOf("*/*"))
-                    },
+                    onClick = { launchVaultFilePicker(VaultDocPickTarget.ACT_DAT) },
                     enabled = !busy,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = MdSpacing.minTouchTarget),
@@ -833,13 +849,46 @@ private fun SaveDataKeysSection(
         }
     }
 
+    if (showInternalVaultPicker && storageAccessManager.hasAllFilesAccess()) {
+        StorageBrowserSheet(
+            mode = StoragePickerMode.PICK_FILE,
+            storageAccessManager = storageAccessManager,
+            defaultOutputDir = preferences.defaultOutputDir,
+            onSelectFile = { file ->
+                val target = docPickTargetName?.let { runCatching { VaultDocPickTarget.valueOf(it) }.getOrNull() }
+                val slot = activeSlotName?.let { runCatching { SaveKeySlot.valueOf(it) }.getOrNull() }
+                showInternalVaultPicker = false
+                docPickTargetName = null
+                if (!busy && target != null) {
+                    runVaultDocImport(target, slot) { onCheckCancel ->
+                        readLocalFileBytesBounded(file, SaveGameConfigParser.MAX_CONFIG_FILE_BYTES, onCheckCancel)
+                    }
+                }
+            },
+            onSelectFolder = {
+                showInternalVaultPicker = false
+            },
+            onUseSystemPicker = {
+                showInternalVaultPicker = false
+                openDocLauncher.launch(arrayOf("*/*"))
+            },
+            onDismiss = {
+                showInternalVaultPicker = false
+                docPickTargetName = null
+            },
+            customTitle = stringResource(R.string.save_keys_pick_file_title),
+            customExtensions = null,
+            secureWindow = true,
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Diálogos do Cofre de Saves
     // -------------------------------------------------------------------------
 
     CellDroidAnimatedDialog(
         visible = showAddProfileDialog,
-        onDismissRequest = { showAddProfileDialog = false },
+        onDismissRequest = { if (!busy) showAddProfileDialog = false },
         title = { Text(stringResource(R.string.save_keys_profile_add)) },
         text = {
             Column(
@@ -895,21 +944,39 @@ private fun SaveDataKeysSection(
         confirmButton = {
             Button(
                 onClick = {
+                    if (busy) return@Button
+                    val labelSnapshot = profileLabel
+                    val userIdSnapshot = profileUserId
+                    val accountIdSnapshot = profileAccountId.ifBlank { null }
+                    val psidSnapshot = profilePsid.ifBlank { null }
+                    val idpsSnapshot = profileIdps.ifBlank { null }
+                    val fuseIdSnapshot = profileFuseId.ifBlank { null }
+                    busy = true
                     scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching {
-                                val prof = SavedConsoleProfile(
-                                    id = "manual-${UUID.randomUUID().toString().take(8)}",
-                                    label = profileLabel,
-                                    userId8 = profileUserId,
-                                    accountIdHex16 = profileAccountId.ifBlank { null },
-                                    psidHex32 = profilePsid.ifBlank { null },
-                                    idpsHex32 = profileIdps.ifBlank { null },
-                                    fuseIdHex = profileFuseId.ifBlank { null },
-                                    sourceLabel = "Manual",
-                                )
-                                vault.upsertProfile(prof, makeActive = true)
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    val prof = SavedConsoleProfile(
+                                        id = "manual-${UUID.randomUUID().toString().take(8)}",
+                                        label = labelSnapshot,
+                                        userId8 = userIdSnapshot,
+                                        accountIdHex16 = accountIdSnapshot,
+                                        psidHex32 = psidSnapshot,
+                                        idpsHex32 = idpsSnapshot,
+                                        fuseIdHex = fuseIdSnapshot,
+                                        sourceLabel = "Manual",
+                                    )
+                                    coroutineCtx.ensureActive()
+                                    Result.success(vault.upsertProfile(prof, makeActive = true))
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
                             }
+                        } finally {
+                            busy = false
                         }
                         res.onSuccess {
                             profileAccountId = ""
@@ -924,32 +991,58 @@ private fun SaveDataKeysSection(
                         }
                     }
                 },
+                enabled = !busy,
                 shapes = ButtonDefaults.shapes(),
             ) {
                 Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = { showAddProfileDialog = false }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { showAddProfileDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
     )
 
     val selectedSlot = activeSlotName?.let { runCatching { SaveKeySlot.valueOf(it) }.getOrNull() }
+    val isPortableBundleSlot = selectedSlot == SaveKeySlot.PORTABLE_KIRK_BUNDLE
+    val slotMaxChars = if (isPortableBundleSlot) MAX_PORTABLE_BUNDLE_SLOT_CHARS else MAX_HEX_SLOT_CHARS
+    val slotInputTooLong = slotHexValue.length > slotMaxChars
+    val slotHintResId = selectedSlot?.let(::slotHintRes)
     CellDroidAnimatedDialog(
         visible = showSlotHexDialog && selectedSlot != null,
-        onDismissRequest = { showSlotHexDialog = false },
+        onDismissRequest = { if (!busy) showSlotHexDialog = false },
         title = {
             val slotTitle = selectedSlot?.let { slotShortLabel(it) }.orEmpty()
             Text("${stringResource(R.string.save_keys_slot_dialog_title)}: $slotTitle")
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.sm)) {
+                if (slotHintResId != null) {
+                    Text(
+                        text = stringResource(slotHintResId),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                    )
+                }
                 OutlinedTextField(
                     value = slotHexValue,
-                    onValueChange = { slotHexValue = it.take(4096) },
+                    onValueChange = { next ->
+                        slotHexValue = if (next.length <= MAX_SLOT_FIELD_HARD_CAP_CHARS) {
+                            next
+                        } else {
+                            next.take(MAX_SLOT_FIELD_HARD_CAP_CHARS)
+                        }
+                    },
                     label = { Text(stringResource(R.string.save_keys_slot_hex_label)) },
+                    isError = slotInputTooLong,
+                    supportingText = slotLengthSupportingText(slotInputTooLong, slotMaxChars),
+                    minLines = if (isPortableBundleSlot) 3 else 1,
+                    maxLines = if (isPortableBundleSlot) 8 else Int.MAX_VALUE,
                     visualTransformation = if (revealSlotHex) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
                         IconButton(onClick = { revealSlotHex = !revealSlotHex }) {
@@ -963,10 +1056,8 @@ private fun SaveDataKeysSection(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
                     FilledTonalButton(
-                        onClick = {
-                            docPickTargetName = VaultDocPickTarget.SLOT_BINARY.name
-                            openDocLauncher.launch(arrayOf("*/*"))
-                        },
+                        onClick = { launchVaultFilePicker(VaultDocPickTarget.SLOT_BINARY) },
+                        enabled = !busy,
                         shapes = ButtonDefaults.shapes(),
                     ) {
                         Icon(Icons.Rounded.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -976,12 +1067,35 @@ private fun SaveDataKeysSection(
                     if (selectedSlot != null && selectedSlot in status.presentKeySlots) {
                         OutlinedButton(
                             onClick = {
+                                if (busy) return@OutlinedButton
+                                busy = true
                                 scope.launch {
-                                    withContext(Dispatchers.IO) { vault.removeFormatKey(selectedSlot) }
-                                    showSlotHexDialog = false
-                                    onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                                    val res = try {
+                                        withContext(Dispatchers.IO) {
+                                            val coroutineCtx = currentCoroutineContext()
+                                            try {
+                                                coroutineCtx.ensureActive()
+                                                vault.removeFormatKey(selectedSlot)
+                                                Result.success(Unit)
+                                            } catch (ce: CancellationException) {
+                                                throw ce
+                                            } catch (t: Throwable) {
+                                                Result.failure(t)
+                                            }
+                                        }
+                                    } finally {
+                                        busy = false
+                                    }
+                                    res.onSuccess {
+                                        showSlotHexDialog = false
+                                        onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                                    }.onFailure { err ->
+                                        if (err is CancellationException) throw err
+                                        onShowMessage(context.getString(R.string.save_keys_msg_invalid))
+                                    }
                                 }
                             },
+                            enabled = !busy,
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.error),
                             shapes = ButtonDefaults.shapes(),
                         ) {
@@ -994,10 +1108,26 @@ private fun SaveDataKeysSection(
         confirmButton = {
             Button(
                 onClick = {
+                    if (busy) return@Button
                     val slot = selectedSlot ?: return@Button
+                    val inputSnapshot = slotHexValue
+                    busy = true
                     scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching { vault.putFormatKeyHex(slot, slotHexValue) }
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    saveSlotTextInput(vault, slot, inputSnapshot) { coroutineCtx.ensureActive() }
+                                    Result.success(Unit)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
+                            }
+                        } finally {
+                            busy = false
                         }
                         res.onSuccess {
                             slotHexValue = ""
@@ -1009,14 +1139,18 @@ private fun SaveDataKeysSection(
                         }
                     }
                 },
-                enabled = slotHexValue.isNotBlank(),
+                enabled = !busy && slotHexValue.isNotBlank() && !slotInputTooLong,
                 shapes = ButtonDefaults.shapes(),
             ) {
                 Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = { showSlotHexDialog = false }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { showSlotHexDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
@@ -1024,7 +1158,7 @@ private fun SaveDataKeysSection(
 
     CellDroidAnimatedDialog(
         visible = showBatchDialog,
-        onDismissRequest = { showBatchDialog = false },
+        onDismissRequest = { if (!busy) showBatchDialog = false },
         title = { Text(stringResource(R.string.save_keys_batch_dialog_title)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
@@ -1055,10 +1189,26 @@ private fun SaveDataKeysSection(
         confirmButton = {
             Button(
                 onClick = {
+                    if (busy) return@Button
                     val snapshot = batchText
+                    busy = true
                     scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching { importBatchFormatKeys(vault, snapshot) }
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    Result.success(
+                                        importBatchFormatKeys(vault, snapshot) { coroutineCtx.ensureActive() },
+                                    )
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
+                            }
+                        } finally {
+                            busy = false
                         }
                         res.onSuccess { importedCount ->
                             if (importedCount > 0) {
@@ -1074,14 +1224,18 @@ private fun SaveDataKeysSection(
                         }
                     }
                 },
-                enabled = batchText.isNotBlank(),
+                enabled = !busy && batchText.isNotBlank(),
                 shapes = ButtonDefaults.shapes(),
             ) {
                 Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = { showBatchDialog = false }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { showBatchDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
@@ -1089,7 +1243,7 @@ private fun SaveDataKeysSection(
 
     CellDroidAnimatedDialog(
         visible = showTitleKeyDialog,
-        onDismissRequest = { showTitleKeyDialog = false },
+        onDismissRequest = { if (!busy) showTitleKeyDialog = false },
         title = { Text(stringResource(R.string.save_keys_add_title_key)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(MdSpacing.xs)) {
@@ -1113,15 +1267,31 @@ private fun SaveDataKeysSection(
         confirmButton = {
             Button(
                 onClick = {
+                    if (busy) return@Button
+                    val portableSnapshot = isPortableTitleKey
+                    val prefixSnapshot = titlePrefix
+                    val keyHexSnapshot = titleKeyHex32
+                    busy = true
                     scope.launch {
-                        val res = withContext(Dispatchers.IO) {
-                            runCatching {
-                                if (isPortableTitleKey) {
-                                    vault.putPortableGameKeyHex(titlePrefix, titleKeyHex32)
-                                } else {
-                                    vault.putSecureFileIdHex(titlePrefix, titleKeyHex32)
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    if (portableSnapshot) {
+                                        vault.putPortableGameKeyHex(prefixSnapshot, keyHexSnapshot)
+                                    } else {
+                                        vault.putSecureFileIdHex(prefixSnapshot, keyHexSnapshot)
+                                    }
+                                    Result.success(Unit)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
                                 }
                             }
+                        } finally {
+                            busy = false
                         }
                         res.onSuccess {
                             titleKeyHex32 = ""
@@ -1133,14 +1303,18 @@ private fun SaveDataKeysSection(
                         }
                     }
                 },
-                enabled = titlePrefix.isNotBlank() && titleKeyHex32.isNotBlank(),
+                enabled = !busy && titlePrefix.isNotBlank() && titleKeyHex32.isNotBlank(),
                 shapes = ButtonDefaults.shapes(),
             ) {
                 Text(stringResource(R.string.action_save))
             }
         },
         dismissButton = {
-            TextButton(onClick = { showTitleKeyDialog = false }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { showTitleKeyDialog = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
@@ -1148,7 +1322,7 @@ private fun SaveDataKeysSection(
 
     CellDroidAnimatedDialog(
         visible = profileIdPendingDelete != null,
-        onDismissRequest = { profileIdPendingDelete = null },
+        onDismissRequest = { if (!busy) profileIdPendingDelete = null },
         title = { Text(stringResource(R.string.action_remove)) },
         text = {
             val label = status.profiles.firstOrNull { it.id == profileIdPendingDelete }?.label.orEmpty()
@@ -1157,13 +1331,36 @@ private fun SaveDataKeysSection(
         confirmButton = {
             Button(
                 onClick = {
+                    if (busy) return@Button
                     val id = profileIdPendingDelete ?: return@Button
-                    profileIdPendingDelete = null
+                    busy = true
                     scope.launch {
-                        withContext(Dispatchers.IO) { vault.removeProfile(id) }
-                        onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    vault.removeProfile(id)
+                                    Result.success(Unit)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
+                            }
+                        } finally {
+                            busy = false
+                        }
+                        res.onSuccess {
+                            profileIdPendingDelete = null
+                            onShowMessage(context.getString(R.string.save_keys_msg_saved))
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            onShowMessage(context.getString(R.string.save_keys_msg_invalid))
+                        }
                     }
                 },
+                enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = scheme.error, contentColor = scheme.onError),
                 shapes = ButtonDefaults.shapes(),
             ) {
@@ -1171,7 +1368,11 @@ private fun SaveDataKeysSection(
             }
         },
         dismissButton = {
-            TextButton(onClick = { profileIdPendingDelete = null }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { profileIdPendingDelete = null },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
@@ -1179,18 +1380,41 @@ private fun SaveDataKeysSection(
 
     CellDroidAnimatedDialog(
         visible = showClearVaultConfirm,
-        onDismissRequest = { showClearVaultConfirm = false },
+        onDismissRequest = { if (!busy) showClearVaultConfirm = false },
         title = { Text(stringResource(R.string.save_keys_clear_confirm_title)) },
         text = { Text(stringResource(R.string.save_keys_clear_confirm_body)) },
         confirmButton = {
             Button(
                 onClick = {
-                    showClearVaultConfirm = false
+                    if (busy) return@Button
+                    busy = true
                     scope.launch {
-                        withContext(Dispatchers.IO) { vault.clear() }
-                        onShowMessage(context.getString(R.string.save_keys_msg_cleared))
+                        val res = try {
+                            withContext(Dispatchers.IO) {
+                                val coroutineCtx = currentCoroutineContext()
+                                try {
+                                    coroutineCtx.ensureActive()
+                                    vault.clear()
+                                    Result.success(Unit)
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (t: Throwable) {
+                                    Result.failure(t)
+                                }
+                            }
+                        } finally {
+                            busy = false
+                        }
+                        res.onSuccess {
+                            showClearVaultConfirm = false
+                            onShowMessage(context.getString(R.string.save_keys_msg_cleared))
+                        }.onFailure { err ->
+                            if (err is CancellationException) throw err
+                            onShowMessage(context.getString(R.string.save_keys_msg_invalid))
+                        }
                     }
                 },
+                enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = scheme.error, contentColor = scheme.onError),
                 shapes = ButtonDefaults.shapes(),
             ) {
@@ -1198,7 +1422,11 @@ private fun SaveDataKeysSection(
             }
         },
         dismissButton = {
-            TextButton(onClick = { showClearVaultConfirm = false }, shapes = ButtonDefaults.shapes()) {
+            TextButton(
+                onClick = { showClearVaultConfirm = false },
+                enabled = !busy,
+                shapes = ButtonDefaults.shapes(),
+            ) {
                 Text(stringResource(R.string.action_cancel))
             }
         },
@@ -1561,6 +1789,21 @@ private fun ConsoleDisconnectedKeysCallout(
     }
 }
 
+private fun slotLengthSupportingText(
+    tooLong: Boolean,
+    maxChars: Int,
+): (@Composable () -> Unit)? =
+    if (tooLong) {
+        { SlotLengthErrorText(maxChars) }
+    } else {
+        null
+    }
+
+@Composable
+private fun SlotLengthErrorText(maxChars: Int) {
+    Text(stringResource(R.string.save_keys_slot_input_too_long, maxChars))
+}
+
 @Composable
 private fun slotShortLabel(slot: SaveKeySlot): String = when (slot) {
     SaveKeySlot.PFD_SYSCON_MANAGER_16 -> stringResource(R.string.save_slot_pfd_syscon)
@@ -1575,13 +1818,123 @@ private fun slotShortLabel(slot: SaveKeySlot): String = when (slot) {
     SaveKeySlot.PSV_KEY_16 -> stringResource(R.string.save_slot_psv_key)
     SaveKeySlot.PSV_IV_16 -> stringResource(R.string.save_slot_psv_iv)
     SaveKeySlot.PSV_SALT_20 -> stringResource(R.string.save_slot_psv_salt)
+    SaveKeySlot.PSV_PS2_KEY_16 -> stringResource(R.string.save_slot_psv_ps2_key)
     SaveKeySlot.VME_KEY_16 -> stringResource(R.string.save_slot_vme_key)
     SaveKeySlot.PORTABLE_KIRK_BUNDLE -> stringResource(R.string.save_slot_portable_bundle)
 }
 
-private fun importBatchFormatKeys(vault: SaveProfileVault, rawText: String): Int {
+@StringRes
+private fun slotHintRes(slot: SaveKeySlot): Int? = when (slot) {
+    SaveKeySlot.VME_KEY_16 -> R.string.save_slot_hint_vme_key
+    SaveKeySlot.PSV_PS2_KEY_16 -> R.string.save_slot_hint_psv_ps2_key
+    SaveKeySlot.VMP_SALT_20, SaveKeySlot.PSV_SALT_20 -> R.string.save_slot_hint_optional_seed
+    SaveKeySlot.PORTABLE_KIRK_BUNDLE -> R.string.save_slot_hint_portable_bundle
+    else -> null
+}
+
+internal const val MAX_PORTABLE_BUNDLE_SLOT_CHARS = 16_384
+internal const val MAX_HEX_SLOT_CHARS = 4096
+private const val MAX_SLOT_FIELD_HARD_CAP_CHARS = 256_000
+
+internal fun isStructuredPortableBundleText(text: String): Boolean =
+    '=' in text ||
+        '\n' in text ||
+        '\r' in text ||
+        text.contains("kirk7", ignoreCase = true) ||
+        text.contains("sd_hash_key", ignoreCase = true)
+
+internal fun saveSlotTextInput(
+    vault: SaveProfileVault,
+    slot: SaveKeySlot,
+    rawInput: String,
+    onCheckCancel: () -> Unit = {},
+) {
+    onCheckCancel()
+    val maxChars = if (slot == SaveKeySlot.PORTABLE_KIRK_BUNDLE) {
+        MAX_PORTABLE_BUNDLE_SLOT_CHARS
+    } else {
+        MAX_HEX_SLOT_CHARS
+    }
+    if (rawInput.length > maxChars) {
+        throw SaveVaultException(
+            SaveVaultErrorKind.INPUT_TOO_LARGE,
+            "Slot input exceeds maximum allowed length ($maxChars chars).",
+        )
+    }
+    if (slot == SaveKeySlot.PORTABLE_KIRK_BUNDLE && isStructuredPortableBundleText(rawInput)) {
+        val rawUtf8 = rawInput.trim().toByteArray(Charsets.UTF_8)
+        try {
+            if (rawUtf8.isEmpty() || rawUtf8.size > SaveKeySlot.MAX_KIRK_BUNDLE_BYTES) {
+                throw SaveVaultException(
+                    if (rawUtf8.size > SaveKeySlot.MAX_KIRK_BUNDLE_BYTES) {
+                        SaveVaultErrorKind.INPUT_TOO_LARGE
+                    } else {
+                        SaveVaultErrorKind.INVALID_KEY_LENGTH
+                    },
+                    "Portable bundle outside allowed byte size bounds.",
+                )
+            }
+            PortableCryptoKeys.fromKirkBundle(rawUtf8).clear()
+            onCheckCancel()
+            vault.putFormatKey(SaveKeySlot.PORTABLE_KIRK_BUNDLE, rawUtf8)
+        } finally {
+            rawUtf8.fill(0)
+        }
+    } else {
+        onCheckCancel()
+        vault.putFormatKeyHex(slot, rawInput)
+    }
+}
+
+@StringRes
+internal fun applyVaultDocBytes(
+    vault: SaveProfileVault,
+    target: VaultDocPickTarget,
+    slot: SaveKeySlot?,
+    rawBytes: ByteArray,
+): Int {
+    try {
+        return when (target) {
+            VaultDocPickTarget.GLOBAL_CONF -> {
+                val importedSlots = vault.importGlobalConfBytes(rawBytes)
+                if (importedSlots == 0) {
+                    R.string.save_keys_global_conf_empty
+                } else {
+                    R.string.save_keys_msg_saved
+                }
+            }
+            VaultDocPickTarget.GAMES_CONF -> {
+                vault.importGamesConfBytes(rawBytes)
+                R.string.save_keys_msg_saved
+            }
+            VaultDocPickTarget.GAMEKEYS_TXT -> {
+                vault.importGameKeysTxtBytes(rawBytes)
+                R.string.save_keys_msg_saved
+            }
+            VaultDocPickTarget.ACT_DAT -> {
+                vault.saveActDat(rawBytes)
+                R.string.save_keys_msg_saved
+            }
+            VaultDocPickTarget.SLOT_BINARY -> {
+                val targetSlot = slot ?: error("Missing slot")
+                vault.putFormatKey(targetSlot, rawBytes)
+                R.string.save_keys_msg_saved
+            }
+        }
+    } finally {
+        rawBytes.fill(0)
+    }
+}
+
+private fun importBatchFormatKeys(
+    vault: SaveProfileVault,
+    rawText: String,
+    onCheckCancel: () -> Unit = {},
+): Int {
+    onCheckCancel()
     var count = 0
     for (line in rawText.lineSequence()) {
+        onCheckCancel()
         val clean = line.trim()
         if (clean.isEmpty() || clean.startsWith('#') || clean.startsWith(';') || clean.startsWith('[')) continue
         val eq = clean.indexOf('=')
@@ -1606,33 +1959,78 @@ private fun importBatchFormatKeys(vault: SaveProfileVault, rawText: String): Int
             "PSV_KEY" -> SaveKeySlot.PSV_KEY_16
             "PSV_IV" -> SaveKeySlot.PSV_IV_16
             "PSV_SALT", "PSV_SEED" -> SaveKeySlot.PSV_SALT_20
+            "PSV_PS2_KEY", "PSV_TYPE2_KEY", "PS2_PSV_KEY" -> SaveKeySlot.PSV_PS2_KEY_16
             "VME_KEY", "VMC_KEY" -> SaveKeySlot.VME_KEY_16
             "PORTABLE_BUNDLE", "KIRK_BUNDLE" -> SaveKeySlot.PORTABLE_KIRK_BUNDLE
             else -> null
         } ?: continue
+        onCheckCancel()
         vault.putFormatKeyHex(slot, hex)
         count++
     }
     return count
 }
 
-private fun readUriBytesBounded(context: Context, uri: Uri, maxBytes: Int): ByteArray {
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val out = ZeroingByteAccumulator()
-        val buf = ByteArray(8192)
-        var total = 0
-        try {
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                total += n
-                require(total <= maxBytes) { "File exceeds limit" }
-                out.write(buf, 0, n)
+private fun readUriBytesBounded(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit = {},
+): ByteArray {
+    onCheckCancel()
+    var resultBytes: ByteArray? = null
+    try {
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val out = ZeroingByteAccumulator()
+            val buf = ByteArray(8192)
+            var total = 0
+            try {
+                while (true) {
+                    onCheckCancel()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    require(total <= maxBytes) { "File exceeds limit" }
+                    out.write(buf, 0, n)
+                }
+                resultBytes = out.toByteArray()
+            } finally {
+                buf.fill(0)
+                out.clear()
             }
-            return out.toByteArray()
-        } finally {
-            buf.fill(0)
-            out.clear()
-        }
-    } ?: error("Cannot open URI")
+        } ?: error("Cannot open URI")
+        onCheckCancel()
+        val safeResult = resultBytes!!
+        resultBytes = null
+        return safeResult
+    } finally {
+        resultBytes?.fill(0)
+    }
 }
+
+internal fun readLocalFileBytesBounded(
+    file: File,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit = {},
+): ByteArray = readLocalFileBytesBounded(
+    file = file,
+    maxBytes = maxBytes,
+    forceFallback = false,
+    onCheckCancel = onCheckCancel,
+)
+
+internal fun readLocalFileBytesBounded(
+    file: File,
+    maxBytes: Int,
+    forceFallback: Boolean,
+    onCheckCancel: () -> Unit = {},
+): ByteArray = openAndReadSingleFileSecurely(
+    file = file,
+    maxBytes = maxBytes,
+    trustedRootDir = null,
+    forceFallback = forceFallback,
+    onCheckCancel = onCheckCancel,
+    onExceedSize = { IllegalArgumentException("File exceeds limit") },
+    onOpenError = { IllegalArgumentException("Invalid or non-regular file") },
+)

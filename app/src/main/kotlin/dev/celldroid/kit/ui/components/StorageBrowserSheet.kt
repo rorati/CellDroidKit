@@ -38,6 +38,7 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalBottomSheetProperties
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +59,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.SecureFlagPolicy
 import dev.celldroid.isokit.IsoSplitFiles
 import dev.celldroid.kit.R
 import dev.celldroid.kit.model.formatByteSize
@@ -105,6 +108,7 @@ fun StorageBrowserSheet(
     onDismiss: () -> Unit,
     customTitle: String? = null,
     customExtensions: Set<String>? = null,
+    secureWindow: Boolean = false,
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -114,10 +118,13 @@ fun StorageBrowserSheet(
     }
     val downloadDir = remember(rootStorage) { File(rootStorage, "Download") }
 
-    var currentDir by remember(initialDirectory, mode, defaultOutputDir) {
-        mutableStateOf(initialDirectory ?: File(defaultOutputDir))
+    var currentDirPath by rememberSaveable(initialDirectory?.absolutePath, mode, defaultOutputDir) {
+        mutableStateOf((initialDirectory ?: File(defaultOutputDir)).absolutePath)
     }
-    var hasResolvedInitial by remember(initialDirectory, mode, defaultOutputDir) { mutableStateOf(false) }
+    val currentDir = remember(currentDirPath) { File(currentDirPath) }
+    var hasResolvedInitial by rememberSaveable(initialDirectory?.absolutePath, mode, defaultOutputDir) {
+        mutableStateOf(false)
+    }
     var canGoUp by remember { mutableStateOf(false) }
     var hasDownloadDir by remember { mutableStateOf(false) }
     var hasDefaultOutputDir by remember { mutableStateOf(false) }
@@ -130,11 +137,11 @@ fun StorageBrowserSheet(
     val motionScheme = MaterialTheme.motionScheme
     val listState = rememberLazyListState()
 
-    LaunchedEffect(currentDir) {
+    LaunchedEffect(currentDirPath) {
         listState.scrollToItem(0)
     }
 
-    LaunchedEffect(initialDirectory, mode, defaultOutputDir) {
+    LaunchedEffect(initialDirectory?.absolutePath, mode, defaultOutputDir) {
         if (!hasResolvedInitial) {
             val resolved = withContext(Dispatchers.IO) {
                 listOfNotNull(
@@ -145,8 +152,8 @@ fun StorageBrowserSheet(
                 ).first()
             }
             hasResolvedInitial = true
-            if (resolved != currentDir) {
-                currentDir = resolved
+            if (resolved.absolutePath != currentDirPath) {
+                currentDirPath = resolved.absolutePath
             }
         }
     }
@@ -179,6 +186,9 @@ fun StorageBrowserSheet(
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
+        properties = ModalBottomSheetProperties(
+            securePolicy = if (secureWindow) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
+        ),
     ) {
         Column(
             modifier = Modifier
@@ -218,7 +228,7 @@ fun StorageBrowserSheet(
                     IconButton(
                         onClick = {
                             currentDir.parentFile?.let { parent ->
-                                currentDir = parent
+                                currentDirPath = parent.absolutePath
                             }
                         },
                         enabled = canGoUp,
@@ -238,17 +248,17 @@ fun StorageBrowserSheet(
                 verticalArrangement = Arrangement.spacedBy(MdSpacing.xs),
             ) {
                 AssistChip(
-                    onClick = { if (hasDownloadDir) currentDir = downloadDir },
+                    onClick = { if (hasDownloadDir) currentDirPath = downloadDir.absolutePath },
                     enabled = hasDownloadDir,
                     label = { Text(stringResource(R.string.browser_downloads)) },
                 )
                 AssistChip(
-                    onClick = { currentDir = rootStorage },
+                    onClick = { currentDirPath = rootStorage.absolutePath },
                     label = { Text(stringResource(R.string.browser_storage)) },
                 )
                 if (hasDefaultOutputDir) {
                     AssistChip(
-                        onClick = { currentDir = File(defaultOutputDir) },
+                        onClick = { currentDirPath = File(defaultOutputDir).absolutePath },
                         label = { Text(stringResource(R.string.browser_default)) },
                     )
                 }
@@ -307,7 +317,9 @@ fun StorageBrowserSheet(
                         leadingContent = {
                             val icon = when {
                                 entry.isDirectory -> Icons.Rounded.Folder
-                                entry.isPkg || entry.isPkgSplitPart || entry.name.endsWith(".zip", ignoreCase = true) -> Icons.Rounded.Archive
+                                entry.isPkg || entry.isPkgSplitPart ||
+                                    entry.name.endsWith(".zip", ignoreCase = true) ||
+                                    entry.name.endsWith(".7z", ignoreCase = true) -> Icons.Rounded.Archive
                                 isDiscOrClassicFileName(entry.name) -> Icons.Rounded.Album
                                 entry.name.endsWith(".sfo", ignoreCase = true) -> Icons.Rounded.Description
                                 else -> Icons.AutoMirrored.Rounded.InsertDriveFile
@@ -319,7 +331,7 @@ fun StorageBrowserSheet(
                         ),
                         modifier = Modifier.clickable {
                             if (entry.isDirectory) {
-                                currentDir = entry.file
+                                currentDirPath = entry.file.absolutePath
                             } else if (isSelectableFile) {
                                 onSelectFile(entry.file)
                             }
@@ -389,7 +401,7 @@ fun StorageBrowserSheet(
                             if (target.mkdirs() || target.isDirectory) target else null
                         }
                         if (created != null) {
-                            currentDir = created
+                            currentDirPath = created.absolutePath
                             refreshTick++
                         } else {
                             listError = context.getString(R.string.browser_create_failed, clean)

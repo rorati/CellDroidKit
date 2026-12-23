@@ -66,6 +66,7 @@
     <string name="save_keys_slot_batch">Colar INI / hex</string>
     <string name="save_keys_slot_dialog_title">Configurar chave de formato</string>
     <string name="save_keys_slot_hex_label">Valor hexadecimal</string>
+    <string name="save_keys_slot_input_too_long">O texto excede o limite máximo (%1$d caracteres).</string>
     <string name="save_keys_slot_pick_bin">Importar binário</string>
     <string name="save_keys_batch_dialog_title">Chaves de formato em lote</string>
     <string name="save_keys_batch_hint">Informe NOME_DO_SLOT = HEX por linha (ex.: VME_KEY_16, PFD_SYSCON_MANAGER_16).</string>
@@ -95,12 +96,18 @@
     <string name="save_slot_pfd_auth">Autent. PFD</string>
     <string name="save_slot_vmp_key">Chave VMP</string>
     <string name="save_slot_vmp_iv">IV VMP</string>
-    <string name="save_slot_vmp_salt">Sal VMP</string>
+    <string name="save_slot_vmp_salt">VMP legado (não usado)</string>
     <string name="save_slot_psv_key">Chave PSV</string>
     <string name="save_slot_psv_iv">IV PSV</string>
-    <string name="save_slot_psv_salt">Sal PSV</string>
+    <string name="save_slot_psv_salt">PSV legado (não usado)</string>
+    <string name="save_slot_psv_ps2_key">Chave PSV Tipo 2</string>
     <string name="save_slot_vme_key">Chave VME</string>
     <string name="save_slot_portable_bundle">Chaves PSP</string>
+    <string name="save_slot_hint_vme_key">Chave AES-128 fixa de 16 bytes (32 hex) para cartões virtuais SCEVMC0.VME — não use chaves de 20 bytes (meta/data/HMAC de imagens Clássico 2 .BIN.ENC).</string>
+    <string name="save_slot_hint_psv_ps2_key">Chave AES-128 separada de 16 bytes (32 hex) usada para assinar saves .PSV Clássico 2 (Tipo 2).</string>
+    <string name="save_slot_hint_optional_seed">Slot legado mantido por compatibilidade — não é usado nem exportado ao assinar. Apenas a chave e o IV de 16 bytes são necessários.</string>
+    <string name="save_slot_hint_portable_bundle">Cole texto estruturado (kirk7_XX + sd_hash_key_2..7, kirk5_fuse_key opcional), hex, ou importe um pacote binário CDKKIRK1 (296/312 B).</string>
+    <string name="save_keys_pick_file_title">Selecionar arquivo de chaves de save</string>
 
     <!-- Tab 1: Open & Inspect (Functions 1–14) -->
     <string name="save_open_reading">Inspecionando estrutura do save…</string>

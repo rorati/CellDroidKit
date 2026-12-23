@@ -63,6 +63,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -95,11 +96,25 @@ import dev.celldroid.core.crypto.UserKeyVaultStatus
 import dev.celldroid.core.crypto.ZeroingByteAccumulator
 import dev.celldroid.kit.R
 import dev.celldroid.kit.crypto.AndroidUserKeyVault
+import dev.celldroid.kit.storage.StorageAccessManager
 import dev.celldroid.kit.ui.components.CellDroidAnimatedDialog
 import dev.celldroid.kit.ui.components.CellDroidCardTokens
 import dev.celldroid.kit.ui.components.CellDroidHeaderIconButton
+import dev.celldroid.kit.ui.components.StorageBrowserSheet
+import dev.celldroid.kit.ui.components.StoragePickerMode
 import dev.celldroid.kit.ui.screens.savetools.UnifiedSaveBundleOutcome
 import dev.celldroid.kit.ui.theme.MdSpacing
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.OpenOption
+import java.nio.file.Path
+import java.nio.file.SecureDirectoryStream
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributeView
+import java.nio.file.attribute.BasicFileAttributes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -127,11 +142,18 @@ fun KeysSettingsScreen(
         allowUnprefixedHexCtype: Boolean,
     ) -> Result<UserKeyVaultStatus>)? = null,
     extraSection: (@Composable () -> Unit)? = null,
+    storageAccessManager: StorageAccessManager? = null,
+    defaultOutputDir: String = "",
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val scheme = MaterialTheme.colorScheme
     var pendingCurvesMode by rememberSaveable { mutableStateOf(false) }
+    var internalPickerModeName by rememberSaveable { mutableStateOf<String?>(null) }
+    val internalPickerMode = internalPickerModeName?.let {
+        runCatching { StoragePickerMode.valueOf(it) }.getOrNull()
+    }
+    var pendingInternalCurvesMode by rememberSaveable { mutableStateOf(false) }
     var showPasteDialog by rememberSaveable { mutableStateOf(false) }
     var showClearConfirm by rememberSaveable { mutableStateOf(false) }
     var showHelpSheet by rememberSaveable { mutableStateOf(false) }
@@ -139,10 +161,19 @@ fun KeysSettingsScreen(
     var revealPasteText by remember { mutableStateOf(false) }
     var pasteAsCurves by rememberSaveable { mutableStateOf(false) }
     var pendingArchiveUriString by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingArchiveFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     var archivePassword by remember { mutableStateOf("") }
     var revealArchivePassword by remember { mutableStateOf(false) }
     var archivePasswordError by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+
+    val hasDirectStorageAccess = storageAccessManager?.hasAllFilesAccess() == true
+    LaunchedEffect(internalPickerModeName, hasDirectStorageAccess) {
+        if (internalPickerModeName != null && (internalPickerMode == null || !hasDirectStorageAccess)) {
+            pendingInternalCurvesMode = false
+            internalPickerModeName = null
+        }
+    }
 
     DisposableEffect(context) {
         val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
@@ -158,63 +189,28 @@ fun KeysSettingsScreen(
         }
     }
 
-    val openFileLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        val asCurves = pendingCurvesMode
-        pendingCurvesMode = false
-        if (uri == null) return@rememberLauncherForActivityResult
+    fun launchFileImport(
+        asCurves: Boolean,
+        onPasswordRequired: () -> Unit,
+        readBytes: suspend () -> ByteArray,
+    ) {
         busy = true
         scope.launch {
             val outcome = try {
                 withContext(Dispatchers.IO) {
-                    val coroutineCtx = currentCoroutineContext()
                     var rawBytes: ByteArray? = null
                     try {
-                        val maxRead = if (asCurves) MAX_IMPORT_BYTES else BinaryKeyBundleParser.MAX_TOTAL_BYTES
-                        val bytes = readBoundedBytes(context, uri, maxRead) { coroutineCtx.ensureActive() }
-                            .also { rawBytes = it }
-                        coroutineCtx.ensureActive()
-                        val msg = when {
-                            !asCurves && (BinaryKeyBundleParser.isZipMagic(bytes) || BinaryKeyBundleParser.isSevenZipMagic(bytes)) -> {
-                                val unified = BinaryKeyBundleParser.parseArchiveUnified(bytes, password = null).use { bundle ->
-                                    applyUnifiedKeyBundle(
-                                        bundle = bundle,
-                                        onImportKeySet = onImportKeySet,
-                                        onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
-                                    )
-                                }
-                                formatUnifiedSuccessMessage(context, unified)
-                            }
-                            asCurves && BinaryKeyBundleParser.isBinaryCurveTableCandidate(bytes) -> {
-                                val curves = BinaryKeyBundleParser.parseCurvesBinary(bytes)
-                                val parsed = UserKeySet(curves = curves)
-                                try {
-                                    coroutineCtx.ensureActive()
-                                    onImportKeySet(parsed).getOrThrow()
-                                } finally {
-                                    parsed.clear()
-                                }
-                                context.getString(R.string.keys_import_success)
-                            }
-                            else -> {
-                                if (bytes.size > MAX_IMPORT_BYTES) {
-                                    throw KeyImportUiException(R.string.keys_error_file_too_large)
-                                }
-                                val text = decodeExternalKeyText(bytes)
-                                coroutineCtx.ensureActive()
-                                importExternalKeysFileText(
-                                    rawText = text,
-                                    asCurves = asCurves,
-                                    vaultCorrupted = status.corrupted,
-                                    corruptedMessage = context.getString(R.string.keys_error_vault_corrupted),
-                                    onImportKeysText = onImportKeysText,
-                                    onImportKeySet = onImportKeySet,
-                                    onImportExternalKeysText = onImportExternalKeysText,
-                                )
-                                context.getString(R.string.keys_import_success)
-                            }
-                        }
+                        val bytes = readBytes().also { rawBytes = it }
+                        val msg = importSelectedKeyBytes(
+                            context = context,
+                            bytes = bytes,
+                            asCurves = asCurves,
+                            vaultCorrupted = status.corrupted,
+                            onImportKeysText = onImportKeysText,
+                            onImportKeySet = onImportKeySet,
+                            onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
+                            onImportExternalKeysText = onImportExternalKeysText,
+                        )
                         Result.success(msg)
                     } catch (c: CancellationException) {
                         throw c
@@ -234,7 +230,7 @@ fun KeysSettingsScreen(
                     archivePassword = ""
                     revealArchivePassword = false
                     archivePasswordError = null
-                    pendingArchiveUriString = uri.toString()
+                    onPasswordRequired()
                 } else {
                     onShowMessage(localizeKeyImportError(context, err))
                 }
@@ -242,10 +238,7 @@ fun KeysSettingsScreen(
         }
     }
 
-    val openFolderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree(),
-    ) { treeUri: Uri? ->
-        if (treeUri == null) return@rememberLauncherForActivityResult
+    fun launchFolderImport(populateEntries: suspend (MutableMap<String, ByteArray>) -> Unit) {
         busy = true
         scope.launch {
             val outcome = try {
@@ -253,7 +246,7 @@ fun KeysSettingsScreen(
                     val coroutineCtx = currentCoroutineContext()
                     val entries = LinkedHashMap<String, ByteArray>()
                     try {
-                        readUnifiedKeyTree(context, treeUri, entries) { coroutineCtx.ensureActive() }
+                        populateEntries(entries)
                         coroutineCtx.ensureActive()
                         val unified = BinaryKeyBundleParser.parseEntriesUnified(entries).use { bundle ->
                             applyUnifiedKeyBundle(
@@ -280,6 +273,35 @@ fun KeysSettingsScreen(
             }.onFailure { err ->
                 onShowMessage(localizeKeyImportError(context, err))
             }
+        }
+    }
+
+    val openFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        val asCurves = pendingCurvesMode
+        pendingCurvesMode = false
+        if (uri == null) return@rememberLauncherForActivityResult
+        val maxRead = if (asCurves) MAX_IMPORT_BYTES else BinaryKeyBundleParser.MAX_TOTAL_BYTES
+        launchFileImport(
+            asCurves = asCurves,
+            onPasswordRequired = {
+                pendingArchiveFilePath = null
+                pendingArchiveUriString = uri.toString()
+            },
+        ) {
+            val coroutineCtx = currentCoroutineContext()
+            readBoundedBytes(context, uri, maxRead) { coroutineCtx.ensureActive() }
+        }
+    }
+
+    val openFolderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree(),
+    ) { treeUri: Uri? ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        launchFolderImport { entries ->
+            val coroutineCtx = currentCoroutineContext()
+            readUnifiedKeyTree(context, treeUri, entries) { coroutineCtx.ensureActive() }
         }
     }
 
@@ -446,8 +468,13 @@ fun KeysSettingsScreen(
                         )
                         Button(
                             onClick = {
-                                pendingCurvesMode = false
-                                openFileLauncher.launch(arrayOf("*/*"))
+                                if (storageAccessManager?.hasAllFilesAccess() == true) {
+                                    pendingInternalCurvesMode = false
+                                    internalPickerModeName = StoragePickerMode.PICK_FILE.name
+                                } else {
+                                    pendingCurvesMode = false
+                                    openFileLauncher.launch(arrayOf("*/*"))
+                                }
                             },
                             enabled = !busy,
                             shapes = ButtonDefaults.shapes(),
@@ -460,7 +487,14 @@ fun KeysSettingsScreen(
                             Text(stringResource(R.string.keys_import_file))
                         }
                         FilledTonalButton(
-                            onClick = { openFolderLauncher.launch(null) },
+                            onClick = {
+                                if (storageAccessManager?.hasAllFilesAccess() == true) {
+                                    pendingInternalCurvesMode = false
+                                    internalPickerModeName = StoragePickerMode.PICK_FOLDER.name
+                                } else {
+                                    openFolderLauncher.launch(null)
+                                }
+                            },
                             enabled = !busy,
                             shapes = ButtonDefaults.shapes(),
                             modifier = Modifier
@@ -473,8 +507,13 @@ fun KeysSettingsScreen(
                         }
                         FilledTonalButton(
                             onClick = {
-                                pendingCurvesMode = true
-                                openFileLauncher.launch(arrayOf("*/*"))
+                                if (storageAccessManager?.hasAllFilesAccess() == true) {
+                                    pendingInternalCurvesMode = true
+                                    internalPickerModeName = StoragePickerMode.PICK_FILE.name
+                                } else {
+                                    pendingCurvesMode = true
+                                    openFileLauncher.launch(arrayOf("*/*"))
+                                }
                             },
                             enabled = !busy,
                             shapes = ButtonDefaults.shapes(),
@@ -672,11 +711,69 @@ fun KeysSettingsScreen(
         },
     )
 
+    val pickerMode = internalPickerMode
+    if (pickerMode != null && storageAccessManager != null && storageAccessManager.hasAllFilesAccess()) {
+        StorageBrowserSheet(
+            mode = pickerMode,
+            storageAccessManager = storageAccessManager,
+            defaultOutputDir = defaultOutputDir,
+            onSelectFile = { file ->
+                val asCurves = pendingInternalCurvesMode
+                pendingInternalCurvesMode = false
+                internalPickerModeName = null
+                if (!busy) {
+                    val maxRead = if (asCurves) MAX_IMPORT_BYTES else BinaryKeyBundleParser.MAX_TOTAL_BYTES
+                    launchFileImport(
+                        asCurves = asCurves,
+                        onPasswordRequired = {
+                            pendingArchiveUriString = null
+                            pendingArchiveFilePath = file.absolutePath
+                        },
+                    ) {
+                        val coroutineCtx = currentCoroutineContext()
+                        readBoundedLocalFileBytes(file, maxRead) { coroutineCtx.ensureActive() }
+                    }
+                }
+            },
+            onSelectFolder = { folder ->
+                pendingInternalCurvesMode = false
+                internalPickerModeName = null
+                if (!busy) {
+                    launchFolderImport { entries ->
+                        val coroutineCtx = currentCoroutineContext()
+                        readUnifiedKeyLocalDirectory(folder, entries) { coroutineCtx.ensureActive() }
+                    }
+                }
+            },
+            onUseSystemPicker = {
+                val asCurves = pendingInternalCurvesMode
+                pendingInternalCurvesMode = false
+                internalPickerModeName = null
+                if (pickerMode.isFolderMode) {
+                    openFolderLauncher.launch(null)
+                } else {
+                    pendingCurvesMode = asCurves
+                    openFileLauncher.launch(arrayOf("*/*"))
+                }
+            },
+            onDismiss = {
+                pendingInternalCurvesMode = false
+                internalPickerModeName = null
+            },
+            customTitle = stringResource(
+                if (pickerMode.isFolderMode) R.string.keys_pick_folder_title else R.string.keys_pick_file_title,
+            ),
+            customExtensions = null,
+            secureWindow = true,
+        )
+    }
+
     CellDroidAnimatedDialog(
-        visible = pendingArchiveUriString != null,
+        visible = pendingArchiveUriString != null || pendingArchiveFilePath != null,
         onDismissRequest = {
             if (!busy) {
                 pendingArchiveUriString = null
+                pendingArchiveFilePath = null
                 archivePassword = ""
                 revealArchivePassword = false
                 archivePasswordError = null
@@ -698,9 +795,7 @@ fun KeysSettingsScreen(
                     },
                     singleLine = true,
                     isError = archivePasswordError != null,
-                    supportingText = archivePasswordError?.let { errText ->
-                        { Text(errText) }
-                    },
+                    supportingText = archivePasswordSupportingText(archivePasswordError),
                     visualTransformation = if (revealArchivePassword) {
                         VisualTransformation.None
                     } else {
@@ -726,7 +821,9 @@ fun KeysSettingsScreen(
         confirmButton = {
             Button(
                 onClick = {
-                    val uriStr = pendingArchiveUriString ?: return@Button
+                    val uriStr = pendingArchiveUriString
+                    val filePath = pendingArchiveFilePath
+                    if (uriStr == null && filePath == null) return@Button
                     val passwordChars = archivePassword.toCharArray()
                     archivePassword = ""
                     archivePasswordError = null
@@ -738,11 +835,18 @@ fun KeysSettingsScreen(
                                     val coroutineCtx = currentCoroutineContext()
                                     var rawBytes: ByteArray? = null
                                     try {
-                                        val bytes = readBoundedBytes(
-                                            context = context,
-                                            uri = Uri.parse(uriStr),
-                                            maxBytes = BinaryKeyBundleParser.MAX_TOTAL_BYTES,
-                                        ) { coroutineCtx.ensureActive() }.also { rawBytes = it }
+                                        val bytes = when {
+                                            filePath != null -> readBoundedLocalFileBytes(
+                                                file = File(filePath),
+                                                maxBytes = BinaryKeyBundleParser.MAX_TOTAL_BYTES,
+                                            ) { coroutineCtx.ensureActive() }
+                                            uriStr != null -> readBoundedBytes(
+                                                context = context,
+                                                uri = Uri.parse(uriStr),
+                                                maxBytes = BinaryKeyBundleParser.MAX_TOTAL_BYTES,
+                                            ) { coroutineCtx.ensureActive() }
+                                            else -> throw KeyImportUiException(R.string.keys_error_open_selected_file)
+                                        }.also { rawBytes = it }
                                         coroutineCtx.ensureActive()
                                         val unified = BinaryKeyBundleParser.parseArchiveUnified(bytes, passwordChars).use { bundle ->
                                             applyUnifiedKeyBundle(
@@ -767,6 +871,7 @@ fun KeysSettingsScreen(
                             }
                             res.onSuccess { successMsg ->
                                 pendingArchiveUriString = null
+                                pendingArchiveFilePath = null
                                 revealArchivePassword = false
                                 archivePasswordError = null
                                 onShowMessage(successMsg)
@@ -781,6 +886,7 @@ fun KeysSettingsScreen(
                                     onShowMessage(wrongMsg)
                                 } else {
                                     pendingArchiveUriString = null
+                                    pendingArchiveFilePath = null
                                     revealArchivePassword = false
                                     archivePasswordError = null
                                     onShowMessage(localizeKeyImportError(context, err))
@@ -806,6 +912,7 @@ fun KeysSettingsScreen(
             TextButton(
                 onClick = {
                     pendingArchiveUriString = null
+                    pendingArchiveFilePath = null
                     archivePassword = ""
                     revealArchivePassword = false
                     archivePasswordError = null
@@ -893,6 +1000,16 @@ fun KeysSettingsScreen(
             }
         }
     }
+}
+
+private fun archivePasswordSupportingText(
+    errorText: String?,
+): (@Composable () -> Unit)? =
+    errorText?.let { err -> { ArchivePasswordErrorText(err) } }
+
+@Composable
+private fun ArchivePasswordErrorText(errorText: String) {
+    Text(errorText)
 }
 
 @Composable
@@ -1114,7 +1231,7 @@ private fun capLabelRes(cap: KeyCapability): Int = when (cap) {
     KeyCapability.CREATE_C00_EDAT -> R.string.keys_cap_c00
 }
 
-private class KeyImportUiException(val messageResId: Int) : IllegalArgumentException()
+internal class KeyImportUiException(val messageResId: Int) : IllegalArgumentException()
 
 internal fun sanitizeErrorDetail(raw: String?, fallbackCategory: String = "—"): String =
     ScetoolKeyParser.sanitizeDiagnosticCategory(raw, fallback = fallbackCategory)
@@ -1136,6 +1253,1009 @@ private fun localizeKeyImportError(context: Context, err: Throwable): String = w
         KeyParseErrorKind.WRONG_PASSWORD -> context.getString(R.string.keys_error_wrong_password)
     }
     else -> context.getString(R.string.keys_import_failed)
+}
+
+private suspend fun importSelectedKeyBytes(
+    context: Context,
+    bytes: ByteArray,
+    asCurves: Boolean,
+    vaultCorrupted: Boolean,
+    onImportKeysText: suspend (rawText: String, curvesText: String?) -> Result<UserKeyVaultStatus>,
+    onImportKeySet: suspend (UserKeySet) -> Result<UserKeyVaultStatus>,
+    onImportUnifiedSaveBundle: (suspend (UnifiedKeyBundle) -> UnifiedSaveBundleOutcome)?,
+    onImportExternalKeysText: (suspend (
+        rawText: String,
+        curvesText: String?,
+        allowUnprefixedHexCtype: Boolean,
+    ) -> Result<UserKeyVaultStatus>)?,
+): String {
+    val coroutineCtx = currentCoroutineContext()
+    coroutineCtx.ensureActive()
+    return when {
+        !asCurves && (BinaryKeyBundleParser.isZipMagic(bytes) || BinaryKeyBundleParser.isSevenZipMagic(bytes)) -> {
+            val unified = BinaryKeyBundleParser.parseArchiveUnified(bytes, password = null).use { bundle ->
+                applyUnifiedKeyBundle(
+                    bundle = bundle,
+                    onImportKeySet = onImportKeySet,
+                    onImportUnifiedSaveBundle = onImportUnifiedSaveBundle,
+                )
+            }
+            formatUnifiedSuccessMessage(context, unified)
+        }
+        asCurves && BinaryKeyBundleParser.isBinaryCurveTableCandidate(bytes) -> {
+            val curves = BinaryKeyBundleParser.parseCurvesBinary(bytes)
+            val parsed = UserKeySet(curves = curves)
+            try {
+                coroutineCtx.ensureActive()
+                onImportKeySet(parsed).getOrThrow()
+            } finally {
+                parsed.clear()
+            }
+            context.getString(R.string.keys_import_success)
+        }
+        else -> {
+            if (bytes.size > MAX_IMPORT_BYTES) {
+                throw KeyImportUiException(R.string.keys_error_file_too_large)
+            }
+            val text = decodeExternalKeyText(bytes)
+            coroutineCtx.ensureActive()
+            importExternalKeysFileText(
+                rawText = text,
+                asCurves = asCurves,
+                vaultCorrupted = vaultCorrupted,
+                corruptedMessage = context.getString(R.string.keys_error_vault_corrupted),
+                onImportKeysText = onImportKeysText,
+                onImportKeySet = onImportKeySet,
+                onImportExternalKeysText = onImportExternalKeysText,
+            )
+            context.getString(R.string.keys_import_success)
+        }
+    }
+}
+
+private val SECURE_READ_NOFOLLOW_OPTIONS: Set<OpenOption> = setOf(
+    StandardOpenOption.READ,
+    LinkOption.NOFOLLOW_LINKS,
+)
+
+internal fun hasNoSymlinkAncestors(
+    path: Path,
+    trustedRootDir: Path? = null,
+): Boolean {
+    for (i in 0 until path.nameCount) {
+        val rawSeg = path.getName(i).toString()
+        if (rawSeg.isEmpty() || rawSeg == "..") return false
+    }
+    val absPath = try {
+        if (path.isAbsolute) path else path.toAbsolutePath()
+    } catch (_: Exception) {
+        return false
+    }
+    for (i in 0 until absPath.nameCount) {
+        val rawSeg = absPath.getName(i).toString()
+        if (rawSeg.isEmpty() || rawSeg == "..") return false
+    }
+    if (trustedRootDir != null) {
+        for (i in 0 until trustedRootDir.nameCount) {
+            val rawSeg = trustedRootDir.getName(i).toString()
+            if (rawSeg.isEmpty() || rawSeg == "..") return false
+        }
+        val absRoot = try {
+            if (trustedRootDir.isAbsolute) trustedRootDir else trustedRootDir.toAbsolutePath()
+        } catch (_: Exception) {
+            return false
+        }
+        for (i in 0 until absRoot.nameCount) {
+            val rawSeg = absRoot.getName(i).toString()
+            if (rawSeg.isEmpty() || rawSeg == "..") return false
+        }
+        val rootAnchor = absRoot.root ?: return false
+        if (rootAnchor != absPath.root) return false
+        val rootSegments = (0 until absRoot.nameCount)
+            .map { absRoot.getName(it) }
+            .filter { it.toString() != "." }
+        val targetSegments = (0 until absPath.nameCount)
+            .map { absPath.getName(it) }
+            .filter { it.toString() != "." }
+        if (targetSegments.size < rootSegments.size) return false
+        var cursor: Path = rootAnchor
+        for (i in rootSegments.indices) {
+            if (targetSegments[i] != rootSegments[i]) return false
+            cursor = cursor.resolve(rootSegments[i])
+        }
+        if (Files.isSymbolicLink(cursor)) return false
+        for (i in rootSegments.size until targetSegments.size) {
+            cursor = cursor.resolve(targetSegments[i])
+            if (Files.isSymbolicLink(cursor)) return false
+        }
+        return true
+    }
+
+    var cursor: Path = absPath.root ?: return false
+    if (Files.isSymbolicLink(cursor)) return false
+    for (i in 0 until absPath.nameCount) {
+        val seg = absPath.getName(i)
+        val segStr = seg.toString()
+        if (segStr.isEmpty() || segStr == "..") return false
+        if (segStr == ".") continue
+        cursor = cursor.resolve(seg)
+        if (Files.isSymbolicLink(cursor)) return false
+    }
+    return true
+}
+
+internal fun isVerifiedOpenedDirectoryIdentity(
+    openedAttrs: BasicFileAttributes?,
+    expectedKey: Any?,
+): Boolean {
+    if (openedAttrs == null || expectedKey == null) return false
+    if (openedAttrs.isSymbolicLink || !openedAttrs.isDirectory) return false
+    val openedKey = openedAttrs.fileKey() ?: return false
+    return openedKey == expectedKey
+}
+
+internal fun openAndReadSingleFileSecurely(
+    file: File,
+    maxBytes: Int,
+    trustedRootDir: File? = null,
+    forceFallback: Boolean = false,
+    onCheckCancel: () -> Unit = {},
+    onExceedSize: (maxBytes: Int) -> Throwable,
+    onOpenError: () -> Throwable,
+): ByteArray {
+    onCheckCancel()
+    val path = try {
+        file.toPath()
+    } catch (_: Exception) {
+        throw onOpenError()
+    }
+    for (i in 0 until path.nameCount) {
+        val rawSeg = path.getName(i).toString()
+        if (rawSeg.isEmpty() || rawSeg == "..") {
+            throw onOpenError()
+        }
+    }
+    if (!path.isAbsolute) {
+        throw onOpenError()
+    }
+
+    val baseDirPath: Path
+    val segments: List<Path>
+    if (trustedRootDir != null) {
+        val rootPath = try {
+            trustedRootDir.toPath()
+        } catch (_: Exception) {
+            throw onOpenError()
+        }
+        for (i in 0 until rootPath.nameCount) {
+            val rawSeg = rootPath.getName(i).toString()
+            if (rawSeg.isEmpty() || rawSeg == "..") {
+                throw onOpenError()
+            }
+        }
+        if (!rootPath.isAbsolute) {
+            throw onOpenError()
+        }
+        val rootAnchor = rootPath.root ?: throw onOpenError()
+        if (rootAnchor != path.root) {
+            throw onOpenError()
+        }
+        val rootSegments = (0 until rootPath.nameCount)
+            .map { rootPath.getName(it) }
+            .filter { it.toString() != "." }
+        val targetSegments = (0 until path.nameCount)
+            .map { path.getName(it) }
+            .filter { it.toString() != "." }
+        if (targetSegments.size <= rootSegments.size) {
+            throw onOpenError()
+        }
+        var cursor: Path = rootAnchor
+        for (i in rootSegments.indices) {
+            if (targetSegments[i] != rootSegments[i]) {
+                throw onOpenError()
+            }
+            cursor = cursor.resolve(rootSegments[i])
+        }
+        baseDirPath = cursor
+        segments = targetSegments.subList(rootSegments.size, targetSegments.size)
+    } else {
+        val rootAnchor = path.root ?: throw onOpenError()
+        val targetSegments = (0 until path.nameCount)
+            .map { path.getName(it) }
+            .filter { it.toString() != "." }
+        if (targetSegments.isEmpty()) {
+            throw onOpenError()
+        }
+        baseDirPath = rootAnchor
+        segments = targetSegments
+    }
+
+    onCheckCancel()
+    if (Files.isSymbolicLink(baseDirPath)) {
+        throw onOpenError()
+    }
+    val baseAttrsBefore = try {
+        Files.readAttributes(baseDirPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: Exception) {
+        throw onOpenError()
+    }
+    if (baseAttrsBefore.isSymbolicLink || !baseAttrsBefore.isDirectory) {
+        throw onOpenError()
+    }
+    val baseKeyBefore = baseAttrsBefore.fileKey() ?: throw onOpenError()
+
+    if (!forceFallback) {
+        val initialStream = try {
+            Files.newDirectoryStream(baseDirPath)
+        } catch (_: AccessDeniedException) {
+            null
+        } catch (_: UnsupportedOperationException) {
+            null
+        } catch (_: Exception) {
+            throw onOpenError()
+        }
+        if (initialStream != null) {
+            @Suppress("UNCHECKED_CAST")
+            val secureBase = initialStream as? SecureDirectoryStream<Path>
+            if (secureBase == null) {
+                runCatching { initialStream.close() }
+            } else {
+                var curStream: SecureDirectoryStream<Path>? = secureBase
+                var fallbackDueToAccessDenied = false
+                try {
+                    if (Files.isSymbolicLink(baseDirPath)) {
+                        throw onOpenError()
+                    }
+                    val baseAttrsAfter = try {
+                        Files.readAttributes(baseDirPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        null
+                    }
+                    val openBaseAttrs = try {
+                        secureBase.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!isVerifiedOpenedDirectoryIdentity(openBaseAttrs, baseKeyBefore) ||
+                        !isVerifiedOpenedDirectoryIdentity(baseAttrsAfter, baseKeyBefore)
+                    ) {
+                        throw onOpenError()
+                    }
+
+                    for (i in 0 until segments.lastIndex) {
+                        onCheckCancel()
+                        val active = curStream!!
+                        val seg = segments[i]
+                        val segAttrs = try {
+                            active.getFileAttributeView(
+                                seg,
+                                BasicFileAttributeView::class.java,
+                                LinkOption.NOFOLLOW_LINKS,
+                            )?.readAttributes()
+                        } catch (_: Exception) {
+                            null
+                        } ?: throw onOpenError()
+                        if (segAttrs.isSymbolicLink || !segAttrs.isDirectory) {
+                            throw onOpenError()
+                        }
+                        val segKey = segAttrs.fileKey() ?: throw onOpenError()
+                        val nextStream = try {
+                            active.newDirectoryStream(seg, LinkOption.NOFOLLOW_LINKS)
+                        } catch (_: AccessDeniedException) {
+                            fallbackDueToAccessDenied = true
+                            break
+                        } catch (_: UnsupportedOperationException) {
+                            fallbackDueToAccessDenied = true
+                            break
+                        } catch (_: Exception) {
+                            throw onOpenError()
+                        }
+                        val openedNextAttrs = try {
+                            nextStream.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (!isVerifiedOpenedDirectoryIdentity(openedNextAttrs, segKey)) {
+                            runCatching { nextStream.close() }
+                            throw onOpenError()
+                        }
+                        curStream = nextStream
+                        runCatching { active.close() }
+                    }
+
+                    if (!fallbackDueToAccessDenied) {
+                        val parentStream = curStream!!
+                        val leafName = segments.last()
+                        onCheckCancel()
+                        val leafAttrsBefore = try {
+                            parentStream.getFileAttributeView(
+                                leafName,
+                                BasicFileAttributeView::class.java,
+                                LinkOption.NOFOLLOW_LINKS,
+                            )?.readAttributes()
+                        } catch (_: Exception) {
+                            null
+                        } ?: throw onOpenError()
+                        if (leafAttrsBefore.isSymbolicLink || !leafAttrsBefore.isRegularFile) {
+                            throw onOpenError()
+                        }
+                        if (leafAttrsBefore.size() > maxBytes.toLong()) {
+                            throw onExceedSize(maxBytes)
+                        }
+                        return readSecureChannelBoundedInternal(
+                            secureDir = parentStream,
+                            childName = leafName,
+                            attrsBefore = leafAttrsBefore,
+                            maxBytes = maxBytes,
+                            onCheckCancel = onCheckCancel,
+                            onExceedSize = onExceedSize,
+                            onOpenError = onOpenError,
+                        )
+                    }
+                } finally {
+                    runCatching { curStream?.close() }
+                }
+            }
+        }
+    }
+
+    // Fallback: valida e captura fileKey() de cada diretório desde baseDirPath até o pai da folha
+    val dirChain = ArrayList<Path>(segments.size)
+    var cursor: Path = baseDirPath
+    dirChain.add(cursor)
+    for (i in 0 until segments.lastIndex) {
+        cursor = cursor.resolve(segments[i])
+        dirChain.add(cursor)
+    }
+    val resolvedLeafPath = cursor.resolve(segments.last())
+
+    val dirKeysBefore = ArrayList<Pair<Path, Any>>(dirChain.size)
+    for (dir in dirChain) {
+        onCheckCancel()
+        if (Files.isSymbolicLink(dir)) {
+            throw onOpenError()
+        }
+        val dirAttrs = try {
+            Files.readAttributes(dir, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            throw onOpenError()
+        }
+        if (dirAttrs.isSymbolicLink || !dirAttrs.isDirectory) {
+            throw onOpenError()
+        }
+        val dirKey = dirAttrs.fileKey() ?: throw onOpenError()
+        dirKeysBefore.add(dir to dirKey)
+    }
+
+    onCheckCancel()
+    if (Files.isSymbolicLink(resolvedLeafPath)) {
+        throw onOpenError()
+    }
+    val leafAttrsBefore = try {
+        Files.readAttributes(resolvedLeafPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: Exception) {
+        throw onOpenError()
+    }
+    if (leafAttrsBefore.isSymbolicLink || !leafAttrsBefore.isRegularFile) {
+        throw onOpenError()
+    }
+    val leafKeyBefore = leafAttrsBefore.fileKey() ?: throw onOpenError()
+    if (leafAttrsBefore.size() > maxBytes.toLong()) {
+        throw onExceedSize(maxBytes)
+    }
+    val stream = try {
+        Files.newInputStream(resolvedLeafPath, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: Exception) {
+        throw onOpenError()
+    }
+    var resultBytes: ByteArray? = null
+    try {
+        stream.use { input ->
+            val out = ZeroingByteAccumulator()
+            val buf = ByteArray(8192)
+            var total = 0L
+            try {
+                while (true) {
+                    onCheckCancel()
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes.toLong()) {
+                        throw onExceedSize(maxBytes)
+                    }
+                    out.write(buf, 0, n)
+                }
+                resultBytes = out.toByteArray()
+            } finally {
+                buf.fill(0)
+                out.clear()
+            }
+        }
+        onCheckCancel()
+        for ((dir, expectedKey) in dirKeysBefore) {
+            onCheckCancel()
+            if (Files.isSymbolicLink(dir)) {
+                throw onOpenError()
+            }
+            val dirAttrsAfter = try {
+                Files.readAttributes(dir, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                throw onOpenError()
+            }
+            if (dirAttrsAfter.isSymbolicLink || !dirAttrsAfter.isDirectory) {
+                throw onOpenError()
+            }
+            val actualKey = dirAttrsAfter.fileKey()
+            if (actualKey == null || actualKey != expectedKey) {
+                throw onOpenError()
+            }
+        }
+        if (Files.isSymbolicLink(resolvedLeafPath)) {
+            throw onOpenError()
+        }
+        val leafAttrsAfter = try {
+            Files.readAttributes(resolvedLeafPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        } catch (_: Exception) {
+            throw onOpenError()
+        }
+        val sameIdentity = leafAttrsAfter.isRegularFile &&
+            !leafAttrsAfter.isSymbolicLink &&
+            leafAttrsAfter.size() == leafAttrsBefore.size() &&
+            leafAttrsAfter.size() == (resultBytes?.size?.toLong() ?: -1L) &&
+            leafAttrsAfter.lastModifiedTime() == leafAttrsBefore.lastModifiedTime() &&
+            leafAttrsAfter.fileKey() != null &&
+            leafAttrsAfter.fileKey() == leafKeyBefore
+        if (!sameIdentity) {
+            throw onOpenError()
+        }
+        val safeResult = resultBytes!!
+        resultBytes = null
+        return safeResult
+    } finally {
+        resultBytes?.fill(0)
+    }
+}
+
+internal fun readBoundedLocalFileBytes(
+    file: File,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit = {},
+): ByteArray = readBoundedLocalFileBytes(
+    file = file,
+    maxBytes = maxBytes,
+    trustedRootDir = null,
+    forceFallback = false,
+    onCheckCancel = onCheckCancel,
+)
+
+internal fun readBoundedLocalFileBytes(
+    file: File,
+    maxBytes: Int,
+    trustedRootDir: Path?,
+    forceFallback: Boolean = false,
+    onCheckCancel: () -> Unit = {},
+): ByteArray = openAndReadSingleFileSecurely(
+    file = file,
+    maxBytes = maxBytes,
+    trustedRootDir = trustedRootDir?.toFile(),
+    forceFallback = forceFallback,
+    onCheckCancel = onCheckCancel,
+    onExceedSize = { limit ->
+        if (limit > MAX_IMPORT_BYTES) {
+            KeyParseException(
+                kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                message = "Key bundle exceeds maximum allowed size.",
+            )
+        } else {
+            KeyImportUiException(R.string.keys_error_file_too_large)
+        }
+    },
+    onOpenError = { KeyImportUiException(R.string.keys_error_open_selected_file) },
+)
+
+private fun readSecureChannelBoundedInternal(
+    secureDir: SecureDirectoryStream<Path>,
+    childName: Path,
+    attrsBefore: BasicFileAttributes,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit,
+    onExceedSize: (maxBytes: Int) -> Throwable,
+    onOpenError: () -> Throwable,
+): ByteArray {
+    if (attrsBefore.size() > maxBytes.toLong()) {
+        throw onExceedSize(maxBytes)
+    }
+    val channel = try {
+        secureDir.newByteChannel(childName, SECURE_READ_NOFOLLOW_OPTIONS)
+    } catch (_: Exception) {
+        throw onOpenError()
+    }
+    var resultBytes: ByteArray? = null
+    try {
+        channel.use { ch ->
+            val out = ZeroingByteAccumulator()
+            val buf = ByteArray(8192)
+            val byteBuf = ByteBuffer.wrap(buf)
+            var total = 0L
+            try {
+                while (true) {
+                    onCheckCancel()
+                    byteBuf.clear()
+                    val n = ch.read(byteBuf)
+                    if (n < 0) break
+                    if (n == 0) continue
+                    total += n
+                    if (total > maxBytes.toLong()) {
+                        throw onExceedSize(maxBytes)
+                    }
+                    out.write(buf, 0, n)
+                }
+                resultBytes = out.toByteArray()
+            } finally {
+                buf.fill(0)
+                out.clear()
+            }
+        }
+        onCheckCancel()
+        val attrsAfter = try {
+            secureDir.getFileAttributeView(
+                childName,
+                BasicFileAttributeView::class.java,
+                LinkOption.NOFOLLOW_LINKS,
+            )?.readAttributes()
+        } catch (_: Exception) {
+            null
+        } ?: throw onOpenError()
+        val sameIdentity = attrsAfter.isRegularFile &&
+            !attrsAfter.isSymbolicLink &&
+            attrsAfter.size() == attrsBefore.size() &&
+            attrsAfter.size() == (resultBytes?.size?.toLong() ?: -1L) &&
+            attrsAfter.lastModifiedTime() == attrsBefore.lastModifiedTime() &&
+            attrsBefore.fileKey() != null &&
+            attrsAfter.fileKey() != null &&
+            attrsAfter.fileKey() == attrsBefore.fileKey()
+        if (!sameIdentity) {
+            throw onOpenError()
+        }
+        val safeResult = resultBytes!!
+        resultBytes = null
+        return safeResult
+    } finally {
+        resultBytes?.fill(0)
+    }
+}
+
+private fun readSecureChannelBounded(
+    secureDir: SecureDirectoryStream<Path>,
+    childName: Path,
+    attrsBefore: BasicFileAttributes,
+    maxBytes: Int,
+    onCheckCancel: () -> Unit,
+): ByteArray = readSecureChannelBoundedInternal(
+    secureDir = secureDir,
+    childName = childName,
+    attrsBefore = attrsBefore,
+    maxBytes = maxBytes,
+    onCheckCancel = onCheckCancel,
+    onExceedSize = {
+        KeyParseException(
+            kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+            message = "Key file exceeds maximum allowed size.",
+        )
+    },
+    onOpenError = { KeyImportUiException(R.string.keys_error_open_selected_file) },
+)
+
+internal fun readUnifiedKeyLocalDirectory(
+    rootDir: File,
+    outEntries: MutableMap<String, ByteArray>,
+    onCheckCancel: () -> Unit = {},
+) = readUnifiedKeyLocalDirectory(
+    rootDir = rootDir,
+    outEntries = outEntries,
+    trustedRootDir = null,
+    forceFallback = false,
+    onCheckCancel = onCheckCancel,
+)
+
+internal fun readUnifiedKeyLocalDirectory(
+    rootDir: File,
+    outEntries: MutableMap<String, ByteArray>,
+    trustedRootDir: Path?,
+    forceFallback: Boolean = false,
+    onCheckCancel: () -> Unit = {},
+) {
+    onCheckCancel()
+    val rootPath = try {
+        rootDir.toPath()
+    } catch (_: Exception) {
+        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    }
+    if (!hasNoSymlinkAncestors(rootPath, trustedRootDir) ||
+        Files.isSymbolicLink(rootPath) ||
+        !Files.isDirectory(rootPath, LinkOption.NOFOLLOW_LINKS)
+    ) {
+        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    }
+    val rootAttrsBefore = try {
+        Files.readAttributes(rootPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+    } catch (_: Exception) {
+        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    }
+    if (rootAttrsBefore.isSymbolicLink || !rootAttrsBefore.isDirectory) {
+        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    }
+    val rootDirKey = rootAttrsBefore.fileKey()
+        ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    val rootCanonical = try {
+        if (trustedRootDir == null) {
+            rootPath.toRealPath(LinkOption.NOFOLLOW_LINKS)
+        } else {
+            rootPath.toRealPath()
+        }
+    } catch (_: Exception) {
+        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+    }
+    var entryCount = 0
+    var totalBytes = 0L
+
+    try {
+        fun visitSecure(secureStream: SecureDirectoryStream<Path>, relPrefix: String, depth: Int) {
+            onCheckCancel()
+            val childNames = ArrayList<Path>()
+            for (child in secureStream) {
+                onCheckCancel()
+                entryCount++
+                if (entryCount > BinaryKeyBundleParser.MAX_ENTRY_COUNT) {
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = "Key directory exceeds maximum entry count.",
+                    )
+                }
+                val childName = child.fileName ?: continue
+                val name = childName.toString()
+                if (name.isBlank() || name == "." || name == "..") continue
+                if (name == "__MACOSX" || name.startsWith("._")) continue
+                childNames.add(childName)
+            }
+            childNames.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.toString() })
+
+            for (childName in childNames) {
+                onCheckCancel()
+                val name = childName.toString()
+                val attrs = try {
+                    secureStream.getFileAttributeView(
+                        childName,
+                        BasicFileAttributeView::class.java,
+                        LinkOption.NOFOLLOW_LINKS,
+                    )?.readAttributes()
+                } catch (_: Exception) {
+                    null
+                } ?: continue
+                if (attrs.isSymbolicLink) continue
+                val relPath = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+
+                if (attrs.isDirectory) {
+                    enforceSafDirectoryDepthLimit(
+                        depth = depth,
+                        errorMessage = "Key directory exceeds maximum nesting depth.",
+                    )
+                    val expectedSubKey = attrs.fileKey()
+                        ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                    val subStream = try {
+                        secureStream.newDirectoryStream(childName, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                    }
+                    subStream.use { openedSub ->
+                        val openedAttrs = try {
+                            openedSub.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (!isVerifiedOpenedDirectoryIdentity(openedAttrs, expectedSubKey)) {
+                            throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                        }
+                        visitSecure(openedSub, relPath, depth + 1)
+                    }
+                    continue
+                }
+                if (!attrs.isRegularFile) continue
+                if (!BinaryKeyBundleParser.isRecognizedUnifiedEntryFileName(name)) continue
+                val bytes = readSecureChannelBounded(
+                    secureDir = secureStream,
+                    childName = childName,
+                    attrsBefore = attrs,
+                    maxBytes = BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES,
+                    onCheckCancel = onCheckCancel,
+                )
+                totalBytes += bytes.size.toLong()
+                if (totalBytes > BinaryKeyBundleParser.MAX_TOTAL_BYTES.toLong()) {
+                    bytes.fill(0)
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = "Key directory exceeds maximum total size.",
+                    )
+                }
+                outEntries.put(relPath, bytes)?.fill(0)
+            }
+        }
+
+        fun captureFallbackDirectoryKey(dir: Path): Any {
+            if (Files.isSymbolicLink(dir)) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val dirAttrs = try {
+                Files.readAttributes(dir, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            if (dirAttrs.isSymbolicLink || !dirAttrs.isDirectory) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            return dirAttrs.fileKey() ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+        }
+
+        fun verifyFallbackDirectoryKeys(expectedKeys: List<Pair<Path, Any>>) {
+            for ((dir, expectedKey) in expectedKeys) {
+                val actualKey = captureFallbackDirectoryKey(dir)
+                if (actualKey != expectedKey) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+            }
+        }
+
+        fun captureInitialFallbackAncestorKeys(absDir: Path): List<Pair<Path, Any>> {
+            val keys = ArrayList<Pair<Path, Any>>()
+            if (trustedRootDir != null) {
+                val absTrusted = try {
+                    if (trustedRootDir.isAbsolute) trustedRootDir else trustedRootDir.toAbsolutePath()
+                } catch (_: Exception) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                val rootAnchor = absTrusted.root ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                if (rootAnchor != absDir.root) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                val trustedSegs = (0 until absTrusted.nameCount)
+                    .map { absTrusted.getName(it) }
+                    .filter { it.toString() != "." }
+                val targetSegs = (0 until absDir.nameCount)
+                    .map { absDir.getName(it) }
+                    .filter { it.toString() != "." }
+                if (targetSegs.size < trustedSegs.size) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                var cursor: Path = rootAnchor
+                for (i in trustedSegs.indices) {
+                    if (targetSegs[i] != trustedSegs[i]) {
+                        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                    }
+                    cursor = cursor.resolve(trustedSegs[i])
+                }
+                if (targetSegs.size > trustedSegs.size) {
+                    keys.add(cursor to captureFallbackDirectoryKey(cursor))
+                    for (i in trustedSegs.size until targetSegs.lastIndex) {
+                        cursor = cursor.resolve(targetSegs[i])
+                        keys.add(cursor to captureFallbackDirectoryKey(cursor))
+                    }
+                }
+            } else {
+                val rootAnchor = absDir.root ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                val targetSegs = (0 until absDir.nameCount)
+                    .map { absDir.getName(it) }
+                    .filter { it.toString() != "." }
+                if (targetSegs.isNotEmpty()) {
+                    var cursor: Path = rootAnchor
+                    keys.add(cursor to captureFallbackDirectoryKey(cursor))
+                    for (i in 0 until targetSegs.lastIndex) {
+                        cursor = cursor.resolve(targetSegs[i])
+                        keys.add(cursor to captureFallbackDirectoryKey(cursor))
+                    }
+                }
+            }
+            return keys
+        }
+
+        fun visitFallback(
+            dirPath: Path,
+            expectedDirKey: Any,
+            ancestorChain: List<Pair<Path, Any>>,
+            relPrefix: String,
+            depth: Int,
+        ) {
+            onCheckCancel()
+            if (!hasNoSymlinkAncestors(dirPath, trustedRootDir) || Files.isSymbolicLink(dirPath)) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val dirAttrs = try {
+                Files.readAttributes(dirPath, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            if (dirAttrs.isSymbolicLink || !dirAttrs.isDirectory || dirAttrs.fileKey() != expectedDirKey) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val dirReal = try {
+                if (trustedRootDir == null) dirPath.toRealPath(LinkOption.NOFOLLOW_LINKS) else dirPath.toRealPath()
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            if (!dirReal.startsWith(rootCanonical)) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val currentChain = ancestorChain + (dirPath to expectedDirKey)
+            verifyFallbackDirectoryKeys(currentChain)
+
+            val dirStream = try {
+                Files.newDirectoryStream(dirPath)
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val children = ArrayList<Path>()
+            dirStream.use { stream ->
+                for (child in stream) {
+                    onCheckCancel()
+                    entryCount++
+                    if (entryCount > BinaryKeyBundleParser.MAX_ENTRY_COUNT) {
+                        throw KeyParseException(
+                            kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                            message = "Key directory exceeds maximum entry count.",
+                        )
+                    }
+                    val name = child.fileName?.toString()?.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: continue
+                    if (name == "__MACOSX" || name.startsWith("._")) continue
+                    if (Files.isSymbolicLink(child)) continue
+                    children.add(child)
+                }
+            }
+            verifyFallbackDirectoryKeys(currentChain)
+            children.sortWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.fileName?.toString().orEmpty() })
+
+            for (child in children) {
+                onCheckCancel()
+                val name = child.fileName?.toString()?.takeIf { it.isNotBlank() } ?: continue
+                if (Files.isSymbolicLink(child)) continue
+                if (!hasNoSymlinkAncestors(child, trustedRootDir)) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                val childReal = try {
+                    if (trustedRootDir == null) child.toRealPath(LinkOption.NOFOLLOW_LINKS) else child.toRealPath()
+                } catch (_: Exception) {
+                    continue
+                }
+                if (!childReal.startsWith(rootCanonical)) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                val attrsBefore = try {
+                    Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Exception) {
+                    continue
+                }
+                if (attrsBefore.isSymbolicLink) continue
+                val relPath = if (relPrefix.isEmpty()) name else "$relPrefix/$name"
+
+                if (attrsBefore.isDirectory) {
+                    enforceSafDirectoryDepthLimit(
+                        depth = depth,
+                        errorMessage = "Key directory exceeds maximum nesting depth.",
+                    )
+                    val childDirKey = attrsBefore.fileKey()
+                        ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                    visitFallback(
+                        dirPath = child,
+                        expectedDirKey = childDirKey,
+                        ancestorChain = currentChain,
+                        relPrefix = relPath,
+                        depth = depth + 1,
+                    )
+                    verifyFallbackDirectoryKeys(currentChain)
+                    continue
+                }
+                if (!attrsBefore.isRegularFile) continue
+                if (!BinaryKeyBundleParser.isRecognizedUnifiedEntryFileName(name)) continue
+                val childKeyBefore = attrsBefore.fileKey()
+                    ?: throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                if (attrsBefore.size() > BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES.toLong()) {
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = "Key file exceeds maximum allowed size.",
+                    )
+                }
+                val bytes = readBoundedLocalFileBytes(
+                    file = child.toFile(),
+                    maxBytes = BinaryKeyBundleParser.MAX_SINGLE_FILE_BYTES,
+                    trustedRootDir = trustedRootDir,
+                    forceFallback = true,
+                    onCheckCancel = onCheckCancel,
+                )
+                try {
+                    verifyFallbackDirectoryKeys(currentChain)
+                } catch (t: Throwable) {
+                    bytes.fill(0)
+                    throw t
+                }
+                val attrsAfter = try {
+                    Files.readAttributes(child, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                } catch (_: Exception) {
+                    bytes.fill(0)
+                    throw KeyImportUiException(R.string.keys_error_open_selected_file)
+                }
+                val childRealAfter = try {
+                    if (trustedRootDir == null) child.toRealPath(LinkOption.NOFOLLOW_LINKS) else child.toRealPath()
+                } catch (_: Exception) {
+                    bytes.fill(0)
+                    throw KeyImportUiException(R.string.keys_error_open_selected_file)
+                }
+                if (!childRealAfter.startsWith(rootCanonical) ||
+                    attrsAfter.fileKey() == null ||
+                    attrsAfter.fileKey() != childKeyBefore ||
+                    attrsAfter.size() != attrsBefore.size() ||
+                    attrsAfter.lastModifiedTime() != attrsBefore.lastModifiedTime()
+                ) {
+                    bytes.fill(0)
+                    throw KeyImportUiException(R.string.keys_error_open_selected_file)
+                }
+                totalBytes += bytes.size.toLong()
+                if (totalBytes > BinaryKeyBundleParser.MAX_TOTAL_BYTES.toLong()) {
+                    bytes.fill(0)
+                    throw KeyParseException(
+                        kind = KeyParseErrorKind.BUNDLE_TOO_LARGE,
+                        message = "Key directory exceeds maximum total size.",
+                    )
+                }
+                outEntries.put(relPath, bytes)?.fill(0)
+            }
+        }
+
+        var usedSecure = false
+        if (!forceFallback) {
+            val initialStream = try {
+                Files.newDirectoryStream(rootPath)
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            initialStream.use { stream ->
+                if (!hasNoSymlinkAncestors(rootPath, trustedRootDir) || Files.isSymbolicLink(rootPath)) {
+                    throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                }
+                @Suppress("UNCHECKED_CAST")
+                val secureRoot = stream as? SecureDirectoryStream<Path>
+                if (secureRoot != null) {
+                    usedSecure = true
+                    val openRootAttrs = try {
+                        secureRoot.getFileAttributeView(BasicFileAttributeView::class.java)?.readAttributes()
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (!isVerifiedOpenedDirectoryIdentity(openRootAttrs, rootDirKey)) {
+                        throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+                    }
+                    visitSecure(secureRoot, "", depth = 0)
+                }
+            }
+        }
+        if (!usedSecure) {
+            val absRootPath = try {
+                if (rootPath.isAbsolute) rootPath else rootPath.toAbsolutePath()
+            } catch (_: Exception) {
+                throw KeyImportUiException(R.string.keys_error_open_selected_folder)
+            }
+            val initialParentKeys = captureInitialFallbackAncestorKeys(absRootPath)
+            visitFallback(
+                dirPath = absRootPath,
+                expectedDirKey = rootDirKey,
+                ancestorChain = initialParentKeys,
+                relPrefix = "",
+                depth = 0,
+            )
+        }
+    } catch (t: Throwable) {
+        outEntries.values.forEach { it.fill(0) }
+        outEntries.clear()
+        throw t
+    }
 }
 
 private fun readBoundedBytes(

@@ -116,7 +116,8 @@ class SaveProfileVaultTest {
         assertEquals("u2", vault.getActiveProfile()?.id)
         assertEquals(1, vault.statusFlow.value.profiles.size)
 
-        // Preenche todos os 14 slots de chaves de formato e valida tamanhos estritos.
+        // Preenche todos os 15 slots de chaves de formato e valida tamanhos estritos.
+        assertEquals(15, SaveKeySlot.entries.size)
         for (slot in SaveKeySlot.entries) {
             val len = slot.expectedBytes ?: 96
             val fakeKey = ByteArray(len) { idx -> ((slot.ordinal * 17 + idx) and 0xFF).toByte() }
@@ -129,6 +130,7 @@ class SaveProfileVaultTest {
         assertTrue(fullStatus.hasFullPfdKeys)
         assertTrue(fullStatus.hasVmpKeys)
         assertTrue(fullStatus.hasPsvKeys)
+        assertTrue(fullStatus.hasPs2PsvKeys)
         assertTrue(fullStatus.hasVmeKey)
         assertTrue(fullStatus.hasPortableKirkKeys)
         for (family in SavePlatformFamily.entries) {
@@ -162,6 +164,27 @@ class SaveProfileVaultTest {
         vault.removeFormatKey(SaveKeySlot.PORTABLE_KIRK_BUNDLE)
         assertFalse(vault.statusFlow.value.hasPortableKirkKeys)
         assertNull(vault.getFormatKey(SaveKeySlot.PORTABLE_KIRK_BUNDLE))
+
+        // Valida prontidão VMP e PSV Classic 1/Classic 2 sem exigir salt20 e com chave separada PSV_PS2_KEY_16.
+        val classicVault = InMemorySaveProfileVault()
+        classicVault.putFormatKey(SaveKeySlot.VMP_KEY_16, ByteArray(16) { (0x11 + it).toByte() })
+        assertFalse(classicVault.statusFlow.value.hasVmpKeys)
+        classicVault.putFormatKey(SaveKeySlot.VMP_IV_16, ByteArray(16) { (0x22 + it).toByte() })
+        assertTrue(classicVault.statusFlow.value.hasVmpKeys)
+        assertTrue(classicVault.statusFlow.value.isPlatformSigningReady(SavePlatformFamily.CLASSIC_1))
+        assertFalse(classicVault.statusFlow.value.isPlatformSigningReady(SavePlatformFamily.CLASSIC_2))
+
+        classicVault.clear()
+        classicVault.putFormatKey(SaveKeySlot.PSV_KEY_16, ByteArray(16) { (0x33 + it).toByte() })
+        classicVault.putFormatKey(SaveKeySlot.PSV_IV_16, ByteArray(16) { (0x44 + it).toByte() })
+        assertTrue(classicVault.statusFlow.value.hasPsvKeys)
+        assertFalse(classicVault.statusFlow.value.hasPs2PsvKeys)
+        assertTrue(classicVault.statusFlow.value.isPlatformSigningReady(SavePlatformFamily.CLASSIC_1))
+        assertFalse(classicVault.statusFlow.value.isPlatformSigningReady(SavePlatformFamily.CLASSIC_2))
+
+        classicVault.putFormatKey(SaveKeySlot.PSV_PS2_KEY_16, ByteArray(16) { (0x55 + it).toByte() })
+        assertTrue(classicVault.statusFlow.value.hasPs2PsvKeys)
+        assertTrue(classicVault.statusFlow.value.isPlatformSigningReady(SavePlatformFamily.CLASSIC_2))
     }
 
     @Test

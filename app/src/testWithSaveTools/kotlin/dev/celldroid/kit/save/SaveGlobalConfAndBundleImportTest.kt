@@ -11,6 +11,7 @@ import dev.celldroid.core.crypto.UnifiedKeyBundle
 import dev.celldroid.core.crypto.UserKeySet
 import dev.celldroid.core.crypto.UserKeyVault
 import dev.celldroid.core.crypto.UserKeyVaultStatus
+import dev.celldroid.kit.R
 import dev.celldroid.kit.crypto.AndroidUserKeyVault
 import dev.celldroid.kit.crypto.CrossVaultCoordinator
 import dev.celldroid.kit.crypto.InMemoryUserKeyVault
@@ -22,9 +23,17 @@ import dev.celldroid.kit.net.ConsoleFtpException
 import dev.celldroid.kit.net.FtpErrorCode
 import dev.celldroid.kit.net.FtpTargetConfig
 import dev.celldroid.kit.ui.screens.savetools.UnifiedSaveBundleOutcome
+import dev.celldroid.kit.ui.screens.savetools.readLocalFileBytesBounded
+import dev.celldroid.kit.ui.screens.savetools.saveSlotTextInput
+import dev.celldroid.kit.ui.screens.settings.KeyImportUiException
 import dev.celldroid.kit.ui.screens.settings.applyUnifiedKeyBundle
 import dev.celldroid.kit.ui.screens.settings.enforceSafDirectoryDepthLimit
+import dev.celldroid.kit.ui.screens.settings.hasNoSymlinkAncestors
 import dev.celldroid.kit.ui.screens.settings.importExternalKeysFileText
+import dev.celldroid.kit.ui.screens.settings.isVerifiedOpenedDirectoryIdentity
+import dev.celldroid.kit.ui.screens.settings.openAndReadSingleFileSecurely
+import dev.celldroid.kit.ui.screens.settings.readBoundedLocalFileBytes
+import dev.celldroid.kit.ui.screens.settings.readUnifiedKeyLocalDirectory
 import dev.celldroid.kit.ui.screens.settings.sanitizeErrorDetail
 import java.io.BufferedReader
 import java.io.BufferedWriter
@@ -38,6 +47,10 @@ import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -114,6 +127,7 @@ class SaveGlobalConfAndBundleImportTest {
             appendLine(kv("vmp_iv", synthByteList(8, 16)))
             appendLine(kv("vmp_salt", synthHex(9, 20)))
             appendLine(kv("psv_key", synthHex(10, 16)))
+            appendLine(kv("psv_ps2_key", synthHex(15, 16)))
             appendLine(kv("psv_iv", synthHex(11, 16)))
             appendLine(kv("psv_seed", synthHex(12, 20)))
             appendLine(kv("vme_key", synthHex(13, 16)))
@@ -122,11 +136,12 @@ class SaveGlobalConfAndBundleImportTest {
 
         val parsedSlots = parseGlobalConfFormatSlots(fullGlobalConf)
         try {
-            assertEquals(14, parsedSlots.size)
+            assertEquals(15, parsedSlots.size)
             assertArrayEquals(synthBytes(1, 16), parsedSlots[SaveKeySlot.PFD_SYSCON_MANAGER_16])
             assertArrayEquals(synthBytes(5, 8), parsedSlots[SaveKeySlot.PFD_AUTH_ID_8])
             assertArrayEquals(synthBytes(6, 4), parsedSlots[SaveKeySlot.PFD_ENTRY_PAD_4])
             assertArrayEquals(synthBytes(8, 16), parsedSlots[SaveKeySlot.VMP_IV_16])
+            assertArrayEquals(synthBytes(15, 16), parsedSlots[SaveKeySlot.PSV_PS2_KEY_16])
             assertArrayEquals(synthBytes(12, 20), parsedSlots[SaveKeySlot.PSV_SALT_20])
             assertArrayEquals(synthBytes(14, 48), parsedSlots[SaveKeySlot.PORTABLE_KIRK_BUNDLE])
         } finally {
@@ -142,17 +157,52 @@ class SaveGlobalConfAndBundleImportTest {
 
         for (vault in listOf<SaveProfileVault>(memVault, androidVault)) {
             val importedCount = vault.importGlobalConfBytes(fullGlobalConf.toByteArray(StandardCharsets.UTF_8))
-            assertEquals(14, importedCount)
+            assertEquals(15, importedCount)
             val st = vault.status()
             assertTrue("Nenhum perfil falso pode ser criado a partir de global.conf", st.profiles.isEmpty())
             assertTrue(st.hasFullPfdKeys)
             assertTrue(st.hasVmpKeys)
             assertTrue(st.hasPsvKeys)
+            assertTrue(st.hasPs2PsvKeys)
             assertTrue(st.hasVmeKey)
             assertTrue(st.hasPortableKirkKeys)
             assertArrayEquals(synthBytes(3, 20), vault.getFormatKey(SaveKeySlot.PFD_SFO_HASH_20))
             assertArrayEquals(synthBytes(6, 4), vault.getFormatKey(SaveKeySlot.PFD_ENTRY_PAD_4))
+            assertArrayEquals(synthBytes(15, 16), vault.getFormatKey(SaveKeySlot.PSV_PS2_KEY_16))
         }
+
+        // Valida aliases de PSV_PS2_KEY_16 em global.conf e extração via BinaryKeyBundleParser, além de prontidão sem salt20
+        for ((idx, alias) in listOf("psv_ps2_key_16", "psv_ps2_key", "psv_type2_key", "ps2_psv_key").withIndex()) {
+            val expected = synthBytes(200 + idx, 16)
+            val aliasText = buildString {
+                appendLine(kv(alias, synthHex(200 + idx, 16)))
+                appendLine(kv("psv_iv", synthHex(210 + idx, 16)))
+            }
+            val aliasVault = InMemorySaveProfileVault()
+            BinaryKeyBundleParser.parseEntriesUnified(
+                mapOf("slots_$idx.cfg" to aliasText.toByteArray(StandardCharsets.UTF_8)),
+            ).use { bundle ->
+                val summary = aliasVault.importUnifiedSaveBundle(bundle)
+                assertEquals(2, summary.formatSlotCount)
+            }
+            assertArrayEquals(expected, aliasVault.getFormatKey(SaveKeySlot.PSV_PS2_KEY_16))
+            assertTrue(aliasVault.status().hasPs2PsvKeys)
+            assertFalse(aliasVault.status().hasPsvKeys)
+            assertTrue(aliasVault.status().isPlatformSigningReady(SavePlatformFamily.CLASSIC_2))
+            assertFalse(aliasVault.status().isPlatformSigningReady(SavePlatformFamily.CLASSIC_1))
+        }
+
+        val vmpNoSaltVault = InMemorySaveProfileVault()
+        vmpNoSaltVault.importGlobalConfText("${kv("vmp_key", synthHex(220, 16))}\n${kv("vmp_iv", synthHex(221, 16))}")
+        assertTrue(vmpNoSaltVault.status().hasVmpKeys)
+        assertTrue(vmpNoSaltVault.status().isPlatformSigningReady(SavePlatformFamily.CLASSIC_1))
+
+        val psv1NoSaltVault = InMemorySaveProfileVault()
+        psv1NoSaltVault.importGlobalConfText("${kv("psv_key", synthHex(222, 16))}\n${kv("psv_iv", synthHex(223, 16))}")
+        assertTrue(psv1NoSaltVault.status().hasPsvKeys)
+        assertFalse(psv1NoSaltVault.status().hasPs2PsvKeys)
+        assertTrue(psv1NoSaltVault.status().isPlatformSigningReady(SavePlatformFamily.CLASSIC_1))
+        assertFalse(psv1NoSaltVault.status().isPlatformSigningReady(SavePlatformFamily.CLASSIC_2))
 
         // global.conf containing ONLY empty/zero user_id and console_id imports 0 slots and creates 0 profiles
         val zeroIdentityOnly = buildString {
@@ -1692,6 +1742,562 @@ class SaveGlobalConfAndBundleImportTest {
             }
             assertArrayEquals(synthBytes(42, 16), restartedSave.getFormatKey(SaveKeySlot.VME_KEY_16))
         }
+    }
+
+    @Test
+    fun localFileReadersRejectDirectSymlinksAncestorSymlinksDotDotAndPropagateCancellation() {
+        val realDir = tmp.newFolder("wave2c_real_dir")
+        val nestedDir = File(realDir, "nested/deeper").apply { mkdirs() }
+        val outsideDir = tmp.newFolder("wave2c_outside_dir")
+        val expectedBytes = synthBytes(71, 96)
+        val outsideBytes = synthBytes(72, 96)
+        val realFile = File(realDir, "keys.txt").apply { writeBytes(expectedBytes) }
+        val nestedFile = File(nestedDir, "global.conf").apply { writeBytes(expectedBytes) }
+        val outsideFile = File(outsideDir, "secret.txt").apply { writeBytes(outsideBytes) }
+
+        assertTrue(hasNoSymlinkAncestors(realFile.toPath()))
+        assertTrue(hasNoSymlinkAncestors(realFile.toPath(), trustedRootDir = realDir.toPath()))
+        assertArrayEquals(expectedBytes, readBoundedLocalFileBytes(realFile, 1024))
+        assertArrayEquals(expectedBytes, readLocalFileBytesBounded(realFile, 1024))
+
+        for (fallback in listOf(false, true)) {
+            assertArrayEquals(
+                expectedBytes,
+                readBoundedLocalFileBytes(realFile, 1024, trustedRootDir = null, forceFallback = fallback),
+            )
+            assertArrayEquals(
+                expectedBytes,
+                readBoundedLocalFileBytes(realFile, 1024, trustedRootDir = realDir.toPath(), forceFallback = fallback),
+            )
+            assertArrayEquals(
+                expectedBytes,
+                readBoundedLocalFileBytes(nestedFile, 1024, trustedRootDir = realDir.toPath(), forceFallback = fallback),
+            )
+            assertArrayEquals(
+                expectedBytes,
+                readLocalFileBytesBounded(realFile, 1024, forceFallback = fallback),
+            )
+            assertArrayEquals(
+                expectedBytes,
+                readLocalFileBytesBounded(nestedFile, 1024, forceFallback = fallback),
+            )
+
+            // 0. Size limit enforcement
+            try {
+                readBoundedLocalFileBytes(realFile, 32, trustedRootDir = null, forceFallback = fallback)
+                fail("Esperava KeyImportUiException para arquivo acima do limite (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_file_too_large, e.messageResId)
+            }
+            try {
+                readLocalFileBytesBounded(realFile, 32, forceFallback = fallback)
+                fail("Esperava IllegalArgumentException para arquivo acima do limite (fallback=$fallback)")
+            } catch (e: IllegalArgumentException) {
+                assertEquals("File exceeds limit", e.message)
+            }
+
+            // 0b. Relative path rejection
+            val relativeFile = File("relative_keys.txt")
+            try {
+                readBoundedLocalFileBytes(relativeFile, 1024, trustedRootDir = null, forceFallback = fallback)
+                fail("Esperava KeyImportUiException para caminho relativo (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            }
+            try {
+                readLocalFileBytesBounded(relativeFile, 1024, forceFallback = fallback)
+                fail("Esperava IllegalArgumentException para caminho relativo (fallback=$fallback)")
+            } catch (_: IllegalArgumentException) {
+                // esperado
+            }
+        }
+
+        // 1. Direct symlink to file
+        val directLink = Files.createSymbolicLink(
+            realDir.toPath().resolve("direct_symlink.txt"),
+            outsideFile.toPath(),
+        ).toFile()
+        assertFalse(hasNoSymlinkAncestors(directLink.toPath()))
+        for (fallback in listOf(false, true)) {
+            try {
+                readBoundedLocalFileBytes(directLink, 1024, trustedRootDir = null, forceFallback = fallback)
+                fail("Esperava KeyImportUiException para symlink direto (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            }
+            try {
+                readLocalFileBytesBounded(directLink, 1024, forceFallback = fallback)
+                fail("Esperava IllegalArgumentException para symlink direto em readLocalFileBytesBounded (fallback=$fallback)")
+            } catch (_: IllegalArgumentException) {
+                // esperado
+            }
+        }
+
+        // 2. Symlink in ancestor directory
+        val ancestorSymlinkDir = Files.createSymbolicLink(
+            tmp.root.toPath().resolve("wave2c_ancestor_symlink_dir"),
+            outsideDir.toPath(),
+        ).toFile()
+        val fileUnderAncestorSymlink = File(ancestorSymlinkDir, "secret.txt")
+        assertTrue(fileUnderAncestorSymlink.exists())
+        assertFalse(hasNoSymlinkAncestors(fileUnderAncestorSymlink.toPath()))
+        assertFalse(hasNoSymlinkAncestors(fileUnderAncestorSymlink.toPath(), trustedRootDir = tmp.root.toPath()))
+        assertFalse(hasNoSymlinkAncestors(fileUnderAncestorSymlink.toPath(), trustedRootDir = ancestorSymlinkDir.toPath()))
+        for (fallback in listOf(false, true)) {
+            try {
+                readBoundedLocalFileBytes(fileUnderAncestorSymlink, 1024, trustedRootDir = null, forceFallback = fallback)
+                fail("Esperava KeyImportUiException para symlink em diretório ancestral (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            }
+            try {
+                readBoundedLocalFileBytes(
+                    fileUnderAncestorSymlink,
+                    1024,
+                    trustedRootDir = tmp.root.toPath(),
+                    forceFallback = fallback,
+                )
+                fail("Esperava KeyImportUiException para symlink ancestral sob trustedRootDir (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            }
+            try {
+                readBoundedLocalFileBytes(
+                    fileUnderAncestorSymlink,
+                    1024,
+                    trustedRootDir = ancestorSymlinkDir.toPath(),
+                    forceFallback = fallback,
+                )
+                fail("Esperava KeyImportUiException quando trustedRootDir em si é symlink (fallback=$fallback)")
+            } catch (e: KeyImportUiException) {
+                assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            }
+            try {
+                readLocalFileBytesBounded(fileUnderAncestorSymlink, 1024, forceFallback = fallback)
+                fail("Esperava IllegalArgumentException para symlink ancestral em readLocalFileBytesBounded (fallback=$fallback)")
+            } catch (_: IllegalArgumentException) {
+                // esperado
+            }
+        }
+
+        // 3. Raw ".." path traversal segments (even when resolving back to a valid file)
+        for (dotDotCandidate in listOf(
+            File(realDir, "../wave2c_outside_dir/secret.txt"),
+            File(realDir, "../wave2c_real_dir/keys.txt"),
+        )) {
+            assertFalse(hasNoSymlinkAncestors(dotDotCandidate.toPath()))
+            for (fallback in listOf(false, true)) {
+                try {
+                    readBoundedLocalFileBytes(dotDotCandidate, 1024, trustedRootDir = null, forceFallback = fallback)
+                    fail("Esperava KeyImportUiException para caminho com '..': $dotDotCandidate (fallback=$fallback)")
+                } catch (e: KeyImportUiException) {
+                    assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+                }
+                try {
+                    readLocalFileBytesBounded(dotDotCandidate, 1024, forceFallback = fallback)
+                    fail("Esperava IllegalArgumentException para caminho com '..': $dotDotCandidate (fallback=$fallback)")
+                } catch (_: IllegalArgumentException) {
+                    // esperado
+                }
+            }
+        }
+
+        // 4. Cooperative CancellationException propagation during multi-chunk read (both secure & fallback modes)
+        val smallChunkBytes = synthBytes(72, 10)
+        val smallChunkFile = File(realDir, "small_chunk.bin").apply {
+            writeBytes(smallChunkBytes)
+        }
+        val multiChunkBytes = synthBytes(73, 24 * 1024)
+        val multiChunkFile = File(realDir, "multi_chunk.bin").apply {
+            writeBytes(multiChunkBytes)
+        }
+        for (fallback in listOf(false, true)) {
+            val smallCallsCounter = AtomicInteger(0)
+            val smallRead = readLocalFileBytesBounded(smallChunkFile, 65_536, forceFallback = fallback) {
+                smallCallsCounter.incrementAndGet()
+            }
+            assertArrayEquals(smallChunkBytes, smallRead)
+            smallRead.fill(0)
+            val smallCalls = smallCallsCounter.get()
+
+            val totalCallsCounter = AtomicInteger(0)
+            val fullRead = readLocalFileBytesBounded(multiChunkFile, 65_536, forceFallback = fallback) {
+                totalCallsCounter.incrementAndGet()
+            }
+            assertArrayEquals(multiChunkBytes, fullRead)
+            fullRead.fill(0)
+            val totalCalls = totalCallsCounter.get()
+
+            assertTrue(
+                "Esperava totalCalls ($totalCalls) > smallCalls ($smallCalls) com ao menos 2 leituras extras de bloco (fallback=$fallback)",
+                totalCalls >= smallCalls + 2,
+            )
+
+            val cancelTargets = linkedSetOf(
+                if (fallback) (totalCalls / 2) + 1 else totalCalls - 2,
+                totalCalls - 1,
+            )
+            for (cancelAt in cancelTargets) {
+                val cancelCalls = AtomicInteger(0)
+                try {
+                    readLocalFileBytesBounded(multiChunkFile, 65_536, forceFallback = fallback) {
+                        if (cancelCalls.incrementAndGet() == cancelAt) {
+                            throw CancellationException("Cancelado durante readLocalFileBytesBounded (fallback=$fallback, call=$cancelAt)")
+                        }
+                    }
+                    fail("Esperava propagação de CancellationException em readLocalFileBytesBounded (fallback=$fallback, call=$cancelAt)")
+                } catch (ce: CancellationException) {
+                    assertEquals(
+                        "Cancelado durante readLocalFileBytesBounded (fallback=$fallback, call=$cancelAt)",
+                        ce.message,
+                    )
+                    assertEquals(cancelAt, cancelCalls.get())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun localFileAndDirectoryReadersDetectToctouSwapInSecureAndFallbackModes() {
+        // 1. Troca da folha durante leitura multi-chunk detectada em ambos os modos (SecureDirectoryStream e fallback)
+        for (fallback in listOf(false, true)) {
+            val workDir = tmp.newFolder("wave3c_leaf_swap_$fallback")
+            val target = File(workDir, "global.conf").apply {
+                writeBytes(synthBytes(74, 24_576))
+            }
+            val swapped = AtomicBoolean(false)
+            val readLoopTicks = AtomicInteger(0)
+            try {
+                openAndReadSingleFileSecurely(
+                    file = target,
+                    maxBytes = 65_536,
+                    trustedRootDir = workDir,
+                    forceFallback = fallback,
+                    onCheckCancel = {
+                        // Aguarda entrar no loop de leitura para substituir a folha por novo inode
+                        val tick = readLoopTicks.incrementAndGet()
+                        val swapThreshold = if (fallback) 5 else 4
+                        if (tick == swapThreshold && swapped.compareAndSet(false, true)) {
+                            assertTrue(target.delete())
+                            target.writeBytes(synthBytes(75, 24_576))
+                        }
+                    },
+                    onExceedSize = { IllegalStateException("exceed") },
+                    onOpenError = { IllegalArgumentException("toctou_leaf_swap") },
+                )
+                fail("Esperava detecção de troca TOCTOU da folha (fallback=$fallback)")
+            } catch (e: IllegalArgumentException) {
+                assertEquals("toctou_leaf_swap", e.message)
+                assertTrue("A substituição da folha deve ter ocorrido durante a leitura", swapped.get())
+            }
+        }
+
+        // 2. Modo fallback: troca de diretório ancestral (novo inode/fileKey) durante leitura detectada por dirKeysBefore
+        val ancestorTestRoot = tmp.newFolder("wave3c_ancestor_swap")
+        val parentDir = File(ancestorTestRoot, "sub/inner").apply { mkdirs() }
+        val originalSub = File(ancestorTestRoot, "sub")
+        val movedSub = File(ancestorTestRoot, "sub_moved")
+        val targetInSub = File(parentDir, "games.conf").apply {
+            writeBytes(synthBytes(76, 24_576))
+        }
+        val ancestorSwapped = AtomicBoolean(false)
+        val ancestorTicks = AtomicInteger(0)
+        try {
+            readBoundedLocalFileBytes(
+                file = targetInSub,
+                maxBytes = 65_536,
+                trustedRootDir = ancestorTestRoot.toPath(),
+                forceFallback = true,
+            ) {
+                // Após capturar dirKeysBefore (3 dirs + leaf) e abrir o stream, troca o diretório ancestral "sub"
+                if (ancestorTicks.incrementAndGet() == 7 && ancestorSwapped.compareAndSet(false, true)) {
+                    assertTrue(originalSub.renameTo(movedSub))
+                    val replacementInner = File(ancestorTestRoot, "sub/inner").apply { mkdirs() }
+                    File(replacementInner, "games.conf").writeBytes(synthBytes(76, 24_576))
+                }
+            }
+            fail("Esperava KeyImportUiException ao trocar diretório ancestral no modo fallback")
+        } catch (e: KeyImportUiException) {
+            assertEquals(R.string.keys_error_open_selected_file, e.messageResId)
+            assertTrue("A substituição do diretório ancestral deve ter ocorrido durante a leitura", ancestorSwapped.get())
+        }
+
+        // 3. readUnifiedKeyLocalDirectory (fallback): troca de diretório visitado durante enumeração detectada por fileKey()
+        val dirSwapRoot = tmp.newFolder("wave3c_dir_enum_swap")
+        val subDir = File(dirSwapRoot, "nested").apply { mkdirs() }
+        val movedNested = File(dirSwapRoot, "nested_moved")
+        File(dirSwapRoot, "global.conf").writeText(kv("vme_key", synthHex(77, 16)))
+        File(subDir, "games.conf").writeText("[BLES00001]\n${kv("secure_file_id:*", synthHex(78, 16))}\n")
+        val dirSwapped = AtomicBoolean(false)
+        val outEntries = LinkedHashMap<String, ByteArray>()
+        var previouslyLoadedBuf: ByteArray? = null
+        var ticksAfterGlobalLoaded = 0
+        try {
+            readUnifiedKeyLocalDirectory(
+                rootDir = dirSwapRoot,
+                outEntries = outEntries,
+                trustedRootDir = dirSwapRoot.toPath(),
+                forceFallback = true,
+            ) {
+                // "global.conf" ordena antes de "nested"; assim que global.conf for carregado,
+                // aguarda entrar na enumeração de "nested" (3º tick após global.conf: loop filho, topo visitFallback, 1º filho do stream)
+                if (outEntries.containsKey("global.conf")) {
+                    if (previouslyLoadedBuf == null) {
+                        previouslyLoadedBuf = outEntries["global.conf"]
+                    }
+                    ticksAfterGlobalLoaded++
+                    if (ticksAfterGlobalLoaded == 3 && dirSwapped.compareAndSet(false, true)) {
+                        assertTrue(subDir.renameTo(movedNested))
+                        assertTrue(subDir.mkdirs())
+                    }
+                }
+            }
+            fail("Esperava KeyImportUiException ao trocar subdiretório durante enumeração em fallback")
+        } catch (e: KeyImportUiException) {
+            assertEquals(R.string.keys_error_open_selected_folder, e.messageResId)
+            assertTrue("A troca do subdiretório deve ter ocorrido", dirSwapped.get())
+            assertTrue("Entradas parciais devem ser limpas após falha de identidade do diretório", outEntries.isEmpty())
+            assertNotNull(previouslyLoadedBuf)
+            assertTrue(
+                "Buffer previamente lido deve ser zerado ao detectar violação de identidade do diretório",
+                previouslyLoadedBuf!!.all { it == 0.toByte() },
+            )
+        }
+    }
+
+    @Test
+    fun localDirectoryReaderRejectsAncestorSymlinkCountsIgnoredEntriesBeforeFilterAndPropagatesCancellation() {
+        val outsideDir = tmp.newFolder("wave2c_dir_outside").apply {
+            File(this, "global.conf").writeText(kv("vme_key", synthHex(81, 16)))
+        }
+        val validDir = tmp.newFolder("wave2c_dir_valid")
+        val nestedDir = File(validDir, "sub").apply { mkdirs() }
+        val expectedGlobal = kv("vme_key", synthHex(82, 16)).toByteArray(StandardCharsets.UTF_8)
+        val expectedGames = "[BLES00001]\n${kv("secure_file_id:*", synthHex(83, 16))}\n".toByteArray(StandardCharsets.UTF_8)
+        File(validDir, "global.conf").writeBytes(expectedGlobal)
+        File(nestedDir, "games.conf").writeBytes(expectedGames)
+        File(validDir, "._metadata").writeBytes(ByteArray(12) { 0x42 })
+        Files.createSymbolicLink(validDir.toPath().resolve("symlink_out"), outsideDir.toPath())
+
+        for (fallback in listOf(false, true)) {
+            val loaded = LinkedHashMap<String, ByteArray>()
+            readUnifiedKeyLocalDirectory(
+                rootDir = validDir,
+                outEntries = loaded,
+                trustedRootDir = null,
+                forceFallback = fallback,
+            )
+            assertEquals(setOf("global.conf", "sub/games.conf"), loaded.keys)
+            assertArrayEquals(expectedGlobal, loaded["global.conf"])
+            assertArrayEquals(expectedGames, loaded["sub/games.conf"])
+            loaded.values.forEach { it.fill(0) }
+        }
+
+        // 1. Ancestor symlink directory (root itself is symlink AND real subdirectory reached via symlink parent)
+        val symlinkParent = Files.createSymbolicLink(
+            tmp.root.toPath().resolve("wave2c_dir_symlink_parent"),
+            validDir.toPath(),
+        ).toFile()
+        val realSubViaSymlinkAncestor = File(symlinkParent, "sub")
+        assertTrue(realSubViaSymlinkAncestor.isDirectory)
+        for (unsafeDir in listOf(symlinkParent, realSubViaSymlinkAncestor, File(validDir, "../wave2c_dir_valid"))) {
+            for (fallback in listOf(false, true)) {
+                val out = LinkedHashMap<String, ByteArray>()
+                try {
+                    readUnifiedKeyLocalDirectory(
+                        rootDir = unsafeDir,
+                        outEntries = out,
+                        trustedRootDir = null,
+                        forceFallback = fallback,
+                    )
+                    fail("Esperava KeyImportUiException para pasta insegura ($unsafeDir, fallback=$fallback)")
+                } catch (e: KeyImportUiException) {
+                    assertEquals(R.string.keys_error_open_selected_folder, e.messageResId)
+                }
+                assertTrue(out.isEmpty())
+            }
+        }
+
+        // 2. Ignored AppleDouble `._*` files MUST count toward BinaryKeyBundleParser.MAX_ENTRY_COUNT before filtering
+        val floodDir = tmp.newFolder("wave2c_dir_flood_ignored")
+        File(floodDir, "global.conf").writeBytes(expectedGlobal)
+        for (i in 0 until BinaryKeyBundleParser.MAX_ENTRY_COUNT) {
+            File(floodDir, "._ignored_%04d.bin".format(i)).writeBytes(byteArrayOf(0x01))
+        }
+        for (fallback in listOf(false, true)) {
+            val out = LinkedHashMap<String, ByteArray>()
+            try {
+                readUnifiedKeyLocalDirectory(
+                    rootDir = floodDir,
+                    outEntries = out,
+                    trustedRootDir = null,
+                    forceFallback = fallback,
+                )
+                fail("Esperava KeyParseException(BUNDLE_TOO_LARGE) com flood de ._* (fallback=$fallback)")
+            } catch (e: KeyParseException) {
+                assertEquals(KeyParseErrorKind.BUNDLE_TOO_LARGE, e.kind)
+            }
+            assertTrue("Saída parcial deve ser limpa ao estourar MAX_ENTRY_COUNT", out.isEmpty())
+        }
+
+        // 3. Cooperative cancellation propagates and wipes already collected sensitive buffers
+        val cancelDir = tmp.newFolder("wave2c_dir_cancel")
+        File(cancelDir, "global.conf").writeBytes(expectedGlobal)
+        File(cancelDir, "games.conf").writeBytes(expectedGames)
+        for (fallback in listOf(false, true)) {
+            val out = LinkedHashMap<String, ByteArray>()
+            var firstBufferRef: ByteArray? = null
+            try {
+                readUnifiedKeyLocalDirectory(
+                    rootDir = cancelDir,
+                    outEntries = out,
+                    trustedRootDir = null,
+                    forceFallback = fallback,
+                ) {
+                    if (out.isNotEmpty()) {
+                        firstBufferRef = out.values.first()
+                        throw CancellationException("Cancelado durante leitura de diretório")
+                    }
+                }
+                fail("Esperava CancellationException durante leitura de diretório (fallback=$fallback)")
+            } catch (ce: CancellationException) {
+                assertEquals("Cancelado durante leitura de diretório", ce.message)
+            }
+            assertTrue(out.isEmpty())
+            assertNotNull(firstBufferRef)
+            assertTrue("Buffer parcial deve ser zerado em caso de cancelamento", firstBufferRef!!.all { it == 0.toByte() })
+        }
+    }
+
+    @Test
+    fun saveSlotTextInputRejectsOversizedInputsWithoutTruncationAndPreservesExistingSlot() {
+        val vault = InMemorySaveProfileVault()
+        val existingVme = synthBytes(91, 16)
+        vault.putFormatKey(SaveKeySlot.VME_KEY_16, existingVme)
+
+        // 1. Hex slot with 4,097 chars (including valid 32-hex padded with spaces that would succeed if truncated/trimmed early)
+        val validHex32 = synthHex(92, 16)
+        val paddedHex4097 = validHex32 + " ".repeat(4_097 - validHex32.length)
+        assertEquals(4_097, paddedHex4097.length)
+        for (oversizedHex in listOf(paddedHex4097, "A".repeat(4_097))) {
+            try {
+                saveSlotTextInput(vault, SaveKeySlot.VME_KEY_16, oversizedHex)
+                fail("Esperava SaveVaultException(INPUT_TOO_LARGE) para 4.097 chars em slot hex")
+            } catch (e: SaveVaultException) {
+                assertEquals(SaveVaultErrorKind.INPUT_TOO_LARGE, e.kind)
+            }
+        }
+        assertArrayEquals("Slot existente não deve ser alterado", existingVme, vault.getFormatKey(SaveKeySlot.VME_KEY_16))
+
+        // Exact 4,096 chars with valid 32-hex + trailing spaces still succeeds cleanly
+        val exact4096 = validHex32 + " ".repeat(4_096 - validHex32.length)
+        assertEquals(4_096, exact4096.length)
+        saveSlotTextInput(vault, SaveKeySlot.VME_KEY_16, exact4096)
+        assertArrayEquals(synthBytes(92, 16), vault.getFormatKey(SaveKeySlot.VME_KEY_16))
+
+        // 2. PORTABLE_KIRK_BUNDLE with 16,385 chars (both raw hex and structured text) -> INPUT_TOO_LARGE without truncation
+        val structuredPrefix = "kirk7_00 = ${synthHex(93, 16)}\n;"
+        val oversizedStructured16385 = structuredPrefix + "x".repeat(16_385 - structuredPrefix.length)
+        assertEquals(16_385, oversizedStructured16385.length)
+        for (oversizedPortable in listOf("B".repeat(16_385), oversizedStructured16385)) {
+            try {
+                saveSlotTextInput(vault, SaveKeySlot.PORTABLE_KIRK_BUNDLE, oversizedPortable)
+                fail("Esperava SaveVaultException(INPUT_TOO_LARGE) para 16.385 chars em PORTABLE_KIRK_BUNDLE")
+            } catch (e: SaveVaultException) {
+                assertEquals(SaveVaultErrorKind.INPUT_TOO_LARGE, e.kind)
+            }
+        }
+        assertNull(vault.getFormatKey(SaveKeySlot.PORTABLE_KIRK_BUNDLE))
+
+        // 3. CancellationException propagates without modifying vault
+        try {
+            saveSlotTextInput(vault, SaveKeySlot.VME_KEY_16, synthHex(94, 16)) {
+                throw CancellationException("Cancelado antes de gravar slot")
+            }
+            fail("Esperava CancellationException em saveSlotTextInput")
+        } catch (ce: CancellationException) {
+            assertEquals("Cancelado antes de gravar slot", ce.message)
+        }
+        assertArrayEquals(synthBytes(92, 16), vault.getFormatKey(SaveKeySlot.VME_KEY_16))
+    }
+
+    @Test
+    fun isVerifiedOpenedDirectoryIdentityFailsClosedOnMissingAttrsKeysSymlinksNonDirsAndMismatches() {
+        fun fakeAttrs(
+            isDirectory: Boolean = true,
+            isSymbolicLink: Boolean = false,
+            fileKey: Any? = "dir-key-1",
+        ): BasicFileAttributes = object : BasicFileAttributes {
+            private val zeroTime = FileTime.fromMillis(0L)
+            override fun lastModifiedTime(): FileTime = zeroTime
+            override fun lastAccessTime(): FileTime = zeroTime
+            override fun creationTime(): FileTime = zeroTime
+            override fun isRegularFile(): Boolean = !isDirectory && !isSymbolicLink
+            override fun isDirectory(): Boolean = isDirectory
+            override fun isSymbolicLink(): Boolean = isSymbolicLink
+            override fun isOther(): Boolean = false
+            override fun size(): Long = 0L
+            override fun fileKey(): Any? = fileKey
+        }
+
+        // Fail-closed: openedAttrs == null
+        assertFalse(isVerifiedOpenedDirectoryIdentity(openedAttrs = null, expectedKey = "dir-key-1"))
+        assertFalse(isVerifiedOpenedDirectoryIdentity(openedAttrs = null, expectedKey = null))
+
+        // Fail-closed: expectedKey == null
+        assertFalse(isVerifiedOpenedDirectoryIdentity(openedAttrs = fakeAttrs(fileKey = "dir-key-1"), expectedKey = null))
+        assertFalse(isVerifiedOpenedDirectoryIdentity(openedAttrs = fakeAttrs(fileKey = null), expectedKey = null))
+
+        // Fail-closed: openedAttrs.fileKey() == null
+        assertFalse(isVerifiedOpenedDirectoryIdentity(openedAttrs = fakeAttrs(fileKey = null), expectedKey = "dir-key-1"))
+
+        // Fail-closed: isSymbolicLink == true
+        assertFalse(
+            isVerifiedOpenedDirectoryIdentity(
+                openedAttrs = fakeAttrs(isDirectory = true, isSymbolicLink = true, fileKey = "dir-key-1"),
+                expectedKey = "dir-key-1",
+            ),
+        )
+        assertFalse(
+            isVerifiedOpenedDirectoryIdentity(
+                openedAttrs = fakeAttrs(isDirectory = false, isSymbolicLink = true, fileKey = "dir-key-1"),
+                expectedKey = "dir-key-1",
+            ),
+        )
+
+        // Fail-closed: isDirectory == false
+        assertFalse(
+            isVerifiedOpenedDirectoryIdentity(
+                openedAttrs = fakeAttrs(isDirectory = false, isSymbolicLink = false, fileKey = "dir-key-1"),
+                expectedKey = "dir-key-1",
+            ),
+        )
+
+        // Fail-closed: mismatched fileKey()
+        assertFalse(
+            isVerifiedOpenedDirectoryIdentity(
+                openedAttrs = fakeAttrs(isDirectory = true, isSymbolicLink = false, fileKey = "dir-key-2"),
+                expectedKey = "dir-key-1",
+            ),
+        )
+
+        // Valid: real non-symlink directory with matching non-null fileKey()
+        assertTrue(
+            isVerifiedOpenedDirectoryIdentity(
+                openedAttrs = fakeAttrs(isDirectory = true, isSymbolicLink = false, fileKey = "dir-key-1"),
+                expectedKey = "dir-key-1",
+            ),
+        )
+
+        // Also cross-check against real filesystem BasicFileAttributes
+        val dirA = tmp.newFolder("wave5c_dir_a")
+        val dirB = tmp.newFolder("wave5c_dir_b")
+        val attrsA = Files.readAttributes(dirA.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        val attrsB = Files.readAttributes(dirB.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        assertNotNull(attrsA.fileKey())
+        assertNotNull(attrsB.fileKey())
+        assertTrue(isVerifiedOpenedDirectoryIdentity(attrsA, attrsA.fileKey()))
+        assertFalse(isVerifiedOpenedDirectoryIdentity(attrsA, attrsB.fileKey()))
     }
 
     private fun assertRecoveryPending(block: () -> Any?) {

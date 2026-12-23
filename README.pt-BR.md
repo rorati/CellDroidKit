@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.4.0" src="https://img.shields.io/badge/Vers%C3%A3o-v1.4.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Versão: v1.4.1" src="https://img.shields.io/badge/Vers%C3%A3o-v1.4.1-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Idiomas: PT-BR / EN / ES" src="https://img.shields.io/badge/Idiomas-PT--BR%20%2F%20EN%20%2F%20ES-0070D1?style=flat-square">
@@ -98,7 +98,7 @@ Abra o histórico detalhado de tarefas em qualquer aba. Em Configurações, arra
 
 ## Ferramentas opcionais
 
-Estes módulos usam a API 2 do CellDroidKit 1.4.0. PKG Studio, ISO Tools e Save Tools já vêm no app.
+Estes módulos usam a API 2 do CellDroidKit 1.4.1. PKG Studio, ISO Tools e Save Tools já vêm no app.
 
 | Módulo | O que você pode fazer | Acesso |
 |---|---|---|

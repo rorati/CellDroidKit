@@ -688,7 +688,7 @@ fun SaveClassicsTabScreen(
                             ) {
                                 Text(stringResource(R.string.save_cont_extract_psv_vmp_cta))
                             }
-                            if (!vaultStatus.hasPsvKeys || !vaultStatus.hasVmpKeys) {
+                            if (!vaultStatus.hasPsvKeys || !vaultStatus.hasPs2PsvKeys || !vaultStatus.hasVmpKeys) {
                                 MissingRequirementCallout(
                                     hint = stringResource(R.string.save_missing_keys_hint),
                                     ctaLabel = stringResource(R.string.save_cta_open_keys),
@@ -708,7 +708,7 @@ fun SaveClassicsTabScreen(
                                 }
                                 FilledTonalButton(
                                     onClick = onPickPsuToSignPsv,
-                                    enabled = vaultStatus.hasPsvKeys && !session.isBusy,
+                                    enabled = vaultStatus.hasPs2PsvKeys && !session.isBusy,
                                     shapes = ButtonDefaults.shapes(),
                                 ) {
                                     Text(stringResource(R.string.save_cont_sign_psv2_cta))

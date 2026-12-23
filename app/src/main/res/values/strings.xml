@@ -1904,4 +1904,9 @@
     <string name="modules_corrupt_desc_removable">Corrupted installation. Remove this module to continue.</string>
     <string name="modules_corrupt_desc_repairable">Corrupted installation. Repair from the catalog or remove this module.</string>
     <string name="modules_corrupt_repair_blocked">Cannot repair %1$s automatically. Remove the corrupted module first.</string>
+
+    <!-- CellDroidKit 1.4.1 -->
+    <string name="app_update_install_launch_failed">Could not open the system installer for this update.</string>
+    <string name="keys_pick_file_title">Select key file</string>
+    <string name="keys_pick_folder_title">Select keys folder</string>
 </resources>

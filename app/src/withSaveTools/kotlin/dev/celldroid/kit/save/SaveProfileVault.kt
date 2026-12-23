@@ -61,6 +61,7 @@ enum class SaveKeySlot(
     PSV_SALT_20(expectedBytes = 20, family = SavePlatformFamily.CLASSIC_1),
     VME_KEY_16(expectedBytes = 16, family = SavePlatformFamily.CLASSIC_2),
     PORTABLE_KIRK_BUNDLE(expectedBytes = null, family = SavePlatformFamily.PORTABLE),
+    PSV_PS2_KEY_16(expectedBytes = 16, family = SavePlatformFamily.CLASSIC_2),
     ;
 
     fun isValidSize(byteLength: Int): Boolean =
@@ -91,13 +92,16 @@ enum class SaveKeySlot(
         val REQUIRED_VMP_SLOTS: Set<SaveKeySlot> = setOf(
             VMP_KEY_16,
             VMP_IV_16,
-            VMP_SALT_20,
         )
 
         val REQUIRED_PSV_SLOTS: Set<SaveKeySlot> = setOf(
             PSV_KEY_16,
             PSV_IV_16,
-            PSV_SALT_20,
+        )
+
+        val REQUIRED_PSV_CLASSIC2_SLOTS: Set<SaveKeySlot> = setOf(
+            PSV_PS2_KEY_16,
+            PSV_IV_16,
         )
     }
 }
@@ -418,6 +422,9 @@ data class SaveVaultStatus(
     val hasPsvKeys: Boolean
         get() = presentKeySlots.containsAll(SaveKeySlot.REQUIRED_PSV_SLOTS)
 
+    val hasPs2PsvKeys: Boolean
+        get() = presentKeySlots.containsAll(SaveKeySlot.REQUIRED_PSV_CLASSIC2_SLOTS)
+
     val hasVmeKey: Boolean
         get() = SaveKeySlot.VME_KEY_16 in presentKeySlots
 
@@ -427,7 +434,7 @@ data class SaveVaultStatus(
     fun isPlatformSigningReady(family: SavePlatformFamily): Boolean = when (family) {
         SavePlatformFamily.CONSOLE -> hasCorePfdKeys
         SavePlatformFamily.CLASSIC_1 -> hasVmpKeys || hasPsvKeys
-        SavePlatformFamily.CLASSIC_2 -> hasPsvKeys || hasVmeKey
+        SavePlatformFamily.CLASSIC_2 -> hasPs2PsvKeys || hasVmeKey
         SavePlatformFamily.PORTABLE -> hasPortableKirkKeys
     }
 }
@@ -900,6 +907,7 @@ object SaveGameConfigParser {
             "VMP_IV" -> SaveKeySlot.VMP_IV_16
             "VMP_SALT", "VMP_SEED", "VMP_WORK_KEY" -> SaveKeySlot.VMP_SALT_20
             "PSV_KEY" -> SaveKeySlot.PSV_KEY_16
+            "PSV_PS2_KEY", "PSV_TYPE2_KEY", "PS2_PSV_KEY" -> SaveKeySlot.PSV_PS2_KEY_16
             "PSV_IV" -> SaveKeySlot.PSV_IV_16
             "PSV_SALT", "PSV_SEED", "PSV_WORK_KEY" -> SaveKeySlot.PSV_SALT_20
             "VME_KEY", "VMC_KEY" -> SaveKeySlot.VME_KEY_16

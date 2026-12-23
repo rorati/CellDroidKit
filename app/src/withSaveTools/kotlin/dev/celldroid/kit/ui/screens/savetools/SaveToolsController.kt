@@ -2321,31 +2321,62 @@ class SaveToolsController(
             ) { srcDir, stagingOut ->
                 val tempDecRoot = Files.createTempDirectory(workStagingRoot("fuse_dec").toPath(), "fuse_")
                 val tempDec = File(tempDecRoot.toFile(), srcDir.name)
+                var snapshot: SaveVaultSnapshot? = null
+                var activeFuse: ByteArray? = null
+                var targetFuse16: ByteArray? = null
+                var bundle: ByteArray? = null
+                var sourceKeys: PortableCryptoKeys? = null
+                var targetKeys: PortableCryptoKeys? = null
+                var gameKey16: ByteArray? = null
                 try {
-                    withPortableKeys(srcDir.name) { keys, gameKey16 ->
-                        if (keys.fuseId16 == null) {
-                            throw SaveKitException(SaveErrorCode.MISSING_KEY)
-                        }
-                        PsvVmpVmeAndPortableEngine.decryptPortableData(
-                            sourceDir = srcDir,
-                            destDir = tempDec,
-                            keys = keys,
-                            gameKey16 = gameKey16,
-                        )
-                        val protectedFiles = current.portableInspection?.listedFiles
-                            ?.mapTo(LinkedHashSet()) { it.fileName }
-                            ?.takeIf { it.isNotEmpty() }
-                            ?: setOf("DATA.BIN")
-                        PsvVmpVmeAndPortableEngine.encryptPortableData(
-                            sourceDir = tempDec,
-                            destDir = stagingOut,
-                            mode = targetMode,
-                            keys = keys,
-                            gameKey16 = gameKey16,
-                            protectedFileNames = protectedFiles,
-                        )
+                    val loadedSnapshot = saveVault.loadSnapshot()
+                        ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    snapshot = loadedSnapshot
+                    val active = resolveStrictActiveProfile(loadedSnapshot)
+                    activeFuse = active?.fuseIdBytesOrNull()
+                        ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    targetFuse16 = when (activeFuse.size) {
+                        16 -> activeFuse.copyOf()
+                        8 -> ByteArray(16).also { activeFuse.copyInto(it, 0, 0, 8) }
+                        else -> throw SaveKitException(SaveErrorCode.INVALID_INPUT)
                     }
+                    bundle = loadedSnapshot.formatKey(SaveKeySlot.PORTABLE_KIRK_BUNDLE)
+                        ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
+                    val parsedSource = PortableCryptoKeys.fromKirkBundle(bundle, fuseId16 = null)
+                    sourceKeys = try {
+                        parsedSource.withoutKirk5FuseKey()
+                    } finally {
+                        parsedSource.clear()
+                    }
+                    targetKeys = PortableCryptoKeys.fromKirkBundle(bundle, fuseId16 = targetFuse16)
+                    gameKey16 = decodeManualTitleKeyOrNull() ?: loadedSnapshot.portableGameKey(srcDir.name)
+
+                    PsvVmpVmeAndPortableEngine.decryptPortableData(
+                        sourceDir = srcDir,
+                        destDir = tempDec,
+                        keys = sourceKeys,
+                        gameKey16 = gameKey16,
+                    )
+                    val protectedFiles = current.portableInspection?.listedFiles
+                        ?.mapTo(LinkedHashSet()) { it.fileName }
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: setOf("DATA.BIN")
+                    PsvVmpVmeAndPortableEngine.encryptPortableData(
+                        sourceDir = tempDec,
+                        destDir = stagingOut,
+                        mode = targetMode,
+                        keys = targetKeys,
+                        gameKey16 = gameKey16,
+                        protectedFileNames = protectedFiles,
+                    )
                 } finally {
+                    gameKey16?.fill(0)
+                    sourceKeys?.clear()
+                    targetKeys?.clear()
+                    targetFuse16?.fill(0)
+                    activeFuse?.fill(0)
+                    bundle?.fill(0)
+                    snapshot?.clear()
                     deleteTreeQuietly(tempDecRoot)
                 }
             }
@@ -4085,8 +4116,13 @@ class SaveToolsController(
         runOperation {
             val outFile = withContext(ioDispatcher) {
                 val mcsBytes = readRegularFileBytesBounded(cleanMcs, MAX_CLASSIC1_BYTES)
-                withSymmetricSlots(SaveKeySlot.PSV_KEY_16, SaveKeySlot.PSV_IV_16, SaveKeySlot.PSV_SALT_20) { k, iv, salt ->
-                    val signed = PsvVmpVmeAndPortableEngine.signPs1Psv(mcsBytes, k, iv, salt)
+                withSymmetricSlots(SaveKeySlot.PSV_KEY_16, SaveKeySlot.PSV_IV_16) { k, iv ->
+                    val signed = PsvVmpVmeAndPortableEngine.signPs1Psv(
+                        mcsBytes = mcsBytes,
+                        key16 = k,
+                        iv16 = iv,
+                        deterministicHeaderSalt20 = null,
+                    )
                     val out = allocateUniqueFile(defaultSubdir(SaveToolsSubdir.EXPORTED), cleanMcs.nameWithoutExtension, ".PSV")
                     currentCoroutineContext().ensureActive()
                     writeBytesAtomically(out, signed)
@@ -4104,8 +4140,13 @@ class SaveToolsController(
         runOperation {
             val outFile = withContext(ioDispatcher) {
                 val psuBytes = readRegularFileBytesBounded(cleanPsu, MAX_CONTAINER_FILE_BYTES)
-                withSymmetricSlots(SaveKeySlot.PSV_KEY_16, SaveKeySlot.PSV_IV_16, SaveKeySlot.PSV_SALT_20) { k, iv, salt ->
-                    val signed = PsvVmpVmeAndPortableEngine.signPs2Psv(psuBytes, k, iv, salt)
+                withSymmetricSlots(SaveKeySlot.PSV_PS2_KEY_16, SaveKeySlot.PSV_IV_16) { k, iv ->
+                    val signed = PsvVmpVmeAndPortableEngine.signPs2Psv(
+                        psuBytes = psuBytes,
+                        ps2Key16 = k,
+                        iv16 = iv,
+                        deterministicHeaderSalt20 = null,
+                    )
                     val out = allocateUniqueFile(defaultSubdir(SaveToolsSubdir.EXPORTED), cleanPsu.nameWithoutExtension, ".PSV")
                     currentCoroutineContext().ensureActive()
                     writeBytesAtomically(out, signed)
@@ -4123,13 +4164,18 @@ class SaveToolsController(
         runOperation {
             val outFile = withContext(ioDispatcher) {
                 val raw = readRegularFileBytesBounded(cleanMcrFile, MAX_CLASSIC1_BYTES)
-                withSymmetricSlots(SaveKeySlot.VMP_KEY_16, SaveKeySlot.VMP_IV_16, SaveKeySlot.VMP_SALT_20) { k, iv, salt ->
+                withSymmetricSlots(SaveKeySlot.VMP_KEY_16, SaveKeySlot.VMP_IV_16) { k, iv ->
                     val cleanMcr = if (raw.size == Classic1CardEngine.GME_TOTAL_BYTES) {
                         Classic1CardEngine.convertGmeToMcr(raw)
                     } else {
                         raw
                     }
-                    val signed = PsvVmpVmeAndPortableEngine.createAndSignVmp(cleanMcr, k, iv, salt)
+                    val signed = PsvVmpVmeAndPortableEngine.createAndSignVmp(
+                        mcrBytes = cleanMcr,
+                        key16 = k,
+                        iv16 = iv,
+                        deterministicHeaderSalt20 = null,
+                    )
                     val out = allocateUniqueFile(defaultSubdir(SaveToolsSubdir.CARDS), cleanMcrFile.nameWithoutExtension, ".VMP")
                     currentCoroutineContext().ensureActive()
                     writeBytesAtomically(out, signed)
@@ -6036,22 +6082,18 @@ class SaveToolsController(
     private inline fun <T> withSymmetricSlots(
         keySlot: SaveKeySlot,
         ivSlot: SaveKeySlot,
-        saltSlot: SaveKeySlot,
-        block: (ByteArray, ByteArray, ByteArray) -> T,
+        block: (ByteArray, ByteArray) -> T,
     ): T {
         val snapshot = saveVault.loadSnapshot() ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
         var k: ByteArray? = null
         var iv: ByteArray? = null
-        var salt: ByteArray? = null
         return try {
             k = snapshot.formatKey(keySlot) ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
             iv = snapshot.formatKey(ivSlot) ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
-            salt = snapshot.formatKey(saltSlot) ?: throw SaveKitException(SaveErrorCode.MISSING_KEY)
-            block(k, iv, salt)
+            block(k, iv)
         } finally {
             k?.fill(0)
             iv?.fill(0)
-            salt?.fill(0)
             snapshot.clear()
         }
     }

@@ -1586,26 +1586,52 @@ fun PkgStudioNavGraph(
     fun installDownloadedApk(apkFile: File) {
         val version = appUpdateState.result?.latestRelease?.versionName ?: return
         coroutineScope.launch {
-            val valid = withContext(Dispatchers.IO) {
-                runCatching {
-                    dev.celldroid.kit.update.UpdatePackageVerifier.accepts(context, apkFile, version)
-                }.getOrDefault(false)
-            }
-            if (!valid) {
-                appUpdateState = appUpdateState.copy(
-                    downloadedApkFile = null,
-                    errorMessage = context.getString(R.string.app_update_invalid_archive),
-                )
-                return@launch
-            }
-            runCatching {
-                if (AppUpdateClient.needsUnknownSourcesPermission(context)) {
-                    showSnackbar(context.getString(R.string.app_update_permission_needed))
-                    context.startActivity(AppUpdateClient.buildUnknownSourcesSettingsIntent(context))
-                } else {
-                    context.startActivity(AppUpdateClient.buildInstallApkIntent(context, apkFile))
+            val verification = withContext(Dispatchers.IO) {
+                val result = try {
+                    dev.celldroid.kit.update.UpdatePackageVerifier.verify(context, apkFile, version)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    dev.celldroid.kit.update.UpdateVerificationResult.Rejected(
+                        dev.celldroid.kit.update.UpdateVerificationFailure.UNREADABLE_ARCHIVE,
+                    )
                 }
-            }.onFailure { showSnackbar(context.getString(R.string.app_update_invalid_archive)) }
+                if (result is dev.celldroid.kit.update.UpdateVerificationResult.Rejected &&
+                    result.reason != dev.celldroid.kit.update.UpdateVerificationFailure.INVALID_PATH
+                ) {
+                    dev.celldroid.kit.update.UpdatePackageVerifier.deleteSafeUpdateArchive(
+                        apkFile,
+                        context.cacheDir,
+                    )
+                }
+                result
+            }
+            when (verification) {
+                is dev.celldroid.kit.update.UpdateVerificationResult.Rejected -> {
+                    appUpdateState = appUpdateState.copy(
+                        downloadedApkFile = null,
+                        errorMessage = context.getString(R.string.app_update_invalid_archive),
+                    )
+                    return@launch
+                }
+                dev.celldroid.kit.update.UpdateVerificationResult.Accepted -> {
+                    appUpdateState = appUpdateState.copy(
+                        downloadedApkFile = apkFile,
+                        errorMessage = null,
+                    )
+                    runCatching {
+                        if (AppUpdateClient.needsUnknownSourcesPermission(context)) {
+                            showSnackbar(context.getString(R.string.app_update_permission_needed))
+                            context.startActivity(AppUpdateClient.buildUnknownSourcesSettingsIntent(context))
+                        } else {
+                            context.startActivity(AppUpdateClient.buildInstallApkIntent(context, apkFile))
+                        }
+                    }.onFailure { err ->
+                        if (err is CancellationException) throw err
+                        showSnackbar(context.getString(R.string.app_update_install_launch_failed))
+                    }
+                }
+            }
         }
     }
 
@@ -2606,6 +2632,8 @@ fun PkgStudioNavGraph(
                     } else {
                         null
                     },
+                    storageAccessManager = container.storageAccessManager,
+                    defaultOutputDir = liveState.preferences.defaultOutputDir,
                 )
             }
 

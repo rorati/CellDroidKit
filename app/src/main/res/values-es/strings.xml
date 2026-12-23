@@ -1904,4 +1904,9 @@
     <string name="modules_corrupt_desc_removable">Instalación dañada. Quita este módulo para continuar.</string>
     <string name="modules_corrupt_desc_repairable">Instalación dañada. Repáralo desde el catálogo o quita este módulo.</string>
     <string name="modules_corrupt_repair_blocked">No se puede reparar %1$s automáticamente. Quita primero el módulo dañado.</string>
+
+    <!-- CellDroidKit 1.4.1 -->
+    <string name="app_update_install_launch_failed">No se pudo abrir el instalador del sistema para esta actualización.</string>
+    <string name="keys_pick_file_title">Seleccionar archivo de claves</string>
+    <string name="keys_pick_folder_title">Seleccionar carpeta de claves</string>
 </resources>

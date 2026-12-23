@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.4.0" src="https://img.shields.io/badge/Release-v1.4.0-5E35B1?style=flat-square"></a>
+  <a href="https://github.com/rorati/CellDroidKit/releases/latest"><img alt="Release: v1.4.1" src="https://img.shields.io/badge/Release-v1.4.1-5E35B1?style=flat-square"></a>
   <img alt="Android 8.0+" src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square">
   <img alt="Material 3 Expressive" src="https://img.shields.io/badge/Material%203-Expressive-6750A4?style=flat-square">
   <img alt="Languages: EN / PT-BR / ES" src="https://img.shields.io/badge/Languages-EN%20%2F%20PT--BR%20%2F%20ES-0070D1?style=flat-square">
@@ -100,7 +100,7 @@ Open detailed task history from any tab. In Settings, drag tools into your prefe
 
 ## Optional tools
 
-These modules use API 2 in CellDroidKit 1.4.0. PKG Studio, ISO Tools and Save Tools are already built into the app.
+These modules use API 2 in CellDroidKit 1.4.1. PKG Studio, ISO Tools and Save Tools are already built into the app.
 
 | Module | What you can do | Access |
 |---|---|---|

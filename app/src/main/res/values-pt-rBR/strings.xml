@@ -1904,4 +1904,9 @@
     <string name="modules_corrupt_desc_removable">Instalação corrompida. Remova este módulo para continuar.</string>
     <string name="modules_corrupt_desc_repairable">Instalação corrompida. Repare pelo catálogo ou remova este módulo.</string>
     <string name="modules_corrupt_repair_blocked">Não é possível reparar %1$s automaticamente. Remova o módulo corrompido primeiro.</string>
+
+    <!-- CellDroidKit 1.4.1 -->
+    <string name="app_update_install_launch_failed">Não foi possível abrir o instalador do sistema para esta atualização.</string>
+    <string name="keys_pick_file_title">Selecionar arquivo de chaves</string>
+    <string name="keys_pick_folder_title">Selecionar pasta de chaves</string>
 </resources>

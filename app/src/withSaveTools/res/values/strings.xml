@@ -66,6 +66,7 @@
     <string name="save_keys_slot_batch">Paste INI / hex</string>
     <string name="save_keys_slot_dialog_title">Configure format key</string>
     <string name="save_keys_slot_hex_label">Hexadecimal value</string>
+    <string name="save_keys_slot_input_too_long">Input exceeds the maximum limit (%1$d characters).</string>
     <string name="save_keys_slot_pick_bin">Import binary file</string>
     <string name="save_keys_batch_dialog_title">Batch format keys</string>
     <string name="save_keys_batch_hint">Use SLOT_NAME = HEX per line (e.g. VME_KEY_16, PFD_SYSCON_MANAGER_16).</string>
@@ -95,12 +96,18 @@
     <string name="save_slot_pfd_auth">PFD Auth</string>
     <string name="save_slot_vmp_key">VMP Key</string>
     <string name="save_slot_vmp_iv">VMP IV</string>
-    <string name="save_slot_vmp_salt">VMP Salt</string>
+    <string name="save_slot_vmp_salt">VMP Legacy (unused)</string>
     <string name="save_slot_psv_key">PSV Key</string>
     <string name="save_slot_psv_iv">PSV IV</string>
-    <string name="save_slot_psv_salt">PSV Salt</string>
+    <string name="save_slot_psv_salt">PSV Legacy (unused)</string>
+    <string name="save_slot_psv_ps2_key">PSV Type 2 Key</string>
     <string name="save_slot_vme_key">VME Key</string>
     <string name="save_slot_portable_bundle">PSP Keys</string>
+    <string name="save_slot_hint_vme_key">Fixed 16-byte (32 hex) AES-128 key for SCEVMC0.VME virtual cards — not the 20-byte meta/data/HMAC keys used by Classic 2 .BIN.ENC images.</string>
+    <string name="save_slot_hint_psv_ps2_key">Separate 16-byte (32 hex) AES-128 key used to sign Classic 2 .PSV (Type 2) saves.</string>
+    <string name="save_slot_hint_optional_seed">Legacy compatibility slot — not used or exported when signing. Only the 16-byte key and IV are required.</string>
+    <string name="save_slot_hint_portable_bundle">Paste structured key text (kirk7_XX + sd_hash_key_2..7, optional kirk5_fuse_key), hex, or import a binary CDKKIRK1 bundle (296/312 B).</string>
+    <string name="save_keys_pick_file_title">Select save key file</string>
 
     <!-- Tab 1: Open & Inspect (Functions 1–14) -->
     <string name="save_open_reading">Inspecting save structure…</string>
