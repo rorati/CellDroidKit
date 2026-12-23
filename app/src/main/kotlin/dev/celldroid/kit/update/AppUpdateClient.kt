@@ -232,7 +232,7 @@ class AppUpdateClient internal constructor(
             var totalWritten = 0L
             var expectedDigest: ByteArray? = null
             try {
-                transport.execute(CdkHttpRequest(url, headers)).use { response ->
+                transport.execute(CdkHttpRequest(url, headers, followRedirects = true)).use { response ->
                     if (response.code != HttpURLConnection.HTTP_OK) {
                         throw IOException("HTTP ${response.code}")
                     }

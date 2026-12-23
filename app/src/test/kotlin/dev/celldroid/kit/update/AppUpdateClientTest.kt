@@ -2,6 +2,7 @@ package dev.celldroid.kit.update
 
 import dev.celldroid.kit.module.CdkHttpResponse
 import dev.celldroid.kit.module.CdkHttpTransport
+import dev.celldroid.kit.module.HttpUrlConnectionTransport
 import dev.celldroid.runtime.CdkSecurityException
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -249,6 +250,118 @@ class AppUpdateClientTest {
             assertFalse(File(outDir, "celldroidkit-arm64-v8a.apk.part").exists())
             assertTrue(outDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
         }
+    }
+
+    @Test
+    fun downloadApkFollowsHttpsRedirectAndStripsAuthorizationAcrossHosts() {
+        val payload = ByteArray(16 * 1024) { ((it * 31) and 0xFF).toByte() }
+        val hop1Url = "https://github.com/rorati/CellDroidKit/releases/download/v1.4.1/CellDroidKit-1.4.1.apk"
+        val hop2Url = "https://release-assets.githubusercontent.com/asset.apk"
+        val hops = mutableListOf<Pair<String, Map<String, String>>>()
+
+        val transport = HttpUrlConnectionTransport(
+            connectTimeoutMs = 1000,
+            readTimeoutMs = 1000,
+            maxRedirects = 5,
+            hopExecutor = { url, headers ->
+                val urlStr = url.toString()
+                hops += urlStr to headers.toMap()
+                when (urlStr) {
+                    hop1Url -> CdkHttpResponse(
+                        code = HttpURLConnection.HTTP_MOVED_TEMP,
+                        headers = mapOf("location" to hop2Url),
+                    )
+                    hop2Url -> CdkHttpResponse(
+                        code = HttpURLConnection.HTTP_OK,
+                        contentLength = payload.size.toLong(),
+                        body = ByteArrayInputStream(payload),
+                    )
+                    else -> CdkHttpResponse(code = HttpURLConnection.HTTP_NOT_FOUND)
+                }
+            },
+        )
+        val client = AppUpdateClient(
+            cacheDir = tmp.root,
+            transport = transport,
+            latestReleaseUrl = "https://github.com/rorati/CellDroidKit/releases/latest",
+        )
+        val release = AppReleaseInfo(
+            tagName = "v1.4.1",
+            versionName = "1.4.1",
+            title = "CellDroidKit v1.4.1",
+            changelog = "",
+            publishedAt = null,
+            releasePageUrl = null,
+            apkAssetName = "CellDroidKit-1.4.1.apk",
+            apkDownloadUrl = hop1Url,
+            apkSizeBytes = payload.size.toLong(),
+        )
+        val targetDir = File(tmp.root, "updates_redirect_ok")
+        val apkFile = client.downloadApk(
+            release = release,
+            targetDir = targetDir,
+            bearerToken = "ghp_test_token_123",
+        )
+
+        assertEquals(2, hops.size)
+        assertEquals(hop1Url, hops[0].first)
+        assertEquals("Bearer ghp_test_token_123", hops[0].second["Authorization"])
+        assertEquals(hop2Url, hops[1].first)
+        assertFalse(hops[1].second.keys.any { it.equals("Authorization", ignoreCase = true) })
+        assertTrue(apkFile.isFile)
+        assertArrayEquals(payload, apkFile.readBytes())
+        if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+            assertFalse(PosixFilePermission.OWNER_WRITE in Files.getPosixFilePermissions(apkFile.toPath()))
+        } else {
+            assertFalse(apkFile.canWrite())
+        }
+        assertTrue(targetDir.listFiles().orEmpty().none { it.name.endsWith(".part") })
+    }
+
+    @Test
+    fun downloadApkRejectsNonHttpsRedirect() {
+        val hop1Url = "https://github.com/rorati/CellDroidKit/releases/download/v1.4.1/CellDroidKit-1.4.1.apk"
+        val hops = mutableListOf<String>()
+
+        val transport = HttpUrlConnectionTransport(
+            connectTimeoutMs = 1000,
+            readTimeoutMs = 1000,
+            maxRedirects = 5,
+            hopExecutor = { url, _ ->
+                hops += url.toString()
+                CdkHttpResponse(
+                    code = HttpURLConnection.HTTP_MOVED_TEMP,
+                    headers = mapOf("location" to "http://insecure.example/CellDroidKit-1.4.1.apk"),
+                )
+            },
+        )
+        val client = AppUpdateClient(
+            cacheDir = tmp.root,
+            transport = transport,
+            latestReleaseUrl = "https://github.com/rorati/CellDroidKit/releases/latest",
+        )
+        val release = AppReleaseInfo(
+            tagName = "v1.4.1",
+            versionName = "1.4.1",
+            title = "CellDroidKit v1.4.1",
+            changelog = "",
+            publishedAt = null,
+            releasePageUrl = null,
+            apkAssetName = "CellDroidKit-1.4.1.apk",
+            apkDownloadUrl = hop1Url,
+            apkSizeBytes = 1024L,
+        )
+        val targetDir = File(tmp.root, "updates_redirect_http_rejected")
+        try {
+            client.downloadApk(release = release, targetDir = targetDir)
+            fail("Deveria rejeitar redirecionamento para URL HTTP não segura")
+        } catch (_: IOException) {
+            // esperado
+        }
+        assertEquals(1, hops.size)
+        assertTrue(
+            targetDir.listFiles().orEmpty().none { it.name.endsWith(".part") || it.name.endsWith(".apk") },
+        )
     }
 
     @Test
